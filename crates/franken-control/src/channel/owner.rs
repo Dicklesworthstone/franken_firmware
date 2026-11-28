@@ -146,6 +146,14 @@ pub type FinishedFleetStep<K, S> = (
 );
 
 impl<K: SecretStore, S: Storage> PendingFleetStep<K, S> {
+    /// Read-only authentication while the durable command transaction retains
+    /// ownership. This cannot admit, revoke, rebind or publish a command. Clock
+    /// maintenance uses the same directory throughout the pending transaction;
+    /// callers still check health and the current session lease separately.
+    pub fn authority(&self) -> &PeerDirectory<K> {
+        self.pending.channel().authority()
+    }
+
     pub fn fresh_group_is_healthy(&self) -> bool {
         self.fresh_group_constructed && self.pending.channel().durability() == Durability::Healthy
     }

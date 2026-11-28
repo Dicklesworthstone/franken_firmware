@@ -2348,6 +2348,9 @@ mod http_eventing;
 #[cfg(unix)]
 mod final_feedback;
 
+#[cfg(unix)]
+mod clock_integration;
+
 // Unit-only adapter: the existing synthetic storage executes immediately.
 // ProcessStorage integration tests separately exercise actual child suspension.
 impl franken_journal::PollStorage for FaultingMedium<RamMedium> {

@@ -9,6 +9,7 @@ use franken_control::channel::endpoint::FecHandled;
 use franken_control::channel::owner::{
     AgreementError, FleetControlOwner, FreshFleetGroup, PendingFleetStep,
 };
+use franken_control::channel::peer::PeerDirectory;
 use franken_control::channel::pipeline::{PendingStepFailure, Settlement, Storage, StoreFailed};
 use franken_control::contracts::secret_store::SecretStore;
 use franken_control::fsonos::{Endpoint, Handled, HttpRequest, Notification, TransportState};
@@ -28,13 +29,17 @@ use crate::button_adapter::{
     ButtonAction, ButtonAdapter, ButtonBounds, ButtonMap, ButtonRole, ButtonStats,
 };
 use crate::network_render::{
-    FinalFeedbackConfig, FinalFeedbackOutcome, NetworkRender, NetworkRenderError, OwnerStep,
+    ClockRefreshError, FinalFeedbackConfig, FinalFeedbackOutcome, NetworkRender,
+    NetworkRenderError, OwnerStep,
 };
 use crate::render::{RenderState, StopReport, TickReport, TimingModel};
 use crate::runtime::{ControlRuntime, ControlRuntimeError, ControlRuntimeStats};
 use crate::settled_http::{
     HttpMailboxError, HttpMailboxOwner, HttpOwnerIdentity, HttpService, OwnedHttpReply,
 };
+
+mod clock;
+pub use clock::ClockServiceError;
 
 /// Explicitly provisioned pending identity and local protection ceiling.
 #[derive(Debug)]
@@ -164,6 +169,14 @@ enum ControlSlot<K: SecretStore, S: Storage> {
 }
 
 impl<K: SecretStore, S: Storage> ControlSlot<K, S> {
+    fn authority(&self) -> Result<&PeerDirectory<K>, OwnerError> {
+        match self {
+            Self::Ready(owner) => Ok(owner.authority()),
+            Self::Pending(owner) => Ok(owner.authority()),
+            Self::Moving => Err(OwnerError::ControlPending),
+        }
+    }
+
     fn ready_mut(&mut self) -> Result<&mut FleetControlOwner<K, S>, OwnerError> {
         match self {
             Self::Ready(owner) => Ok(owner),
