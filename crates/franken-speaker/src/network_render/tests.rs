@@ -1794,6 +1794,8 @@ fn exhausted_source_rejects_controls_without_interrupting_scheduled_eof() {
 #[cfg(unix)]
 mod controller_events;
 
+mod clock_refresh;
+
 fn feedback_config() -> FinalFeedbackConfig {
     FinalFeedbackConfig {
         interval_ns: 10_000_000,

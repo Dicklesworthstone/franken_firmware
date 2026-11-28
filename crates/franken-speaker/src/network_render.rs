@@ -3,7 +3,13 @@
 //! The mapping and final source frame are caller-admitted facts, not discovery,
 //! a distributed clock, a hardware deadline measurement, or a DMA completion.
 
-use franken_clock::group::{ClockStatus, GroupClock, Output, StartSchedule};
+use franken_clock::group::{
+    Accepted, ClockStatus, GroupClock, Output, ProbeReject, ProbeRequest, StartSchedule,
+};
+use franken_control::channel::clock_exchange::{
+    ClockBinding, ClockExchangeError, VerifiedClockResponse,
+};
+use franken_control::channel::peer::ReplyAuthority;
 use franken_dsp::resample::{FrameSource, PRIME_FRAMES, PhaseState};
 use franken_hal::backend::DeviceBackend;
 use franken_hal::session::StartPreconditions;
@@ -141,6 +147,18 @@ pub enum NetworkRenderError {
     Capacity,
     Ended,
     OutputPermission,
+}
+
+/// Clock admission failures are distinct from estimator refusals. Authentication
+/// and binding errors leave a usable clock and the renderer untouched. A lost
+/// clock or a discontinuity uses the normal terminal cancel/drain path; a fresh
+/// probe cannot restore an expired output grant or re-arm an old source.
+#[derive(Debug)]
+pub enum ClockRefreshError {
+    Binding,
+    Authentication(ClockExchangeError),
+    Probe(ProbeReject),
+    Render(NetworkRenderError),
 }
 
 #[derive(Debug)]
@@ -309,6 +327,7 @@ pub struct NetworkRender<P: DatagramPort, O: KernelOps, B: DeviceBackend> {
     endpoint: MediaEndpoint<P>,
     platform: PlatformLayer<O>,
     clock: GroupClock,
+    clock_peer: Option<ClockBinding>,
     view: ClockViewBridge,
     render: RenderLoop<B>,
     pcm: PreparedPcm,
@@ -413,6 +432,7 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
             endpoint,
             platform,
             clock,
+            clock_peer: None,
             view: ClockViewBridge::default(),
             render,
             pcm: PreparedPcm::new(
@@ -477,7 +497,102 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
         self.pcm.padding_pulled
     }
 
+    /// Pin the trusted controller identity that may refresh this epoch's clock.
+    /// Repeating the same binding is harmless, but replacing it requires a new
+    /// owner admitted through the ordinary source/group transition. This does
+    /// not admit a key, choose a leader, or extend any output authorization.
+    pub fn bind_clock_peer(&mut self, binding: ClockBinding) -> Result<(), ClockRefreshError> {
+        if self.terminal {
+            return Err(ClockRefreshError::Render(NetworkRenderError::Ended));
+        }
+        if binding.epoch() != self.schedule.epoch || binding.leader() != self.clock.leader() {
+            return Err(ClockRefreshError::Binding);
+        }
+        if let Some(current) = &self.clock_peer {
+            return if *current == binding {
+                Ok(())
+            } else {
+                Err(ClockRefreshError::Binding)
+            };
+        }
+        self.clock_peer = Some(binding);
+        Ok(())
+    }
+
+    /// The enclosing owner signs requests against this exact immutable binding.
+    pub(crate) fn clock_binding(&self) -> Option<&ClockBinding> {
+        self.clock_peer.as_ref()
+    }
+
+    /// Issue one bounded clock probe from this owner's actual monotonic clock.
+    /// The caller encodes/signs it with the admitted clock-exchange protocol and
+    /// sends it promptly. Queueing delay counts against the measured exchange;
+    /// a send failure does not authorize a timestamp rewrite or a replay reset.
+    pub fn next_clock_probe(&mut self) -> Result<ProbeRequest, ClockRefreshError> {
+        if self.terminal {
+            return Err(ClockRefreshError::Render(NetworkRenderError::Ended));
+        }
+        if self.clock_peer.is_none() {
+            return Err(ClockRefreshError::Binding);
+        }
+        let (local, _) = self.clock_observation().map_err(|error| {
+            self.invalidate();
+            ClockRefreshError::Render(error)
+        })?;
+        Ok(self.clock.next_probe(local))
+    }
+
+    /// Refresh only the privately verified response of the pinned controller.
+    /// Recheck its admission/version before reading the owned receive clock and
+    /// touching the estimator. The receive timestamp is sampled after that
+    /// check, so authentication time cannot be hidden from delay/uncertainty.
+    ///
+    /// This refreshes a still-authorized source only. Expiry and clock faults
+    /// cancel through the existing render path before a late response can
+    /// relock timing; they require a fresh owner/start after acknowledged drain.
+    /// Physical mute and buffer release still require the retained HAL's actual
+    /// acknowledgments, exactly as for every other terminal render fault.
+    pub fn refresh_clock<A: ReplyAuthority>(
+        &mut self,
+        response: VerifiedClockResponse,
+        authority: &A,
+    ) -> Result<Accepted, ClockRefreshError> {
+        if self.terminal {
+            return Err(ClockRefreshError::Render(NetworkRenderError::Ended));
+        }
+        let binding = self.clock_peer.as_ref().ok_or(ClockRefreshError::Binding)?;
+        response
+            .revalidate(authority, binding)
+            .map_err(ClockRefreshError::Authentication)?;
+        // Settle the OLD fit and output authority before accepting fresh timing.
+        // Otherwise a delayed response could hide a holdover/lease gap and
+        // restart an already-expired source under its old start admission.
+        let (received_local_ns, _) = self.clock_observation().map_err(|error| {
+            self.invalidate();
+            ClockRefreshError::Render(error)
+        })?;
+        let result = self
+            .clock
+            .on_response(response.response(), received_local_ns);
+        let usable = self.clock_view_at(received_local_ns);
+        if usable.is_err() {
+            self.invalidate();
+        }
+        // Retain the estimator's specific rejection even when it cleared the
+        // fit. A replay or excessive-delay refusal preserves a good old fit;
+        // a discontinuity does not preserve its output admission.
+        let accepted = result.map_err(ClockRefreshError::Probe)?;
+        usable.map_err(ClockRefreshError::Render)?;
+        Ok(accepted)
+    }
+
     fn fresh_clock(&mut self) -> Result<franken_stream::playout::ClockView, NetworkRenderError> {
+        self.clock_observation().map(|(_, view)| view)
+    }
+
+    fn clock_observation(
+        &mut self,
+    ) -> Result<(u64, franken_stream::playout::ClockView), NetworkRenderError> {
         if self.clock.epoch() != self.schedule.epoch
             || self.platform.clock_resolution_ns() > self.clock.config().timer_resolution_ns
         {
@@ -490,6 +605,13 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
                 return Err(NetworkRenderError::Clock);
             }
         };
+        self.clock_view_at(local).map(|view| (local, view))
+    }
+
+    fn clock_view_at(
+        &mut self,
+        local: u64,
+    ) -> Result<franken_stream::playout::ClockView, NetworkRenderError> {
         if matches!(self.clock.tick(local), Output::Muted(_)) {
             return Err(NetworkRenderError::Clock);
         }
