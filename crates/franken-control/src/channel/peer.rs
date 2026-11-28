@@ -263,6 +263,25 @@ pub trait ReplySigner {
     fn sign_reply(&self, peer: &PeerId, message: &[u8]) -> Option<AuthProof>;
 }
 
+/// An authority that signs a request with an enrolled peer's current key.
+/// Keys remain in the secret store. This does not grant a role or epoch: the
+/// caller authenticates the result and checks the required scope separately.
+pub trait RequestSigner {
+    fn sign_request(&self, peer: &PeerId, message: &[u8]) -> Option<AuthProof>;
+}
+
+/// Reply-context authentication against the current enrolled key. Request and
+/// reply contexts remain distinct; a request proof cannot authenticate a reply.
+/// Kept separate so existing request-only authorities need no new capability.
+pub trait ReplyAuthority: PeerAuthority {
+    fn authenticate_reply(
+        &self,
+        peer: &PeerId,
+        message: &[u8],
+        proof: &AuthProof,
+    ) -> Result<Authenticated, AuthFailure>;
+}
+
 /// Equality that does not stop at the first differing byte. Lengths are not secret.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -553,6 +572,43 @@ impl<S: SecretStore> ReplySigner for PeerDirectory<S> {
         self.keys
             .with_secret(&handle, |_, key| compute_reply_tag(key, message))
             .ok()
+    }
+}
+
+impl<S: SecretStore> RequestSigner for PeerDirectory<S> {
+    fn sign_request(&self, peer: &PeerId, message: &[u8]) -> Option<AuthProof> {
+        self.peer_record(peer).ok()?;
+        let handle = key_handle(peer).ok()?;
+        self.keys
+            .with_secret(&handle, |_, key| compute_proof(key, message))
+            .ok()
+    }
+}
+
+impl<S: SecretStore> ReplyAuthority for PeerDirectory<S> {
+    fn authenticate_reply(
+        &self,
+        peer: &PeerId,
+        message: &[u8],
+        proof: &AuthProof,
+    ) -> Result<Authenticated, AuthFailure> {
+        let record = self.peer_record(peer)?;
+        let handle = key_handle(peer).map_err(|_| AuthFailure::UnknownPeer)?;
+        let matches = self
+            .keys
+            .with_secret(&handle, |_, key| {
+                reply_tag_matches(key, message, proof.as_bytes())
+            })
+            .map_err(|_| AuthFailure::UnknownPeer)?;
+        if !matches {
+            return Err(AuthFailure::BadProof);
+        }
+        Ok(Authenticated {
+            peer: peer.clone(),
+            role: record.role,
+            bound_epoch: record.bound_epoch,
+            version: record.version,
+        })
     }
 }
 

@@ -26,6 +26,7 @@
 //! nanoseconds. See `docs/contracts/n02.md` for the guarantees and for what is deliberately not
 //! promised.
 
+pub mod clock_exchange;
 pub mod custody;
 pub mod diag;
 pub mod endpoint;
