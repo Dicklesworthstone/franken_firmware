@@ -13,11 +13,14 @@
 //! is proven unless an external capacity receipt says so. The signature is Ed25519 verified by `ed25519-dalek` (see [`sig`]); this crate
 //! implements no curve arithmetic.
 //!
-//! Offline only. Nothing here opens a device, a network or a file. A synthetic fixture board never passes the production policy.
+//! Offline only. The file staging backend uses caller-selected ordinary files; nothing here opens a device or a network.
+//! A synthetic fixture board never passes the production policy.
 
 #![forbid(unsafe_code)]
 
 pub mod engine;
+#[cfg(unix)]
+pub mod file_staging;
 pub mod group;
 pub mod manifest;
 pub mod policy;
@@ -73,6 +76,10 @@ pub enum UpdateError {
     NothingToAbort,
     TrialInProgress,
     StagingGap,
+    /// A staging operation failed. Its on-disk outcome may be unknown; reopen before continuing.
+    StagingIo,
+    /// A previous staging failure made this engine unusable until it is reopened.
+    StagingPoisoned,
     BadTrustKey,
     DuplicateTrustKey,
     TrustStoreFull,
@@ -130,6 +137,8 @@ pub const ALL_CODES: &[&str] = &[
     "nothing_to_abort",
     "trial_in_progress",
     "staging_gap",
+    "staging_io",
+    "staging_poisoned",
     "bad_trust_key",
     "duplicate_trust_key",
     "trust_store_full",
@@ -187,6 +196,8 @@ impl UpdateError {
             Self::NothingToAbort => "nothing_to_abort",
             Self::TrialInProgress => "trial_in_progress",
             Self::StagingGap => "staging_gap",
+            Self::StagingIo => "staging_io",
+            Self::StagingPoisoned => "staging_poisoned",
             Self::BadTrustKey => "bad_trust_key",
             Self::DuplicateTrustKey => "duplicate_trust_key",
             Self::TrustStoreFull => "trust_store_full",

@@ -68,7 +68,7 @@ class ReferenceAndVectors(Base):
         found = set(re.findall(r'"refuse":"([a-z_]+)"', read(mv.OUT).replace(": ", ":")))
         listed = set(re.findall(r'^    "([a-z_]+)",$', read(CRATE, "src", "lib.rs").split("pub const ALL_CODES")[1].split("];")[0], re.M))
         self.assertTrue(found <= listed, sorted(found - listed))
-        self.assertEqual(listed - found, {"staging_gap", "profile_invalid", "isa_unsupported", "corrupt_state"})
+        self.assertEqual(listed - found, {"staging_gap", "staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state"})
 
 
 class Oracle(unittest.TestCase):
@@ -290,6 +290,49 @@ class PlantedDefects(Base):
         self.assertGreater(store.floor, installed.security_version, "the floor was raised and the image was not installed")
 
 
+class TrialArtifactIntegrity(Base):
+    def trial(self) -> tuple[ref.Engine, ref.Context]:
+        base = mv.build_ctx(mv.ctx_default())
+        store = ref.Store()
+        assert base.installed is not None
+        store.records["u02.inst"] = base.installed.pack()
+        store.floor = base.floor
+        engine = ref.Engine(store, ref.Staging(1 << 20))
+        engine.begin_stage(base, mv.manifest())
+        engine.write_chunk(mv.ART)
+        engine.finish_stage()
+        engine.activate()
+        return engine, base
+
+    def test_corrupted_trial_bytes_cannot_be_confirmed_after_restart(self) -> None:
+        engine, base = self.trial()
+        old_installed = engine.store.records["u02.inst"]
+        old_floor = engine.store.floor
+        candidate = engine.update()[1]
+        engine.staging.data[0] ^= 1
+        engine = engine.restart(base)
+        with self.assertRaises(ref.Refusal) as failure:
+            engine.report_boot(True)
+        self.assertEqual(failure.exception.code, "artifact_digest_mismatch")
+        self.assertEqual(engine.store.records["u02.inst"], old_installed)
+        self.assertEqual(engine.store.floor, old_floor)
+        self.assertEqual(engine.phase(), ref.PH_IDLE)
+        self.assertEqual(engine.failed(), candidate)
+
+    def test_truncated_trial_bytes_preserve_the_trial_and_security_floor(self) -> None:
+        engine, base = self.trial()
+        before = dict(engine.store.records)
+        old_floor = engine.store.floor
+        engine.staging.truncate(len(mv.ART) - 1)
+        engine = engine.restart(base)
+        with self.assertRaises(ref.Refusal) as failure:
+            engine.report_boot(True)
+        self.assertEqual(failure.exception.code, "artifact_truncated")
+        self.assertEqual(engine.store.records, before)
+        self.assertEqual(engine.store.floor, old_floor)
+        self.assertEqual(engine.phase(), ref.PH_TRIAL)
+
+
 class RustAgreement(Base):
     def setUp(self) -> None:
         super().setUp()
@@ -301,7 +344,7 @@ class RustAgreement(Base):
         self.assertEqual(listed, arms, "every code in the list has an arm in `code()` and the reverse")
         used = set(re.findall(r'Refusal\("([a-z_]+)"\)', read(HERE, "reference.py")))
         self.assertTrue(used - {"mark_regressed", "staging_manifest_mismatch"} <= listed, sorted(used - listed))
-        self.assertEqual(listed - used, {"profile_invalid", "isa_unsupported", "corrupt_state"})
+        self.assertEqual(listed - used, {"staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state"})
 
     def test_the_constants_agree(self) -> None:
         man, eng, pol = self.src["manifest.rs"], self.src["engine.rs"], self.src["policy.rs"]
@@ -529,9 +572,9 @@ class RustInventoryAgrees(Base):
 
     def test_the_exempt_codes_the_families_and_the_decisions_are_what_the_sources_say(self) -> None:
         listed = set(re.findall(r'^    "([a-z_]+)",$', self.lib.split("pub const ALL_CODES")[1].split("];")[0], re.M))
-        outside = set(re.findall(r'"([a-z_]+)"', self.block("const OUTSIDE_THE_VECTORS: [&str; 4] = [")))
+        outside = set(re.findall(r'"([a-z_]+)"', self.block("const OUTSIDE_THE_VECTORS: [&str; 6] = [")))
         self.assertTrue(outside <= listed)
-        self.assertEqual(self.named(), listed - outside, "every code of the crate is exercised by a vector except the exempt four, and no vector names another")
+        self.assertEqual(self.named(), listed - outside, "every code of the crate is exercised by a vector except the exempt six, and no vector names another")
         decisions = set(re.findall(r'"([a-z_]+)"', self.block("const GROUP_CODES: [&str; 4] = [")))
         self.assertEqual({v["expect"]["code"] for v in self.doc["group"]}, decisions)
         answered = set(re.findall(r'"code": "([a-z_]+)"', read(HERE, "reference.py").split("def group_decision")[1].split("def rollback_decision")[0]))

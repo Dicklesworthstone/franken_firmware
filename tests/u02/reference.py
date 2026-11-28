@@ -596,6 +596,7 @@ class Engine:
         _, sha, size, boots = u
         m = self.cache
         if healthy:
+            self._verify_staged(u)  # a healthy report cannot confirm lost or changed trial bytes
             floor = None if "confirm_forgets_floor" in self.bugs else m["security_version"]
             if "commit_not_atomic" in self.bugs:
                 self.store.commit({}, [], floor)                                                      # the floor first ...

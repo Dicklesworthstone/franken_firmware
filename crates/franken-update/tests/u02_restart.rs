@@ -244,7 +244,7 @@ fn u02_a_power_cut_at_any_unsynced_byte_resumes_at_the_checkpoint_and_the_artifa
         let mut e = restart(e);
         assert_eq!(e.snapshot().expect("state").next, 64, "keep {keep}");
         assert_eq!(
-            e.staging().staged_len(),
+            e.staging().staged_len().expect("staging length"),
             64,
             "what is beyond the checkpoint is discarded (keep {keep})"
         );
@@ -403,7 +403,7 @@ fn u02_records_this_code_cannot_read_are_corrupt_state_and_never_guessed_at() {
 fn u02_a_gap_in_the_staging_medium_is_refused_and_writes_nothing() {
     let mut staging = MemStaging::new(1 << 10);
     assert_eq!(staging.write(5, &[1, 2, 3]), Err(UpdateError::StagingGap));
-    assert_eq!(staging.staged_len(), 0);
+    assert_eq!(staging.staged_len().expect("staging length"), 0);
     assert_eq!(staging.write(0, &[1, 2, 3]), Ok(()));
     assert_eq!(staging.write(4, &[9]), Err(UpdateError::StagingGap));
     assert_eq!(staging.write(3, &[4]), Ok(()));
@@ -648,7 +648,7 @@ fn u02_a_restart_under_the_unchanged_policy_resumes_every_phase_and_the_update_s
             Start::Staging => {
                 assert_eq!(e.snapshot().expect("state").next, 64);
                 assert_eq!(
-                    e.staging().staged_len(),
+                    e.staging().staged_len().expect("staging length"),
                     64,
                     "what is past the checkpoint is discarded"
                 );

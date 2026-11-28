@@ -16,12 +16,12 @@
 //! The staged bytes live on the staging medium, whose writes are not durable until `sync`. The journal records a checkpoint only after a sync,
 //! so a restart resumes at the checkpoint and discards anything after it; the manifest copy that sits beside the staged bytes is untrusted and
 //! is hashed against the journal's record and verified again before anything is resumed. Whole-artifact verification re-reads the medium at
-//! `finish_stage` and again at `activate`: a verdict remembered from before is not trusted over the bytes now there.
+//! `finish_stage`, `activate` and a healthy trial confirmation: a verdict remembered from before is not trusted over the bytes now there.
 
 use franken_journal::{Journal, Namespace, Op, Storage};
 
 use crate::UpdateError;
-use crate::manifest::Manifest;
+use crate::manifest::{MAX_MANIFEST, Manifest};
 use crate::policy::{self, Admitted, Dynamic, Installed, Policy};
 
 /// Bytes of staged artifact between two persisted checkpoints.
@@ -112,13 +112,19 @@ impl Upd {
             3 => Phase::Trial,
             _ => return None,
         };
+        let boots = raw[38];
+        if (phase == Phase::Trial && !(1..=TRIAL_BOOTS).contains(&boots))
+            || (phase != Phase::Trial && boots != 0)
+        {
+            return None;
+        }
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&raw[2..34]);
         Some(Self {
             phase,
             sha,
             staged: u32::from_be_bytes([raw[34], raw[35], raw[36], raw[37]]),
-            boots: raw[38],
+            boots,
         })
     }
 }
@@ -132,23 +138,50 @@ pub fn pack_failed(sha: [u8; 32]) -> Vec<u8> {
     out
 }
 
-/// The staging medium: a slot for the manifest copy and a byte area whose writes are durable only after `sync`.
+/// The staging medium: a bounded manifest slot and an artifact area whose changes become durable only after a successful `sync`.
+///
+/// An I/O error may follow a partial mutation. The engine stops using the medium after such a failure and must be reopened before retrying.
 pub trait Staging {
     fn capacity(&self) -> u32;
-    fn manifest(&self) -> Option<Vec<u8>>;
-    fn put_manifest(&mut self, raw: &[u8]);
+    /// Read at most [`MAX_MANIFEST`] bytes, refusing an oversized stored manifest.
+    ///
+    /// # Errors
+    /// [`UpdateError::ManifestTooLong`] or a staging I/O failure.
+    fn manifest(&self) -> Result<Option<Vec<u8>>, UpdateError>;
+    /// Replace the bounded manifest. Publication requires a subsequent successful [`Staging::sync`].
+    ///
+    /// # Errors
+    /// [`UpdateError::ManifestTooShort`], [`UpdateError::ManifestTooLong`], or a staging I/O failure, possibly after a partial write.
+    fn put_manifest(&mut self, raw: &[u8]) -> Result<(), UpdateError>;
     /// Forget the manifest copy and every staged byte.
-    fn reset(&mut self);
+    ///
+    /// # Errors
+    /// A staging I/O failure, possibly after a partial reset.
+    fn reset(&mut self) -> Result<(), UpdateError>;
     /// Write `chunk` at `offset`, which may not be beyond the end of what is staged.
     ///
     /// # Errors
-    /// [`UpdateError::StagingGap`] for an offset beyond the end, [`UpdateError::InsufficientCapacity`] for a write past the capacity.
+    /// [`UpdateError::StagingGap`] for an offset beyond the end, [`UpdateError::InsufficientCapacity`] for a write past capacity,
+    /// or a staging I/O failure, possibly after a partial write.
     fn write(&mut self, offset: usize, chunk: &[u8]) -> Result<(), UpdateError>;
-    fn sync(&mut self);
-    fn truncate(&mut self, len: usize);
-    fn staged_len(&self) -> usize;
-    /// Copy up to `out.len()` staged bytes starting at `offset`; returns how many were copied.
-    fn read_at(&self, offset: usize, out: &mut [u8]) -> usize;
+    /// Make all prior artifact, manifest and length changes durable before returning success.
+    ///
+    /// # Errors
+    /// A staging I/O failure. The caller must treat durability as unknown and reopen.
+    fn sync(&mut self) -> Result<(), UpdateError>;
+    /// Discard bytes after `len`; never extend a short artifact with zeroes.
+    ///
+    /// # Errors
+    /// [`UpdateError::StagingGap`] when `len` exceeds the current length, or a staging I/O failure.
+    fn truncate(&mut self, len: usize) -> Result<(), UpdateError>;
+    /// # Errors
+    /// A staging I/O failure.
+    fn staged_len(&self) -> Result<usize, UpdateError>;
+    /// Copy up to `out.len()` bytes from `offset`; return how many were read, which must not exceed `out.len()`.
+    ///
+    /// # Errors
+    /// A staging I/O failure.
+    fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<usize, UpdateError>;
 }
 
 /// An in-memory staging medium with the faults the tests inject: a power cut that keeps the synced bytes and a torn prefix of the rest,
@@ -219,18 +252,26 @@ impl Staging for MemStaging {
         self.capacity
     }
 
-    fn manifest(&self) -> Option<Vec<u8>> {
-        self.manifest.clone()
+    fn manifest(&self) -> Result<Option<Vec<u8>>, UpdateError> {
+        Ok(self.manifest.clone())
     }
 
-    fn put_manifest(&mut self, raw: &[u8]) {
+    fn put_manifest(&mut self, raw: &[u8]) -> Result<(), UpdateError> {
+        if raw.is_empty() {
+            return Err(UpdateError::ManifestTooShort);
+        }
+        if raw.len() > MAX_MANIFEST {
+            return Err(UpdateError::ManifestTooLong);
+        }
         self.manifest = Some(raw.to_vec());
+        Ok(())
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), UpdateError> {
         self.manifest = None;
         self.data.clear();
         self.synced = 0;
+        Ok(())
     }
 
     fn write(&mut self, offset: usize, chunk: &[u8]) -> Result<(), UpdateError> {
@@ -250,36 +291,41 @@ impl Staging for MemStaging {
         Ok(())
     }
 
-    fn sync(&mut self) {
+    fn sync(&mut self) -> Result<(), UpdateError> {
         self.synced = self.data.len();
+        Ok(())
     }
 
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, len: usize) -> Result<(), UpdateError> {
+        if len > self.data.len() {
+            return Err(UpdateError::StagingGap);
+        }
         self.data.truncate(len);
         self.synced = self.synced.min(len);
+        Ok(())
     }
 
-    fn staged_len(&self) -> usize {
-        self.data.len()
+    fn staged_len(&self) -> Result<usize, UpdateError> {
+        Ok(self.data.len())
     }
 
-    fn read_at(&self, offset: usize, out: &mut [u8]) -> usize {
+    fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<usize, UpdateError> {
         let Some(rest) = self.data.get(offset..) else {
-            return 0;
+            return Ok(0);
         };
         let n = rest.len().min(out.len());
         out[..n].copy_from_slice(&rest[..n]);
-        n
+        Ok(n)
     }
 }
 
 /// The staged bytes against the manifest: a short artifact, a long one and a wrong one are three different refusals.
 ///
 /// # Errors
-/// [`UpdateError::ArtifactTruncated`], [`UpdateError::ArtifactOversized`] or [`UpdateError::ArtifactDigestMismatch`].
+/// [`UpdateError::ArtifactTruncated`], [`UpdateError::ArtifactOversized`], [`UpdateError::ArtifactDigestMismatch`], or a staging I/O failure.
 pub fn check_artifact<G: Staging + ?Sized>(m: &Manifest, staging: &G) -> Result<(), UpdateError> {
     use sha2::{Digest, Sha256};
-    let total = staging.staged_len();
+    let total = staging.staged_len()?;
     let size = m.artifact_size as usize;
     if total < size {
         return Err(UpdateError::ArtifactTruncated);
@@ -292,7 +338,10 @@ pub fn check_artifact<G: Staging + ?Sized>(m: &Manifest, staging: &G) -> Result<
     let mut offset = 0;
     while offset < total {
         let want = READ_BLOCK.min(total - offset);
-        let got = staging.read_at(offset, &mut block[..want]);
+        let got = staging.read_at(offset, &mut block[..want])?;
+        if got > want {
+            return Err(UpdateError::StagingIo);
+        }
         if got == 0 {
             return Err(UpdateError::ArtifactTruncated);
         }
@@ -334,6 +383,8 @@ pub struct Engine<S: Storage, G: Staging> {
     cache: Option<Manifest>,
     /// Bytes of the artifact written so far in this process.
     live: usize,
+    /// A staging fault may have partially changed the medium. Only reopening can restore a known position.
+    staging_poisoned: bool,
 }
 
 impl<S: Storage, G: Staging> Engine<S, G> {
@@ -345,7 +396,8 @@ impl<S: Storage, G: Staging> Engine<S, G> {
     /// never consults the update record, so a stage is not refused for being in progress.
     ///
     /// # Errors
-    /// [`UpdateError::CorruptState`] for a journal record this code cannot read, or a journal fault while dropping an unresumable update.
+    /// [`UpdateError::CorruptState`] for a record this code cannot read or an impossible checkpoint,
+    /// [`UpdateError::ArtifactTruncated`] for a lost committed prefix, a staging failure, or a journal fault while dropping an unresumable update.
     pub fn open(journal: Journal<S>, staging: G, policy: Policy) -> Result<Self, UpdateError> {
         let mut engine = Self {
             journal,
@@ -353,24 +405,36 @@ impl<S: Storage, G: Staging> Engine<S, G> {
             policy,
             cache: None,
             live: 0,
+            staging_poisoned: false,
         };
+        engine.ensure_ready()?;
         let Some(update) = engine.update()? else {
             return Ok(engine);
         };
         let state = engine.dynamic()?;
         let resumed = engine
             .staging
-            .manifest()
+            .manifest()?
             .filter(|copy| crate::sha256(&[copy.as_slice()]) == update.sha)
-            .and_then(|copy| policy::admit(&engine.policy, &state, &copy).ok());
+            .and_then(|copy| policy::admit(&engine.policy, &state, &copy).ok())
+            .filter(|admitted| engine.fits_staging(&admitted.manifest));
         let Some(admitted) = resumed else {
             engine.commit(Vec::new(), &[KEY_UPDATE], None)?;
             return Ok(engine);
         };
         let m = admitted.manifest;
+        if update.staged > m.artifact_size
+            || (update.phase != Phase::Staging && update.staged != m.artifact_size)
+        {
+            return Err(UpdateError::CorruptState);
+        }
         if update.phase == Phase::Staging {
             let checkpoint = update.staged as usize;
-            engine.staging.truncate(checkpoint);
+            if engine.staging.staged_len()? < checkpoint {
+                return Err(UpdateError::ArtifactTruncated);
+            }
+            engine.staging.truncate(checkpoint)?;
+            engine.staging.sync()?;
             engine.live = checkpoint;
         } else {
             engine.live = m.artifact_size as usize;
@@ -499,6 +563,32 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         })
     }
 
+    fn fits_staging(&self, manifest: &Manifest) -> bool {
+        u64::from(manifest.artifact_size) + u64::from(self.policy.reserve)
+            <= u64::from(self.staging.capacity())
+    }
+
+    fn ensure_ready(&self) -> Result<(), UpdateError> {
+        if self.staging_poisoned {
+            return Err(UpdateError::StagingPoisoned);
+        }
+        if self.journal.is_poisoned() {
+            return Err(franken_journal::JournalError::Poisoned.into());
+        }
+        Ok(())
+    }
+
+    fn staging_operation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut G) -> Result<T, UpdateError>,
+    ) -> Result<T, UpdateError> {
+        let result = operation(&mut self.staging);
+        if result.is_err() {
+            self.staging_poisoned = true;
+        }
+        result
+    }
+
     // ---- one journal transaction per transition
 
     fn commit(
@@ -538,15 +628,21 @@ impl<S: Storage, G: Staging> Engine<S, G> {
     /// Admit a candidate and open its stage. Nothing is written to the journal or the staging medium unless the candidate is admitted.
     ///
     /// # Errors
-    /// [`UpdateError::UpdateInProgress`], any refusal of [`policy::admit`], or a journal fault.
+    /// [`UpdateError::UpdateInProgress`], any refusal of [`policy::admit`], a staging failure, or a journal fault.
+    /// All transitions refuse [`UpdateError::StagingPoisoned`] after a staging failure until the engine is reopened.
     pub fn begin_stage(&mut self, raw: &[u8]) -> Result<Admitted, UpdateError> {
+        self.ensure_ready()?;
         if self.update()?.is_some() {
             return Err(UpdateError::UpdateInProgress);
         }
         let state = self.dynamic()?;
         let admitted = policy::admit(&self.policy, &state, raw)?;
-        self.staging.reset();
-        self.staging.put_manifest(raw);
+        if !self.fits_staging(&admitted.manifest) {
+            return Err(UpdateError::InsufficientCapacity);
+        }
+        self.staging_operation(G::reset)?;
+        self.staging_operation(|staging| staging.put_manifest(raw))?;
+        self.staging_operation(G::sync)?;
         let record = Upd {
             phase: Phase::Staging,
             sha: admitted.manifest.sha256,
@@ -564,6 +660,7 @@ impl<S: Storage, G: Staging> Engine<S, G> {
     /// # Errors
     /// [`UpdateError::NotStaging`], [`UpdateError::ArtifactOversized`] (nothing is written), the staging medium's refusals, or a journal fault.
     pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), UpdateError> {
+        self.ensure_ready()?;
         let update = self
             .update()?
             .filter(|u| u.phase == Phase::Staging)
@@ -573,28 +670,36 @@ impl<S: Storage, G: Staging> Engine<S, G> {
             .as_ref()
             .map(|m| m.artifact_size as usize)
             .ok_or(UpdateError::NotStaging)?;
-        if self.live.saturating_add(chunk.len()) > size {
-            return Err(UpdateError::ArtifactOversized);
-        }
-        self.staging.write(self.live, chunk)?;
-        self.live += chunk.len();
-        if self.live.saturating_sub(update.staged as usize) >= CHECKPOINT {
-            self.staging.sync();
-            let staged = u32::try_from(self.live).map_err(|_| UpdateError::CorruptState)?;
+        let next = self
+            .live
+            .checked_add(chunk.len())
+            .filter(|&end| end <= size)
+            .ok_or(UpdateError::ArtifactOversized)?;
+        let offset = self.live;
+        self.staging_operation(|staging| staging.write(offset, chunk))?;
+        if next.saturating_sub(update.staged as usize) >= CHECKPOINT {
+            self.staging_operation(G::sync)?;
+            let staged = u32::try_from(next).map_err(|_| UpdateError::CorruptState)?;
             let record = Upd { staged, ..update };
             self.commit(vec![(KEY_UPDATE, record.pack())], &[], None)?;
         }
+        self.live = next;
         Ok(())
     }
 
     /// Check the staged bytes against the manifest. A wrong artifact clears the stage and remembers the candidate as failed; a short one keeps
-    /// the stage open so the missing bytes can be sent.
+    /// the stage open so the missing bytes can be sent. An I/O failure cannot condemn a candidate: it preserves the journal and poisons this
+    /// engine until it is reopened.
     fn verify_staged(&mut self, sha: [u8; 32], m: &Manifest) -> Result<(), UpdateError> {
         if let Err(error) = check_artifact(m, &self.staging) {
-            if error != UpdateError::ArtifactTruncated {
-                self.commit(vec![(KEY_FAILED, pack_failed(sha))], &[KEY_UPDATE], None)?;
-                self.cache = None;
-                self.live = 0;
+            match error {
+                UpdateError::ArtifactOversized | UpdateError::ArtifactDigestMismatch => {
+                    self.commit(vec![(KEY_FAILED, pack_failed(sha))], &[KEY_UPDATE], None)?;
+                    self.cache = None;
+                    self.live = 0;
+                }
+                UpdateError::ArtifactTruncated => {}
+                _ => self.staging_poisoned = true,
             }
             return Err(error);
         }
@@ -603,14 +708,15 @@ impl<S: Storage, G: Staging> Engine<S, G> {
 
     /// # Errors
     /// [`UpdateError::NotStaging`], [`UpdateError::ArtifactTruncated`], [`UpdateError::ArtifactOversized`],
-    /// [`UpdateError::ArtifactDigestMismatch`], or a journal fault.
+    /// [`UpdateError::ArtifactDigestMismatch`], a staging failure, or a journal fault.
     pub fn finish_stage(&mut self) -> Result<(), UpdateError> {
+        self.ensure_ready()?;
         let update = self
             .update()?
             .filter(|u| u.phase == Phase::Staging)
             .ok_or(UpdateError::NotStaging)?;
         let m = self.cache.clone().ok_or(UpdateError::NotStaging)?;
-        self.staging.sync();
+        self.staging_operation(G::sync)?;
         self.verify_staged(update.sha, &m)?;
         let record = Upd {
             phase: Phase::Staged,
@@ -624,8 +730,9 @@ impl<S: Storage, G: Staging> Engine<S, G> {
     /// Start the trial: the bytes now on the medium are verified again, then the trial begins with `TRIAL_BOOTS` boots left.
     ///
     /// # Errors
-    /// [`UpdateError::NotStaged`], an artifact refusal (bit rot clears the stage), or a journal fault.
+    /// [`UpdateError::NotStaged`], an artifact refusal (bit rot clears the stage), a staging failure, or a journal fault.
     pub fn activate(&mut self) -> Result<(), UpdateError> {
+        self.ensure_ready()?;
         let update = self
             .update()?
             .filter(|u| u.phase == Phase::Staged)
@@ -645,6 +752,7 @@ impl<S: Storage, G: Staging> Engine<S, G> {
     /// # Errors
     /// [`UpdateError::NothingToAbort`], [`UpdateError::TrialInProgress`], or a journal fault.
     pub fn abort(&mut self) -> Result<(), UpdateError> {
+        self.ensure_ready()?;
         match self.update()? {
             None => Err(UpdateError::NothingToAbort),
             Some(u) if u.phase == Phase::Trial => Err(UpdateError::TrialInProgress),
@@ -657,18 +765,20 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         }
     }
 
-    /// Report how a trial boot went. A healthy boot installs the image and raises the floor in one transaction; an unhealthy one spends a
-    /// boot, and the last one rolls back and remembers the candidate as failed.
+    /// Report how a trial boot went. A healthy report re-verifies the staged image, then installs it and raises the floor in one transaction;
+    /// an unhealthy one spends a boot, and the last one rolls back and remembers the candidate as failed.
     ///
     /// # Errors
-    /// [`UpdateError::NotInTrial`], or a journal fault.
+    /// [`UpdateError::NotInTrial`], an artifact refusal, a staging failure, or a journal fault.
     pub fn report_boot(&mut self, healthy: bool) -> Result<BootOutcome, UpdateError> {
+        self.ensure_ready()?;
         let update = self
             .update()?
             .filter(|u| u.phase == Phase::Trial)
             .ok_or(UpdateError::NotInTrial)?;
         let m = self.cache.clone().ok_or(UpdateError::NotInTrial)?;
         if healthy {
+            self.verify_staged(update.sha, &m)?;
             let installed = Installed::of(&m).pack();
             self.commit(
                 vec![(KEY_INSTALLED, installed)],

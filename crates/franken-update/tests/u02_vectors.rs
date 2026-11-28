@@ -60,9 +60,11 @@ const FAMILIES: [(&str, &str); 9] = [
 
 /// Codes of the crate that no vector can name: tests in this crate reach them directly (the board profile gate and the unknown ISA in
 /// `a_profile_that_fails_its_own_gate_or_names_an_unknown_isa_is_not_a_board`, a gap in the staging medium and a record the journal holds that
-/// this code cannot read in `u02_restart.rs`).
-const OUTSIDE_THE_VECTORS: [&str; 4] = [
+/// this code cannot read in `u02_restart.rs`, and I/O failures and poisoned staging in `u02_staging_failures.rs`).
+const OUTSIDE_THE_VECTORS: [&str; 6] = [
     "staging_gap",
+    "staging_io",
+    "staging_poisoned",
     "profile_invalid",
     "isa_unsupported",
     "corrupt_state",
@@ -648,7 +650,10 @@ fn run_script(d: &Value, script: &Value) {
             }
             "swap_manifest" => {
                 let other = unhex(&assets["manifests"][text(op, "manifest")]);
-                engine.staging_mut().put_manifest(&other);
+                engine
+                    .staging_mut()
+                    .put_manifest(&other)
+                    .expect("bounded manifest");
                 Ok("swapped")
             }
             other => panic!("{id}: unknown operation `{other}`"),
