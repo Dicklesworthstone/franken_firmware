@@ -17,6 +17,7 @@ use franken_platform::layer::PlatformLayer;
 use franken_platform::ops::KernelOps;
 use franken_stream::carrier::{DatagramPort, PollReport};
 use franken_stream::playout::{BLOCK_FRAMES, BLOCK_PAYLOAD_BYTES, Outcome, Poll, frames_to_ns};
+use serde::Serialize;
 
 use crate::clock_view::ClockViewBridge;
 use crate::media_playout::{Preparation, PreparedBlock, StartRefusal};
@@ -166,6 +167,28 @@ pub enum OwnerStep {
     Waiting,
     Tick(TickReport),
     Complete,
+}
+
+/// First timing refusal, retained as fixed-size data for the protected process
+/// runner. This does not change a deadline or authorize late output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TimingFault {
+    pub phase: &'static str,
+    pub observed_group_ns: u64,
+    /// None only if the upper time bound cannot be represented.
+    pub observed_upper_ns: Option<u64>,
+    /// Exact failed comparison boundary. For a quiet N04 decision this is its
+    /// presentation time; preparation_code distinguishes silence from lateness.
+    pub deadline_ns: Option<u64>,
+    pub clock_uncertainty_ns: u64,
+    pub mapping_uncertainty_ns: u64,
+    pub render_tick: u64,
+    pub next_slot_index: Option<u64>,
+    pub next_slot_deadline_tick: Option<u64>,
+    pub next_slot_presentation_tick: Option<u64>,
+    pub block_in_progress: bool,
+    pub prepared_block: Option<u64>,
+    pub preparation_code: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -343,6 +366,7 @@ pub struct NetworkRender<P: DatagramPort, O: KernelOps, B: DeviceBackend> {
     desired_muted: bool,
     final_feedback: Option<FinalFeedbackState>,
     final_feedback_locked: bool,
+    first_timing_fault: Option<TimingFault>,
 }
 
 impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
@@ -453,6 +477,7 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
             desired_muted: false,
             final_feedback: None,
             final_feedback_locked: false,
+            first_timing_fault: None,
         })
     }
 
@@ -495,6 +520,49 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
     #[must_use]
     pub fn final_padding_pulled(&self) -> u64 {
         self.pcm.padding_pulled
+    }
+
+    #[must_use]
+    pub const fn first_timing_fault(&self) -> Option<TimingFault> {
+        self.first_timing_fault
+    }
+
+    fn timing_failure(
+        &mut self,
+        phase: &'static str,
+        view: franken_stream::playout::ClockView,
+        deadline_ns: Option<u64>,
+        poll: Option<Poll>,
+    ) -> NetworkRenderError {
+        if self.first_timing_fault.is_none() {
+            let slot = self.render.next_slot();
+            let (prepared_block, preparation_code) = match poll {
+                Some(Poll::Decision(decision)) => {
+                    (Some(decision.block), Some(decision.outcome.code()))
+                }
+                Some(Poll::Pending) => (None, Some("pending")),
+                Some(Poll::ClockUnusable) => (None, Some("clock_unusable")),
+                Some(Poll::ClockRegression) => (None, Some("clock_regression")),
+                Some(Poll::NotBound) => (None, Some("not_bound")),
+                None => (None, None),
+            };
+            self.first_timing_fault = Some(TimingFault {
+                phase,
+                observed_group_ns: view.group_ns,
+                observed_upper_ns: view.group_ns.checked_add(view.uncertainty_ns),
+                deadline_ns,
+                clock_uncertainty_ns: view.uncertainty_ns,
+                mapping_uncertainty_ns: self.mapping.uncertainty_ns,
+                render_tick: self.render.now(),
+                next_slot_index: slot.map(|slot| slot.index),
+                next_slot_deadline_tick: slot.map(|slot| slot.deadline_tick),
+                next_slot_presentation_tick: slot.map(|slot| slot.presentation_tick),
+                block_in_progress: self.render.block_in_progress(),
+                prepared_block,
+                preparation_code,
+            });
+        }
+        NetworkRenderError::Timeline
     }
 
     /// Pin the trusted controller identity that may refresh this epoch's clock.
@@ -1198,7 +1266,12 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
                             .ok_or(NetworkRenderError::Clock)?
                             > block.decision.submit_deadline_ns
                         {
-                            return Err(NetworkRenderError::Timeline);
+                            return Err(self.timing_failure(
+                                "prepared_deadline",
+                                view,
+                                Some(block.decision.submit_deadline_ns),
+                                Some(Poll::Decision(block.decision)),
+                            ));
                         }
                         self.pcm.offer(block, &bytes)?;
                     }
@@ -1206,7 +1279,18 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
                         poll: Poll::Pending,
                         ..
                     } => {}
-                    Preparation::Quiet { .. } => return Err(NetworkRenderError::Timeline),
+                    Preparation::Quiet { poll, .. } => {
+                        let deadline = match poll {
+                            Poll::Decision(decision) => Some(decision.presentation_ns),
+                            _ => None,
+                        };
+                        return Err(self.timing_failure(
+                            "preparation_quiet",
+                            view,
+                            deadline,
+                            Some(poll),
+                        ));
+                    }
                     Preparation::Refused(_)
                     | Preparation::TimingUnavailable
                     | Preparation::Misconfigured(_) => return Err(NetworkRenderError::Clock),
@@ -1277,11 +1361,10 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
         if view.group_ns.saturating_sub(view.uncertainty_ns) < tick_latest {
             return Ok(OwnerStep::Waiting);
         }
-        if self
-            .busy_deadline_ns
-            .is_some_and(|deadline| view_latest > deadline)
+        if let Some(deadline) = self.busy_deadline_ns
+            && view_latest > deadline
         {
-            return Err(NetworkRenderError::Timeline);
+            return Err(self.timing_failure("busy_deadline", view, Some(deadline), None));
         }
         let required = usize::try_from(slot.required_source_frames)
             .map_err(|_| NetworkRenderError::Capacity)?;
@@ -1308,7 +1391,12 @@ impl<P: DatagramPort, O: KernelOps, B: DeviceBackend> NetworkRender<P, O, B> {
             .ok_or(NetworkRenderError::Mapping)?;
         if !history_drained {
             if view_latest > deadline.saturating_sub(self.mapping.uncertainty_ns) {
-                return Err(NetworkRenderError::Timeline);
+                return Err(self.timing_failure(
+                    "submission_deadline",
+                    view,
+                    Some(deadline.saturating_sub(self.mapping.uncertainty_ns)),
+                    None,
+                ));
             }
             if !available
                 && !slot.in_progress

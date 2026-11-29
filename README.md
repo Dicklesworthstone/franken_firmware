@@ -216,6 +216,50 @@ This checks two- and three-member local groups and wrong-key member
 isolation. It neither discovers Sonos devices nor establishes physical
 output synchronization, native service support, or production group control.
 
+### Protected output through the retained HAL model
+
+An explicit build with the `harness` feature also provides
+`--source-loopback-render`. This receiver carries the same authenticated
+finite source through N04 playout, D03 resampling, D02 per-driver protection,
+and the retained HAL model. Select the synthetic two-channel Play:1 or
+five-channel Play:5 profile with `--board play1` or `--board play5`.
+The default device build excludes this adapter.
+
+The receiver accepts `KEY` and `START sender-control anchor-ns frame-count`
+on stdin. Its finite horizon is bounded to one million source frames.
+`END frame-count` permits completion after sender credit has drained; `STOP`
+cancels the source. Completion and cancellation both retain buffers until
+the HAL acknowledges stop. Output is created exclusively and exported as
+JSONL with every submitted big-endian driver sample, channel count, frame
+position, and nominal presentation time. A capture limit or outstanding
+buffer cannot be reported as a complete capture. Successful completion also
+requires every declared source frame: a naturally finished timeline that
+concealed a missing packet or filled a short packet with silence is refused.
+Settled partial output remains available for diagnostics.
+
+Run the protected-output check against an already built harness executable:
+
+```bash
+scripts/e2e/run-source-protected --binary target/debug/franken-speaker \
+  --output-dir build/source-protected-new-run
+```
+
+It runs five process cases: Vorbis/Play:1, longer MP3/Play:5, wrong-key
+rejection, a short authenticated packet, and a missing middle packet. The
+two incomplete-source cases require the receiver to refuse success after
+the finite timeline has naturally finished and the HAL has released every
+buffer. An independent Python scalar filter chain checks every driver sample
+in the complete-source cases, including startup fades and finite tail
+padding, against the committed codec references. The comparison performs
+no alignment search, trimming, or amplitude rescaling. It also checks exact
+frame/channel ordering, the complete source horizon, acknowledged stop,
+and zero remaining buffer custody.
+
+The board calibration, HAL, device tick mapping and render-cost input are
+explicit host fixtures. Capture copies allocate on the host. These results
+do not qualify a real driver, acoustic calibration, distributed clock,
+physical playback, native provider, or target real-time/memory budget.
+
 ## Safety and scope
 
 This repo never touches hardware. Flashing, device experiments and

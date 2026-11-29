@@ -103,6 +103,8 @@ fn main() -> ExitCode {
         "--source-loopback-send" | "--source-loopback-receive" => {
             source_runtime_cli::main(mode, &args[2..])
         }
+        #[cfg(feature = "harness")]
+        "--source-loopback-render" => source_runtime_cli::main(mode, &args[2..]),
         "--services" => services(),
         "--catalog" => {
             let catalog = canonical_board_catalog();
@@ -151,9 +153,9 @@ fn main() -> ExitCode {
             franken_speaker::control_restart::main(&args[2..])
         }
         #[cfg(not(feature = "harness"))]
-        "--virtual-house" | "--self-test" => {
+        "--virtual-house" | "--self-test" | "--source-loopback-render" => {
             eprintln!(
-                "this build has no Virtual House harness; rebuild with `--features harness` to run {mode}"
+                "this build has no offline harness; rebuild with `--features harness` to run {mode}"
             );
             ExitCode::from(2)
         }

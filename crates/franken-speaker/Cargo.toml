@@ -41,7 +41,7 @@ default = []
 # Explicit regular-file child-process prototype; no harness or test-support edge.
 journal-process = []
 # The Virtual House harness (`--virtual-house`, `--self-test`). Never part of a device image.
-harness = ["dep:franken-test-support"]
+harness = ["dep:franken-test-support", "franken-platform/sim"]
 # Native services and artwork (P01 BLK-006). Each is named in the P01 workspace contract (`cargo_feature`, owner_crate =
 # "franken-speaker"), a profile that disables one is built without its flag, and `services::report()` says whether this build
 # selected it. No provider code is behind any flag yet: a selected service reports selected, unimplemented, unqualified, never

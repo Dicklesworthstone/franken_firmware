@@ -3,6 +3,9 @@
 //! This uses a caller-provisioned local fixture key and loopback sockets. It does
 //! not discover peers, contact a provider, present to a device, or qualify N03.
 
+#[cfg(feature = "harness")]
+mod protected;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -134,6 +137,7 @@ fn all_peers_queued(outcome: &N01IsolatedOutcome, peers: &[LoopbackPeer]) -> Res
     Ok(all_queued)
 }
 
+#[derive(Clone)]
 struct HostClock {
     instant: Instant,
     host_ns: u64,
@@ -1115,6 +1119,20 @@ fn run(mode: &str, args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let epoch = required("--epoch")?.parse().map_err(|_| "invalid epoch")?;
     match mode {
+        #[cfg(feature = "harness")]
+        "--source-loopback-render"
+            if options.len() == 5 || (options.len() == 6 && options.contains_key("--peer-id")) =>
+        {
+            let peer = peer_id(options.get("--peer-id").copied().unwrap_or("1"))?;
+            protected::receive(
+                required("--output")?,
+                required("--board")?,
+                timeout,
+                stream,
+                epoch,
+                peer,
+            )
+        }
         "--source-loopback-receive"
             if options.len() == 4 || (options.len() == 5 && options.contains_key("--peer-id")) =>
         {

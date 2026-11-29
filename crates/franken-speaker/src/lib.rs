@@ -28,6 +28,8 @@ pub mod journal_process;
 pub mod media_playout;
 pub mod net_carrier;
 pub mod network_render;
+#[cfg(any(test, feature = "harness"))]
+pub mod offline_render;
 pub mod output_fence;
 pub mod platform_start;
 pub mod render;
