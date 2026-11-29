@@ -75,6 +75,12 @@ pub enum UpdateError {
     NotInTrial,
     NothingToAbort,
     TrialInProgress,
+    /// A tracked trial must report its reserved ticket, including between attempts.
+    TrialTicketRequired,
+    /// The report does not name the one currently pending trial attempt.
+    TrialTicketMismatch,
+    /// The durable attempt sequence cannot advance without reusing a ticket.
+    TrialSequenceExhausted,
     StagingGap,
     /// A staging operation failed. Its on-disk outcome may be unknown; reopen before continuing.
     StagingIo,
@@ -136,6 +142,9 @@ pub const ALL_CODES: &[&str] = &[
     "not_in_trial",
     "nothing_to_abort",
     "trial_in_progress",
+    "trial_ticket_required",
+    "trial_ticket_mismatch",
+    "trial_sequence_exhausted",
     "staging_gap",
     "staging_io",
     "staging_poisoned",
@@ -195,6 +204,9 @@ impl UpdateError {
             Self::NotInTrial => "not_in_trial",
             Self::NothingToAbort => "nothing_to_abort",
             Self::TrialInProgress => "trial_in_progress",
+            Self::TrialTicketRequired => "trial_ticket_required",
+            Self::TrialTicketMismatch => "trial_ticket_mismatch",
+            Self::TrialSequenceExhausted => "trial_sequence_exhausted",
             Self::StagingGap => "staging_gap",
             Self::StagingIo => "staging_io",
             Self::StagingPoisoned => "staging_poisoned",

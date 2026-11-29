@@ -68,7 +68,10 @@ class ReferenceAndVectors(Base):
         found = set(re.findall(r'"refuse":"([a-z_]+)"', read(mv.OUT).replace(": ", ":")))
         listed = set(re.findall(r'^    "([a-z_]+)",$', read(CRATE, "src", "lib.rs").split("pub const ALL_CODES")[1].split("];")[0], re.M))
         self.assertTrue(found <= listed, sorted(found - listed))
-        self.assertEqual(listed - found, {"staging_gap", "staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state"})
+        self.assertEqual(listed - found, {
+            "staging_gap", "staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state",
+            "trial_ticket_required", "trial_ticket_mismatch", "trial_sequence_exhausted",
+        })
 
 
 class Oracle(unittest.TestCase):
@@ -344,7 +347,12 @@ class RustAgreement(Base):
         self.assertEqual(listed, arms, "every code in the list has an arm in `code()` and the reverse")
         used = set(re.findall(r'Refusal\("([a-z_]+)"\)', read(HERE, "reference.py")))
         self.assertTrue(used - {"mark_regressed", "staging_manifest_mismatch"} <= listed, sorted(used - listed))
-        self.assertEqual(listed - used, {"staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state"})
+        # The independent model retains the legacy report-based trial contract. Ticket
+        # refusals are covered directly against the real journal in u02_trial_boots.rs.
+        self.assertEqual(listed - used, {
+            "staging_io", "staging_poisoned", "profile_invalid", "isa_unsupported", "corrupt_state",
+            "trial_ticket_required", "trial_ticket_mismatch", "trial_sequence_exhausted",
+        })
 
     def test_the_constants_agree(self) -> None:
         man, eng, pol = self.src["manifest.rs"], self.src["engine.rs"], self.src["policy.rs"]
@@ -572,9 +580,9 @@ class RustInventoryAgrees(Base):
 
     def test_the_exempt_codes_the_families_and_the_decisions_are_what_the_sources_say(self) -> None:
         listed = set(re.findall(r'^    "([a-z_]+)",$', self.lib.split("pub const ALL_CODES")[1].split("];")[0], re.M))
-        outside = set(re.findall(r'"([a-z_]+)"', self.block("const OUTSIDE_THE_VECTORS: [&str; 6] = [")))
+        outside = set(re.findall(r'"([a-z_]+)"', self.block("const OUTSIDE_THE_VECTORS: [&str; 9] = [")))
         self.assertTrue(outside <= listed)
-        self.assertEqual(self.named(), listed - outside, "every code of the crate is exercised by a vector except the exempt six, and no vector names another")
+        self.assertEqual(self.named(), listed - outside, "every code of the crate is exercised by a vector except the nine covered directly in Rust, and no vector names another")
         decisions = set(re.findall(r'"([a-z_]+)"', self.block("const GROUP_CODES: [&str; 4] = [")))
         self.assertEqual({v["expect"]["code"] for v in self.doc["group"]}, decisions)
         answered = set(re.findall(r'"code": "([a-z_]+)"', read(HERE, "reference.py").split("def group_decision")[1].split("def rollback_decision")[0]))
@@ -671,7 +679,7 @@ class Contract(Base):
 
     def test_it_does_not_claim_what_it_does_not_have(self) -> None:
         for phrase in ("Not a claim of A/B capacity", "Not a vendor acceptance claim and not a bypass", "No SSH server exists in the current", "**Not claimed:**",
-                       "Rust crate has not been compiled or run", "a test oracle only and ships nowhere"):
+                       "no result qualifies target flash", "a test oracle only and ships nowhere"):
             self.assertIn(phrase, self.text)
 
 

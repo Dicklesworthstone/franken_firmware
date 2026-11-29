@@ -26,15 +26,18 @@ use crate::policy::{self, Admitted, Dynamic, Installed, Policy};
 
 /// Bytes of staged artifact between two persisted checkpoints.
 pub const CHECKPOINT: usize = 64;
-/// Unhealthy boots a trial image may have before it is rolled back.
+/// Unhealthy or unreported reserved boots a trial image may have before it is rolled back.
 pub const TRIAL_BOOTS: u8 = 3;
 pub const KEY_INSTALLED: &[u8] = b"u02.inst";
 pub const KEY_UPDATE: &[u8] = b"u02.upd";
 pub const KEY_FAILED: &[u8] = b"u02.fail";
 pub const MARK_FLOOR: &[u8] = b"u02.floor";
+/// Never reset when a candidate is dropped, installed or rolled back.
+pub const MARK_BOOT_SEQUENCE: &[u8] = b"u02.boot_seq";
 const READ_BLOCK: usize = 256;
 const UPDATE_LEN: usize = 39;
 const FAILED_LEN: usize = 33;
+const TRACKED_UPDATE_LEN: usize = UPDATE_LEN + 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -74,6 +77,60 @@ impl BootOutcome {
     }
 }
 
+/// Identity of one durably reserved offline trial attempt.
+///
+/// The sequence fences late reports across attempts and candidates. This is a correlation
+/// token for a trusted supervisor, not cryptographic proof of which image actually ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialBootTicket {
+    pub manifest_sha256: [u8; 32],
+    pub sequence: u64,
+}
+
+/// A supervisor may start a candidate only after receiving `Reserved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialBootDecision {
+    Reserved(TrialBootTicket),
+    /// The last reserved attempt was never reported; the old installed image remains selected.
+    RolledBack,
+}
+
+/// Retained after an unhealthy report so an opted-in trial cannot fall back to untracked reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BootRecord {
+    ticket: TrialBootTicket,
+    pending: bool,
+}
+
+impl BootRecord {
+    fn pack(self, update: Upd) -> Vec<u8> {
+        let mut out = update.pack();
+        out[0] = 2;
+        out.push(u8::from(self.pending));
+        out.extend_from_slice(&self.ticket.sequence.to_be_bytes());
+        out
+    }
+
+    fn unpack(raw: &[u8]) -> Option<Self> {
+        if raw.len() != TRACKED_UPDATE_LEN || raw[0] != 2 || raw[39] > 1 {
+            return None;
+        }
+        let mut sha = [0; 32];
+        sha.copy_from_slice(&raw[2..34]);
+        let sequence = u64::from_be_bytes(raw[40..48].try_into().ok()?);
+        if sequence == 0 {
+            return None;
+        }
+        Some(Self {
+            ticket: TrialBootTicket {
+                manifest_sha256: sha,
+                sequence,
+            },
+            pending: raw[39] == 1,
+        })
+    }
+}
+
 /// The record of an update in progress (`u02.upd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Upd {
@@ -103,7 +160,12 @@ impl Upd {
 
     #[must_use]
     pub fn unpack(raw: &[u8]) -> Option<Self> {
-        if raw.len() != UPDATE_LEN || raw[0] != 1 {
+        let tracked = match (raw.len(), raw.first().copied()) {
+            (UPDATE_LEN, Some(1)) => false,
+            (TRACKED_UPDATE_LEN, Some(2)) if BootRecord::unpack(raw).is_some() => true,
+            _ => return None,
+        };
+        if tracked && raw[1] != 3 {
             return None;
         }
         let phase = match raw[1] {
@@ -408,6 +470,7 @@ impl<S: Storage, G: Staging> Engine<S, G> {
             staging_poisoned: false,
         };
         engine.ensure_ready()?;
+        engine.boot_record()?;
         let Some(update) = engine.update()? else {
             return Ok(engine);
         };
@@ -517,6 +580,39 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         }
     }
 
+    fn boot_record(&self) -> Result<Option<BootRecord>, UpdateError> {
+        let Some(raw) = self.record(KEY_UPDATE) else {
+            return Ok(None);
+        };
+        if raw.first() != Some(&2) {
+            return Ok(None);
+        }
+        let boot = BootRecord::unpack(raw).ok_or(UpdateError::CorruptState)?;
+        let update = self.update()?.ok_or(UpdateError::CorruptState)?;
+        if update.phase != Phase::Trial
+            || update.sha != boot.ticket.manifest_sha256
+            || self.journal.state().marks.get(MARK_BOOT_SEQUENCE).copied()
+                != Some(boot.ticket.sequence)
+            || (!boot.pending && update.boots == TRIAL_BOOTS)
+        {
+            return Err(UpdateError::CorruptState);
+        }
+        Ok(Some(boot))
+    }
+
+    /// Recover the identity needed to report an already reserved attempt after reopening.
+    /// This observation does not reserve another boot or spend an attempt. A supervisor must
+    /// call [`Self::begin_trial_boot`] before each new candidate launch, including after a crash.
+    ///
+    /// # Errors
+    /// [`UpdateError::CorruptState`] for an inconsistent tracked-trial record.
+    pub fn pending_trial_boot(&self) -> Result<Option<TrialBootTicket>, UpdateError> {
+        Ok(self
+            .boot_record()?
+            .filter(|boot| boot.pending)
+            .map(|boot| boot.ticket))
+    }
+
     /// # Errors
     /// As [`Engine::update`].
     pub fn phase(&self) -> Result<Phase, UpdateError> {
@@ -597,14 +693,20 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         deletes: &[&'static [u8]],
         raise_floor: Option<u64>,
     ) -> Result<(), UpdateError> {
-        let mut ops = Vec::with_capacity(puts.len() + deletes.len() + 1);
-        for (key, value) in puts {
-            ops.push(Op::Put {
-                ns: Namespace::Records,
-                key: key.to_vec(),
-                value,
-            });
-        }
+        let raise = raise_floor.map(|value| (MARK_FLOOR, value));
+        self.commit_marks(puts, deletes, raise.as_slice())
+    }
+
+    fn commit_marks(
+        &mut self,
+        puts: Vec<(&'static [u8], Vec<u8>)>,
+        deletes: &[&'static [u8]],
+        raises: &[(&'static [u8], u64)],
+    ) -> Result<(), UpdateError> {
+        let mut ops = Vec::with_capacity(puts.len() + deletes.len() + raises.len());
+        // Validation applies operations to a private copy before publication. Removing
+        // retired records first lets a replacement fit a full bounded namespace without
+        // requiring a transient extra slot; the transaction remains atomic on recovery.
         for key in deletes {
             if self.record(key).is_some() {
                 ops.push(Op::Delete {
@@ -613,9 +715,16 @@ impl<S: Storage, G: Staging> Engine<S, G> {
                 });
             }
         }
-        if let Some(value) = raise_floor {
+        for (key, value) in puts {
+            ops.push(Op::Put {
+                ns: Namespace::Records,
+                key: key.to_vec(),
+                value,
+            });
+        }
+        for &(key, value) in raises {
             ops.push(Op::Raise {
-                key: MARK_FLOOR.to_vec(),
+                key: key.to_vec(),
                 value,
             });
         }
@@ -747,6 +856,94 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         self.commit(vec![(KEY_UPDATE, record.pack())], &[], None)
     }
 
+    /// Durably reserve the next offline trial attempt before a supervisor starts the candidate.
+    ///
+    /// An unresolved reservation means the previous attempt never reported. This call charges
+    /// that failure and reserves the next attempt in one transaction, or rolls back if all
+    /// `TRIAL_BOOTS` attempts were spent. `boots` includes the pending attempt. Tracked state
+    /// extends the same update record without consuming another Records slot; legacy v1
+    /// records remain readable. An explicit unhealthy report already charged its attempt
+    /// and is not charged a second time. Merely opening or inspecting an engine spends nothing.
+    ///
+    /// Each successful call requests a new launch: it is deliberately not an idempotent retry.
+    /// A ticket is returned only after journal sync succeeds. An ambiguous journal failure
+    /// requires reopening; never launch on an error or reuse an older ticket to launch again.
+    /// No boot selector, process launch, watchdog or hardware operation is performed here.
+    ///
+    /// # Errors
+    /// [`UpdateError::NotInTrial`], [`UpdateError::TrialSequenceExhausted`], an artifact refusal,
+    /// a staging failure, an inconsistent tracked-trial record, or a journal fault.
+    pub fn begin_trial_boot(&mut self) -> Result<TrialBootDecision, UpdateError> {
+        self.ensure_ready()?;
+        let mut update = self
+            .update()?
+            .filter(|u| u.phase == Phase::Trial)
+            .ok_or(UpdateError::NotInTrial)?;
+        let previous = self.boot_record()?;
+        if previous.is_some_and(|boot| boot.pending) {
+            if update.boots == 1 {
+                self.rollback_trial(update.sha)?;
+                return Ok(TrialBootDecision::RolledBack);
+            }
+            update.boots -= 1;
+        }
+        let sequence = self
+            .journal
+            .state()
+            .marks
+            .get(MARK_BOOT_SEQUENCE)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(UpdateError::TrialSequenceExhausted)?;
+        let manifest = self.cache.clone().ok_or(UpdateError::NotInTrial)?;
+        self.verify_staged(update.sha, &manifest)?;
+        let ticket = TrialBootTicket {
+            manifest_sha256: update.sha,
+            sequence,
+        };
+        self.commit_marks(
+            vec![(
+                KEY_UPDATE,
+                BootRecord {
+                    ticket,
+                    pending: true,
+                }
+                .pack(update),
+            )],
+            &[],
+            &[(MARK_BOOT_SEQUENCE, sequence)],
+        )?;
+        Ok(TrialBootDecision::Reserved(ticket))
+    }
+
+    /// Report the one pending reserved attempt. Late, duplicate, wrong-candidate and unreserved
+    /// reports leave every record unchanged. A healthy report still re-verifies the artifact and
+    /// publishes the installed image and security floor in the same transaction.
+    ///
+    /// # Errors
+    /// [`UpdateError::TrialTicketMismatch`] for a ticket that is not pending, an artifact refusal,
+    /// a staging failure, an inconsistent tracked-trial record, or a journal fault.
+    pub fn report_trial_boot(
+        &mut self,
+        ticket: TrialBootTicket,
+        healthy: bool,
+    ) -> Result<BootOutcome, UpdateError> {
+        self.ensure_ready()?;
+        let boot = self
+            .boot_record()?
+            .filter(|boot| boot.pending && boot.ticket == ticket)
+            .ok_or(UpdateError::TrialTicketMismatch)?;
+        self.finish_trial_report(healthy, Some(boot))
+    }
+
+    fn rollback_trial(&mut self, sha: [u8; 32]) -> Result<(), UpdateError> {
+        self.commit(vec![(KEY_FAILED, pack_failed(sha))], &[KEY_UPDATE], None)?;
+        self.cache = None;
+        self.live = 0;
+        Ok(())
+    }
+
     /// Give up on a stage that has not started its trial. The candidate is not marked failed.
     ///
     /// # Errors
@@ -767,11 +964,24 @@ impl<S: Storage, G: Staging> Engine<S, G> {
 
     /// Report how a trial boot went. A healthy report re-verifies the staged image, then installs it and raises the floor in one transaction;
     /// an unhealthy one spends a boot, and the last one rolls back and remembers the candidate as failed.
+    /// This compatibility API cannot account for an attempt that never reports. After the first
+    /// [`Self::begin_trial_boot`], this trial requires [`Self::report_trial_boot`] instead.
     ///
     /// # Errors
-    /// [`UpdateError::NotInTrial`], an artifact refusal, a staging failure, or a journal fault.
+    /// [`UpdateError::NotInTrial`], [`UpdateError::TrialTicketRequired`], an artifact refusal, a staging failure, or a journal fault.
     pub fn report_boot(&mut self, healthy: bool) -> Result<BootOutcome, UpdateError> {
         self.ensure_ready()?;
+        if self.boot_record()?.is_some() {
+            return Err(UpdateError::TrialTicketRequired);
+        }
+        self.finish_trial_report(healthy, None)
+    }
+
+    fn finish_trial_report(
+        &mut self,
+        healthy: bool,
+        boot: Option<BootRecord>,
+    ) -> Result<BootOutcome, UpdateError> {
         let update = self
             .update()?
             .filter(|u| u.phase == Phase::Trial)
@@ -792,16 +1002,20 @@ impl<S: Storage, G: Staging> Engine<S, G> {
         let boots = update.boots.saturating_sub(1);
         if boots > 0 {
             let record = Upd { boots, ..update };
-            self.commit(vec![(KEY_UPDATE, record.pack())], &[], None)?;
+            let packed = boot.map_or_else(
+                || record.pack(),
+                |boot| {
+                    BootRecord {
+                        pending: false,
+                        ..boot
+                    }
+                    .pack(record)
+                },
+            );
+            self.commit(vec![(KEY_UPDATE, packed)], &[], None)?;
             return Ok(BootOutcome::Retry);
         }
-        self.commit(
-            vec![(KEY_FAILED, pack_failed(update.sha))],
-            &[KEY_UPDATE],
-            None,
-        )?;
-        self.cache = None;
-        self.live = 0;
+        self.rollback_trial(update.sha)?;
         Ok(BootOutcome::RolledBack)
     }
 }
