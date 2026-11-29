@@ -21,7 +21,10 @@
 //! [`std::hint::black_box`]. That discourages the optimizer from deleting the stores, but it is not a
 //! guarantee, and copies the allocator or the caller made earlier are not reached.
 //!
-//! The in-memory implementation, [`EphemeralSecretStore`], exists for tests only. It never persists.
+//! The default build provides [`super::bounded_secret_store::BoundedSecretStore`], a bounded
+//! in-memory implementation with retained revocation generations. It does not persist by itself;
+//! the control owner's journal custody restores peer identities and keys. The older
+//! [`EphemeralSecretStore`] remains a test-only fixture.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -153,6 +156,13 @@ impl Generation {
     /// The generation of a freshly inserted secret.
     pub const FIRST: Self = Self(1);
 
+    /// Reconstruct a nonzero generation supplied by a store's recovery path.
+    /// This validates its representation only, not the record's authenticity or freshness.
+    #[must_use]
+    pub const fn from_persisted(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -202,6 +212,13 @@ impl SecretValue {
     #[must_use]
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Heap capacity retained by this value, including unused reserved bytes.
+    /// A memory budget must charge this amount rather than just the payload length.
+    #[must_use]
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.bytes.capacity()
     }
 
     /// The raw bytes. The name is the point: every use of a secret value is visible to a reader.
@@ -263,6 +280,8 @@ pub enum SecretError {
     },
     #[error("the secret store is full ({max} entries)")]
     StoreFull { max: usize },
+    #[error("the secret store would retain {required} value bytes, above its {max}-byte budget")]
+    ByteBudgetExceeded { required: usize, max: usize },
     #[error("the generation counter for `{handle}` is exhausted")]
     GenerationExhausted { handle: SecretHandle },
 }
@@ -270,8 +289,11 @@ pub enum SecretError {
 /// The explicit storage interface for credentials. Implementations decide where bytes live
 /// (memory, a sealed file); the semantics below are the contract.
 pub trait SecretStore {
-    /// Store a new secret as generation 1. Fails with `AlreadyExists` if the handle is taken, and
-    /// with `StoreFull` at the bound. A failure leaves the store unchanged.
+    /// Store a secret under an absent handle. Its first insertion is generation 1; a store retaining
+    /// revocation history advances beyond that handle's tombstone on reinsertion. Use the returned
+    /// generation instead of assuming every insertion starts at 1. Fails with `AlreadyExists` if
+    /// the handle is live, and with `StoreFull` or `ByteBudgetExceeded` at its bounds. A failure
+    /// leaves the store unchanged.
     fn insert(
         &mut self,
         handle: &SecretHandle,
@@ -301,7 +323,7 @@ pub trait SecretStore {
         f: impl FnOnce(Generation, &[u8]) -> R,
     ) -> Result<R, SecretError>;
 
-    /// Every entry's handle, generation and length, in handle order. Never a value.
+    /// Every live entry's handle, generation and length, in handle order. Never a value or tombstone.
     fn list(&self) -> Vec<SecretMeta>;
 }
 

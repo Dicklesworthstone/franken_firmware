@@ -21,6 +21,7 @@ use super::pipeline::{
     RestoredFloors, Settlement, Stepper, StoreFailed, restore_from_open,
     restore_seq_floors_from_open,
 };
+use crate::contracts::bounded_secret_store::{BoundedSecretStore, SecretStoreLimits};
 use crate::contracts::secret_store::SecretStore;
 use crate::fsonos::{Context, Handled, HttpRequest};
 
@@ -593,6 +594,24 @@ pub struct FleetControlOwner<K: SecretStore, S: Storage> {
     /// Only this process's fresh provisioning is known, not reconstructed history.
     fresh_control_provisioning: bool,
     fresh_group_constructed: bool,
+}
+
+impl<S: Storage> FleetControlOwner<BoundedSecretStore, S> {
+    /// Construct the default-build bounded credential store and restore it through the existing
+    /// journal custody. The budget covers every credential accepted by this explicit profile; no
+    /// fixture credentials, implicit lease or resumed live group is created.
+    pub fn boot_bounded(
+        storage: S,
+        config: ChannelConfig,
+    ) -> Result<(Self, BootStatus), BootError> {
+        let journal_limits = Limits::fleet_control_development();
+        let limits = SecretStoreLimits::new(
+            ControlProfile::FleetDevelopment.max_identities(),
+            journal_limits.credentials.entries * journal_limits.credentials.value_max,
+        )
+        .map_err(|_| BootError::Unavailable("secret_store_profile"))?;
+        Self::boot(BoundedSecretStore::new(limits), storage, config)
+    }
 }
 
 impl<K: SecretStore, S: Storage> FleetControlOwner<K, S> {
