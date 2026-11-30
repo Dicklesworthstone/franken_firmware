@@ -1,0 +1,68 @@
+name: Offline Python packages and archives
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/offline-python.yml'
+      - 'scripts/update/**'
+      - 'tests/update/**'
+      - 'tests/u02/**'
+      - 'tests/u01/e2e.py'
+      - 'crates/franken-update/**'
+      - 'docs/contracts/u02.md'
+      - 'toolchain/src/mkinitramfs.py'
+      - 'toolchain/src/check-softfloat-symbols.py'
+      - 'toolchain/src/softfloat-build.sh'
+      - 'toolchain/tests/test_initramfs_*.py'
+      - 'toolchain/tests/test_speaker_smoke.py'
+      - 'tests/d02/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install prebuilt native cryptography dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3-cryptography libsodium23
+
+      - name: Check Python syntax
+        run: |
+          /usr/bin/python3 -m py_compile \
+            scripts/update/*.py \
+            scripts/update/ffw-package \
+            tests/update/test_*.py \
+            toolchain/src/mkinitramfs.py \
+            toolchain/src/check-softfloat-symbols.py \
+            toolchain/tests/test_initramfs_archive.py \
+            toolchain/tests/test_initramfs_payloads.py \
+            toolchain/tests/test_speaker_smoke.py \
+            tests/d02/test_softfloat_symbols.py
+
+      - name: Verify signed packages and independent U02 compatibility
+        run: /usr/bin/python3 -B -W error -m unittest discover -s tests/update -p 'test_*.py' -v
+
+      - name: Verify initramfs archive and payload composition
+        run: |
+          /usr/bin/python3 -B -I toolchain/tests/test_initramfs_archive.py -v
+          /usr/bin/python3 -B -I toolchain/tests/test_initramfs_payloads.py -v
+          /usr/bin/python3 -B -I toolchain/tests/test_speaker_smoke.py -v
+
+      - name: Verify MIPS soft-float object inspection
+        # Build-script cases use stub cargo/rustc commands; no Rust is compiled.
+        run: /usr/bin/python3 -B -I tests/d02/test_softfloat_symbols.py -v
+
+      - name: Verify existing U02 contract and signature vectors
+        # This suite checks Python models and reads Rust source without compiling it.
+        run: /usr/bin/python3 -B -I -W error tests/u02/test_u02.py -v

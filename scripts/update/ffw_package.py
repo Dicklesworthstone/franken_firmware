@@ -1,0 +1,496 @@
+"""Offline signed userspace packages consumed by the U02 update engine.
+
+Only ordinary caller-selected files are opened. A package is not an admitted
+staging store: this module never creates journal records, selects boot slots,
+contacts a device, or executes the packaged payload. All file diagnostics are
+stable codes without paths or input values.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import select
+import stat
+import sys
+import time
+from collections.abc import Iterator
+from typing import Any
+
+from ffw_crypto import Crypto
+from ffw_errors import PackageError
+from ffw_manifest import (
+    DOMAIN, FEATURES, ISAS, MAX_MANIFEST, encode_body, parse_manifest,
+    release_claims, strict_json, validate_config,
+)
+
+CHUNK_BYTES = 64 * 1024
+MAX_CONFIG = 16 * 1024
+MAX_KEY = 16 * 1024
+MAX_DESCRIPTOR = 4096
+MAX_ARTIFACT = (1 << 32) - 1
+MAX_PASSPHRASE = 4096
+BUNDLE_SCHEMA = "ffw.u02.bundle.v1"
+RESULT_SCHEMA = "ffw.u02.package-result.v1"
+BUNDLE_FILES = frozenset(("artifact.bin", "manifest.ffwm", "bundle.json"))
+
+
+def _require_posix() -> None:
+    if os.name != "posix" or not all(
+        hasattr(os, name)
+        for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_DIRECTORY")
+    ):
+        raise PackageError("unsupported_platform")
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+        info.st_ctime_ns, info.st_mode, info.st_nlink,
+    )
+
+
+def _check_stable(
+    fd: int, before: os.stat_result, path: str | os.PathLike[str],
+    directory: int | None = None,
+) -> None:
+    current = os.fstat(fd)
+    named = os.stat(path, dir_fd=directory, follow_symlinks=False)
+    if (
+        _fingerprint(before) != _fingerprint(current)
+        or _fingerprint(current) != _fingerprint(named)
+    ):
+        raise PackageError("input_changed")
+
+
+@contextlib.contextmanager
+def _regular(
+    path: str | os.PathLike[str], maximum: int, *,
+    directory: int | None = None, private: bool = False,
+) -> Iterator[tuple[int, os.stat_result]]:
+    before = os.stat(path, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode):
+        raise PackageError("input_not_regular")
+    if before.st_nlink != 1:
+        raise PackageError("input_alias")
+    if before.st_size < 0 or before.st_size > maximum:
+        raise PackageError("input_too_large")
+    if private and stat.S_IMODE(before.st_mode) & 0o077:
+        raise PackageError("private_key_permissions")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(path, flags, dir_fd=directory)
+    try:
+        _check_stable(fd, before, path, directory)
+        yield fd, before
+        _check_stable(fd, before, path, directory)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _directory(
+    path: str | os.PathLike[str], parent: int | None = None,
+) -> Iterator[int]:
+    before = os.stat(path, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(before.st_mode):
+        raise PackageError("input_not_directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path, flags, dir_fd=parent)
+    try:
+        if _identity(os.fstat(fd)) != _identity(before):
+            raise PackageError("input_changed")
+        yield fd
+        current = os.stat(path, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or _identity(current) != _identity(before):
+            raise PackageError("input_changed")
+    finally:
+        os.close(fd)
+
+
+def _read_exact(fd: int, size: int) -> bytes:
+    # Used only for bounded metadata/key files. Payloads use streaming hashing.
+    result = bytearray()
+    while len(result) < size:
+        chunk = os.read(fd, min(CHUNK_BYTES, size - len(result)))
+        if not chunk:
+            raise PackageError("input_changed")
+        result.extend(chunk)
+    if os.read(fd, 1):
+        raise PackageError("input_changed")
+    return bytes(result)
+
+
+def _read_file(
+    path: str | os.PathLike[str], maximum: int, *,
+    directory: int | None = None, private: bool = False,
+) -> tuple[bytes, os.stat_result]:
+    with _regular(path, maximum, directory=directory, private=private) as (fd, info):
+        raw = _read_exact(fd, info.st_size)
+    return raw, info
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise PackageError("output_write_failed")
+        view = view[written:]
+
+
+def _new_file(directory: int, name: str) -> int:
+    return os.open(
+        name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory,
+    )
+
+
+def _write_new(directory: int, name: str, content: bytes) -> None:
+    fd = _new_file(directory, name)
+    try:
+        _write_all(fd, content)
+        os.fchmod(fd, 0o400)
+        os.fsync(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if not hmac.compare_digest(_read_exact(fd, len(content)), content):
+            raise PackageError("output_integrity")
+    finally:
+        os.close(fd)
+
+
+def _hash_exact(fd: int, size: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(CHUNK_BYTES, remaining))
+        if not chunk:
+            raise PackageError("artifact_size_mismatch")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    if os.read(fd, 1):
+        raise PackageError("artifact_size_mismatch")
+    return digest.digest()
+
+
+def _snapshot(source: int, size: int, directory: int) -> bytes:
+    target = _new_file(directory, "artifact.bin")
+    try:
+        digest = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = os.read(source, min(CHUNK_BYTES, remaining))
+            if not chunk:
+                raise PackageError("input_changed")
+            _write_all(target, chunk)
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if os.read(source, 1):
+            raise PackageError("input_changed")
+        os.fchmod(target, 0o400)
+        os.fsync(target)
+        copied = digest.digest()
+        # Hash the actual destination again before a manifest/descriptor can
+        # attest a completed copy. This is not a target-flash durability claim.
+        if not hmac.compare_digest(_hash_exact(target, size), copied):
+            raise PackageError("output_integrity")
+        return copied
+    finally:
+        os.close(target)
+
+
+def _entries(directory: int) -> None:
+    seen: set[str] = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name not in BUNDLE_FILES or entry.name in seen:
+                raise PackageError("unexpected_bundle_entry")
+            seen.add(entry.name)
+    if seen != BUNDLE_FILES:
+        raise PackageError("bundle_incomplete")
+
+
+def _descriptor(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema": BUNDLE_SCHEMA,
+        "manifest_sha256": manifest["sha256"].hex(),
+        "artifact_sha256": manifest["artifact_sha256"].hex(),
+        "artifact_size": manifest["artifact_size"],
+        "key_id": manifest["key_id"].hex(),
+    }
+
+
+def _json_bytes(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _summary(manifest: dict[str, Any], status: str) -> dict[str, Any]:
+    return {
+        **_descriptor(manifest),
+        "schema": RESULT_SCHEMA,
+        "status": status,
+        "signature": "verified",
+        "payload": "verified",
+        "profile_id": manifest["profile_id"],
+        "hw_rev": manifest["hw_rev"],
+        "kernel_profile": manifest["kernel_profile"],
+        "isa": next(name for name, code in ISAS.items() if code == manifest["isa"]),
+        "version": manifest["version"],
+        "security_version": manifest["security_version"],
+        "features": [
+            name for bit, name in enumerate(FEATURES)
+            if manifest["features"] & (1 << bit)
+        ],
+        "device_admission": "not_evaluated",
+        "vendor_acceptance": "not_claimed",
+    }
+
+
+def create_bundle(
+    config_path: str | os.PathLike[str],
+    artifact_path: str | os.PathLike[str],
+    private_key_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+    password: bytes | None = None,
+) -> dict[str, Any]:
+    """Create a new signed package; retain partial output on every failure.
+
+    The containing directory and source files belong to the cooperating owner.
+    Metadata/open checks defend against accidental aliases and replacements;
+    they do not make an attacker-controlled directory into a sandbox.
+    """
+    try:
+        return _create_bundle(
+            config_path, artifact_path, private_key_path, output_dir, password,
+        )
+    except (OSError, ValueError, OverflowError):
+        raise PackageError("file_io") from None
+
+
+def _create_bundle(
+    config_path: str | os.PathLike[str],
+    artifact_path: str | os.PathLike[str],
+    private_key_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+    password: bytes | None,
+) -> dict[str, Any]:
+    _require_posix()
+    if password is not None and (
+        not isinstance(password, bytes) or not 1 <= len(password) <= MAX_PASSPHRASE
+    ):
+        raise PackageError("invalid_passphrase")
+    crypto = Crypto()
+    raw_config, config_info = _read_file(config_path, MAX_CONFIG)
+    fields = validate_config(strict_json(raw_config))
+    pem, key_info = _read_file(private_key_path, MAX_KEY, private=True)
+    key = crypto.load_private_key(pem, password)
+    public = crypto.public_bytes(key.public_key())
+
+    with _regular(artifact_path, MAX_ARTIFACT) as (source, artifact_info):
+        if artifact_info.st_size == 0:
+            raise PackageError("artifact_size_out_of_range")
+        if _identity(artifact_info) in (_identity(key_info), _identity(config_info)):
+            raise PackageError("artifact_is_private_input")
+        output = os.path.abspath(os.fspath(output_dir))
+        parent_path, name = os.path.split(output)
+        if not name:
+            raise PackageError("invalid_output_dir")
+        with _directory(parent_path) as parent:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                raise PackageError("output_exists") from None
+            with _directory(name, parent) as directory:
+                digest = _snapshot(source, artifact_info.st_size, directory)
+                _check_stable(source, artifact_info, artifact_path)
+                body = encode_body(fields, public, artifact_info.st_size, digest)
+                raw_manifest = body + crypto.sign(key, DOMAIN + body)
+                manifest = parse_manifest(raw_manifest)
+                _write_new(directory, "manifest.ffwm", raw_manifest)
+                # Publish the descriptor only after both data files are
+                # synchronized and independently reread.
+                os.fsync(directory)
+                descriptor = _json_bytes(_descriptor(manifest))
+                if len(descriptor) > MAX_DESCRIPTOR:
+                    raise PackageError("bundle_descriptor_too_large")
+                _write_new(directory, "bundle.json", descriptor)
+                os.fsync(directory)
+                os.fsync(parent)
+                _entries(directory)
+                return _summary(manifest, "created")
+
+
+def verify_bundle(
+    bundle_dir: str | os.PathLike[str],
+    trusted_key_path: str | os.PathLike[str],
+) -> dict[str, Any]:
+    """Verify a package with an independently provisioned public PEM key.
+
+    This checks signature, package structure, release declarations and exact
+    payload bytes. It does not replace the Rust engine's current device policy.
+    The unsigned descriptor never supplies filenames or trusted manifest facts.
+    """
+    try:
+        return _verify_bundle(bundle_dir, trusted_key_path)
+    except (OSError, ValueError, OverflowError):
+        raise PackageError("file_io") from None
+
+
+def _verify_bundle(
+    bundle_dir: str | os.PathLike[str],
+    trusted_key_path: str | os.PathLike[str],
+) -> dict[str, Any]:
+    _require_posix()
+    crypto = Crypto()
+    pem, _ = _read_file(trusted_key_path, MAX_KEY)
+    public = crypto.load_public_key(pem)
+    with _directory(bundle_dir) as directory, contextlib.ExitStack() as metadata:
+        _entries(directory)
+        descriptor_fd, descriptor_info = metadata.enter_context(_regular(
+            "bundle.json", MAX_DESCRIPTOR, directory=directory,
+        ))
+        manifest_fd, manifest_info = metadata.enter_context(_regular(
+            "manifest.ffwm", MAX_MANIFEST, directory=directory,
+        ))
+        # Keep both handles open until payload hashing and all checks finish.
+        # ExitStack runs each regular-file stability check before success can
+        # escape, including mutation/replacement during a large payload read.
+        descriptor = strict_json(_read_exact(descriptor_fd, descriptor_info.st_size))
+        manifest = parse_manifest(_read_exact(manifest_fd, manifest_info.st_size))
+        if not hmac.compare_digest(
+            manifest["key_id"], hashlib.sha256(public).digest()[:8],
+        ):
+            raise PackageError("unknown_signing_key")
+        if not crypto.verify(
+            public, DOMAIN + manifest["body"], manifest["signature"],
+        ):
+            raise PackageError("bad_signature")
+        release_claims(manifest)
+        if (
+            not isinstance(descriptor, dict)
+            or type(descriptor.get("artifact_size")) is not int
+            or descriptor != _descriptor(manifest)
+        ):
+            raise PackageError("bundle_descriptor_mismatch")
+        with _regular(
+            "artifact.bin", MAX_ARTIFACT, directory=directory,
+        ) as (fd, info):
+            if info.st_size != manifest["artifact_size"]:
+                raise PackageError("artifact_size_mismatch")
+            digest = _hash_exact(fd, info.st_size)
+        if not hmac.compare_digest(digest, manifest["artifact_sha256"]):
+            raise PackageError("artifact_digest_mismatch")
+        _entries(directory)
+        return _summary(manifest, "verified")
+
+
+def read_passphrase_fd(fd: int, timeout: float = 5.0) -> bytes:
+    """Read a bounded passphrase from a regular file or EOF-terminated pipe.
+
+    An optional terminal LF or CRLF is stripped. The caller owns the descriptor;
+    this does not close it. FIFO reads temporarily use nonblocking mode, with
+    the original mode restored even on failure. A competing reader cannot make
+    the absolute timeout block in read(), though callers must still own the
+    passphrase stream exclusively to avoid losing bytes to another consumer.
+    """
+    if type(fd) is not int or not 0 <= fd < 1 << 31:
+        raise PackageError("invalid_passphrase_fd")
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    was_blocking: bool | None = None
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISFIFO(info.st_mode)):
+            raise PackageError("invalid_passphrase_fd")
+        if stat.S_ISFIFO(info.st_mode):
+            was_blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise PackageError("passphrase_timeout")
+            try:
+                chunk = os.read(fd, min(512, MAX_PASSPHRASE + 3 - len(data)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > MAX_PASSPHRASE + 2:
+                raise PackageError("passphrase_too_long")
+    except (OSError, ValueError, OverflowError):
+        raise PackageError("invalid_passphrase_fd") from None
+    finally:
+        if was_blocking is not None:
+            try:
+                os.set_blocking(fd, was_blocking)
+            except (OSError, ValueError):
+                raise PackageError("invalid_passphrase_fd") from None
+    value = bytes(data)
+    if value.endswith(b"\r\n"):
+        value = value[:-2]
+    elif value.endswith(b"\n"):
+        value = value[:-1]
+    if not value or b"\r" in value or b"\n" in value:
+        raise PackageError("invalid_passphrase")
+    if len(value) > MAX_PASSPHRASE:
+        raise PackageError("passphrase_too_long")
+    return value
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse's default includes rejected user values, possibly a secret.
+        raise PackageError("invalid_arguments")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _Parser(
+        description="Create or verify an offline U02 signed userspace package.",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    create = commands.add_parser("create", allow_abbrev=False)
+    for name in ("config", "artifact", "private-key", "output-dir"):
+        create.add_argument("--" + name, required=True)
+    create.add_argument("--passphrase-fd", type=int)
+    verify = commands.add_parser("verify", allow_abbrev=False)
+    verify.add_argument("--bundle", required=True)
+    verify.add_argument("--trusted-key", required=True)
+    try:
+        args = parser.parse_args(argv)
+        if args.command == "create":
+            password = None
+            if args.passphrase_fd is not None:
+                password = read_passphrase_fd(args.passphrase_fd)
+            result = create_bundle(
+                args.config, args.artifact, args.private_key, args.output_dir, password,
+            )
+        else:
+            result = verify_bundle(args.bundle, args.trusted_key)
+        print(_json_bytes(result).decode("ascii"), end="")
+        return 0
+    except PackageError as error:
+        print(json.dumps({
+            "schema": RESULT_SCHEMA, "status": "refused", "reason": error.code,
+        }, sort_keys=True), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print(json.dumps({
+            "schema": RESULT_SCHEMA, "status": "refused", "reason": "interrupted",
+        }, sort_keys=True), file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
