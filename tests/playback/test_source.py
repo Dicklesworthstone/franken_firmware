@@ -73,6 +73,38 @@ class SourceAdmissionTests(unittest.TestCase):
         self.assertEqual(self.inspect(data + b"TAG" + bytes(125)).frames, 24000)
         self.assertEqual(self.inspect(data.replace(b"Info", b"Xing", 1)).frames, 24000)
 
+    def test_xing_marker_inside_audio_or_embedded_tag_is_not_a_gapless_source(self):
+        data = bytearray((VECTORS / "mp3_48000.mp3").read_bytes())
+        tag = data.index(b"Info")
+        data[tag - 1] = 1
+        with self.assertRaisesRegex(ValueError, "initial Xing/Info"):
+            self.inspect(data)
+        data[tag - 1] = 0
+        # Replace an entire subsequent MPEG frame with the same-size Info
+        # frame, retaining valid byte/physical-frame counts.
+        first_header = tag - 36
+        frame_size = 384
+        data[first_header + frame_size:first_header + 2 * frame_size] = data[first_header:first_header + frame_size]
+        with self.assertRaisesRegex(ValueError, "embedded MP3"):
+            self.inspect(data)
+
+    def test_lame_crc_and_decoder_delay_follow_the_pinned_demuxer(self):
+        data = bytearray((VECTORS / "mp3_48000.mp3").read_bytes())
+        at = data.index(b"Lavc")
+        data[at:at + 4] = b"LAME"
+        # Precomputed independently using the MSB-first 0x8005 polynomial
+        # over bit-reversed header bytes for this fixed fixture.
+        data[at + 34:at + 36] = bytes.fromhex("8da4")
+        self.assertEqual(self.inspect(data).frames, 24000)
+        data[at + 34] ^= 1
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.inspect(data)
+        data[at + 34:at + 36] = bytes(2)
+        self.assertEqual(self.inspect(data).frames, 24000)
+        data[at:at + 4] = b"Lavf"
+        data[at + 21:at + 24] = bytes.fromhex("240001")
+        self.assertEqual(self.inspect(data).frames, 22 * 1152 - 576 - 529)
+
     def test_chained_or_mutating_formats_are_outside_the_profile(self):
         for name in ("chain_mp3_44100_48000.mp3", "chain_vorbis_44100_48000.ogg"):
             with self.assertRaises(ValueError):

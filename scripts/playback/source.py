@@ -101,7 +101,7 @@ def _mp3_tag(frame, channels):
     # CRC-protected first frames are outside the profile; the offset below
     # follows an MPEG-1 header and its mono or stereo side information.
     at = 4 + (17 if channels == 1 else 32)
-    if frame[at:at + 4] not in (b"Info", b"Xing"):
+    if any(frame[4:at]) or frame[at:at + 4] not in (b"Info", b"Xing"):
         raise ValueError("MP3 needs an initial Xing/Info frame with gapless length")
     if len(frame) < at + 12:
         raise ValueError("short Xing header")
@@ -116,13 +116,27 @@ def _mp3_tag(frame, channels):
         byte_count = int.from_bytes(frame[at:at + 4], "big")
         at += 4
     at += 100 * bool(flags & 4) + 4 * bool(flags & 8)
-    if len(frame) < at + 36 or frame[at:at + 4] not in (b"LAME", b"Lavc"):
-        raise ValueError("missing supported LAME/Lavc gapless fields")
+    encoder = frame[at:at + 4]
+    if len(frame) < at + 24 or encoder not in (b"LAME", b"Lavf", b"Lavc"):
+        raise ValueError("missing supported MP3 gapless fields")
+    if encoder == b"LAME" and len(frame) >= at + 36:
+        expected_crc = int.from_bytes(frame[at + 34:at + 36], "big")
+        if expected_crc:
+            # Symphonia ignores the entire extension if the nonzero LAME
+            # CRC is wrong. Its untrimmed horizon would then differ.
+            crc = 0
+            for byte in frame[:at + 34]:
+                crc ^= byte
+                for _ in range(8):
+                    crc = (crc >> 1) ^ (0xa001 if crc & 1 else 0)
+            if crc != expected_crc:
+                raise ValueError("MP3 gapless tag checksum mismatch")
     trim = int.from_bytes(frame[at + 21:at + 24], "big")
     delay, padding = trim >> 12, trim & 4095
-    if padding < 529:
-        raise ValueError("insufficient MP3 padding for decoder delay")
-    return frames, byte_count, delay + padding
+    # The MPEG synthesis filter adds 529 leading frames. Symphonia adds
+    # these to the front trim and subtracts them from the encoded padding
+    # with saturation (including encoders declaring less than 529).
+    return frames, byte_count, delay + max(529, padding)
 
 
 def _mp3(data):
@@ -156,6 +170,15 @@ def _mp3(data):
             rate, channels = hz, nch
         elif (hz, nch) != (rate, channels):
             raise ValueError("MP3 changes format")
+        else:
+            # Symphonia discards embedded metadata frames; counting one as
+            # another 1152 samples would lengthen the presentation horizon.
+            side = pos + (4 if header & (1 << 16) else 6)
+            xing = pos + 4 + (17 if nch == 1 else 32)
+            vbri = pos + 36
+            if ((data[xing:xing + 4] in (b"Xing", b"Info") and not any(data[side:xing]))
+                    or (data[vbri:vbri + 4] == b"VBRI" and not any(data[side:vbri]))):
+                raise ValueError("embedded MP3 stream header")
         count += 1
         pos += length
     if tag is None:
