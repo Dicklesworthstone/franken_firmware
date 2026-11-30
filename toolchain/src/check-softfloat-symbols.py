@@ -261,14 +261,25 @@ def read_object(origin: str, data: bytes) -> Obj:
     sections = [Section(i, _cstr(names, r[0]), r[1], r[2], r[4], r[5], r[6], r[7], r[9]) for i, r in enumerate(raw)]
 
     fp_abi = None
+    abi_record = None
     for s in sections:
-        if s.name == ".MIPS.abiflags":
+        if s.type == 0x7000002A or s.name == ".MIPS.abiflags":
+            if s.type != 0x7000002A or s.flags & 0x800:
+                raise Refusal("invalid-abiflags", f"{origin}: .MIPS.abiflags has an invalid section type or encoding")
             body = _slice(data, raw[s.index], origin)
-            if len(body) >= 9:
-                fp_abi = body[8]  # version u16, isa_level u8, isa_rev u8, gpr_size u8, cpr1_size u8, cpr2_size u8, fp_abi u8
+            # Linux arch/mips/include/asm/elf.h::mips_elf_abiflags_v0 and
+            # LLVM Object/ELFTypes.h::Elf_Mips_ABIFlags define 24 bytes:
+            # version u16, five u8 fields, fp_abi u8, then four u32 fields.
+            # Byte 8 begins isa_ext; reading it hid real hard-float declarations.
+            if len(body) != 24 or struct.unpack_from(">H", body)[0] != 0 or body[7] > 7:
+                raise Refusal("invalid-abiflags", f"{origin}: expected one supported 24-byte MIPS ABI-flags v0 record")
+            if abi_record is not None and body != abi_record:
+                raise Refusal("invalid-abiflags", f"{origin}: conflicting MIPS ABI-flags records")
+            abi_record = body
+            fp_abi = body[7]
     # A hard-float object does its f64 arithmetic with FPU instructions and calls no helper, so reading it would report a
     # clean render path for the wrong reason. Refuse on either piece of evidence: an abiflags fp_abi that names a hard-float
-    # ABI, or any FPU opcode word in executable code. fp_abi 0 (what zig/clang record for a soft-float object) and an absent
+    # ABI, or any FPU opcode word in executable code. fp_abi 0 and an absent
     # section state nothing, so there the evidence is the absence of FPU opcodes, which the verdict reports.
     if fp_abi not in (None, 0, FP_ABI_SOFT):
         raise Refusal("not-soft-float", f"{origin}: .MIPS.abiflags fp_abi is {fp_abi}, a hard-float ABI (soft is {FP_ABI_SOFT})")

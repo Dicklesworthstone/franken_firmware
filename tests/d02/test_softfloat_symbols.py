@@ -116,7 +116,10 @@ def elf(funcs, *, fp_abi=3, abiflags=True, machine=8, data=2, cls=1, etype=1, re
         sections.append(dict(name=".pdr", type=1, flags=0, data=NOP * 8, link=0, info=0, entsize=0, align=4))
     if abiflags:
         flags = bytearray(24)
-        flags[8] = fp_abi
+        # ELF ABI v0: u16 version, isa_level, isa_rev, gpr/cpr1/cpr2 widths,
+        # then fp_abi at byte 7. Byte 8 is the first byte of isa_ext.
+        cpr1 = 0 if fp_abi in (0, 3) else 2 if fp_abi in (4, 6, 7) else 1
+        flags[2:8] = bytes((32, 2, 1, cpr1, 0, fp_abi))
         sections.append(dict(name=".MIPS.abiflags", type=0x7000002A, flags=2, data=bytes(flags), link=0, info=0, entsize=24, align=8))
     for extra_name, blob in extra_sections or []:  # non-code sections, e.g. the `.rmeta` rustc wraps its metadata in
         sections.append(dict(name=extra_name, type=1, flags=0, data=blob, link=0, info=0, entsize=0, align=1))
@@ -521,13 +524,47 @@ class Refusals(Base):
 
     def test_not_soft_float_is_refused_on_either_kind_of_evidence(self):
         code = [func(RENDER, [SECTION]), func(SECTION, SECTION_OPS)]
-        for abi in (1, 2, 4, 5):
+        for abi in (1, 2, 4, 5, 6, 7):
             self.assertRefuses("not-soft-float", elf(code, fp_abi=abi), contains=f"fp_abi is {abi}")
         for word in (COP1, LWC1):
             hard = [func(RENDER, [SECTION], code=NOP * 3 + word), func(SECTION, SECTION_OPS)]
             self.assertRefuses("not-soft-float", elf(hard, fp_abi=3), contains="FPU opcode")
             self.assertRefuses("not-soft-float", elf(hard, fp_abi=0), contains="FPU opcode")
             self.assertRefuses("not-soft-float", elf(hard, abiflags=False), contains="FPU opcode")
+
+    def test_abi_byte_is_independent_of_the_isa_extension_word(self):
+        code = [func(RENDER, [SECTION]), func(SECTION, SECTION_OPS)]
+        control = elf(code)
+        # Locate the typed section independently, using ELF32 offsets from gABI.
+        table = struct.unpack_from(">I", control, 32)[0]
+        count = struct.unpack_from(">H", control, 48)[0]
+        header = next(table + i * 40 for i in range(count)
+                      if struct.unpack_from(">I", control, table + i * 40 + 4)[0] == 0x7000002A)
+        start = struct.unpack_from(">I", control, header + 16)[0]
+        self.assertEqual(control[start:start + 8], b"\0\0\x20\x02\x01\0\0\x03")
+        self.assertEqual(judge(control)["objects"][0]["fp_abi"], 3)
+        # A declared hard-float object may contain only integer instructions;
+        # absence of a COP1 opcode cannot erase its ABI requirement.
+        hard = bytearray(control)
+        hard[start + 5] = 1
+        hard[start + 7] = 1
+        self.assertEqual(hard[start + 8], 0)
+        self.assertRefuses("not-soft-float", bytes(hard), contains="fp_abi is 1")
+        unnamed = bytearray(hard)
+        struct.pack_into(">I", unnamed, header, 0)
+        self.assertRefuses("not-soft-float", bytes(unnamed), contains="fp_abi is 1")
+        for offset, value in ((start, 1), (start + 7, 255)):
+            bad = bytearray(control)
+            bad[offset] = value
+            self.assertRefuses("invalid-abiflags", bytes(bad))
+        for size in (0, 8, 9, 23, 25):
+            bad = bytearray(control)
+            struct.pack_into(">I", bad, header + 20, size)
+            self.assertRefuses("invalid-abiflags", bytes(bad))
+        for offset, value in ((header + 4, 1), (header + 8, 0x802)):
+            bad = bytearray(control)
+            struct.pack_into(">I", bad, offset, value)
+            self.assertRefuses("invalid-abiflags", bytes(bad))
 
     def test_soft_float_evidence_is_reported_as_what_it_is(self):
         code = [func(RENDER, [SECTION]), func(SECTION, SECTION_OPS)]
@@ -585,11 +622,11 @@ class RealObject(Base):
         self.assertEqual(judge(self.data, root="int_conversion")["verdict"], "PASS")
         self.assertEqual(judge(self.data, root="int_conversion")["f64_helper_call_sites_on_the_path"], {})
 
-    def test_the_objects_soft_float_evidence_is_the_absence_of_fpu_opcodes(self):
+    def test_real_object_explicit_soft_float_evidence_is_read_at_the_abi_offset(self):
         obj = judge(self.data, root="root")["objects"][0]
-        self.assertIn(obj["fp_abi"], (0, None), "zig records no float ABI in this object")
+        self.assertEqual(obj["fp_abi"], 3, "the real Zig object's 24-byte ABI-flags record declares soft float at byte 7")
         self.assertGreater(obj["executable_words_scanned"], 100)
-        self.assertIn("no FPU opcode", obj["soft_float_evidence"])
+        self.assertEqual(obj["soft_float_evidence"], "abiflags fp_abi 3")
 
     def test_a_bit_flipped_into_a_cop1_word_makes_the_real_object_refused(self):
         # the planted negative on real bytes: turn the first instruction of int_conversion's section into an FPU word
