@@ -279,7 +279,12 @@ class Children:
                 child[label] = bytearray(rest)
                 if not line or len(line) > MAX_LINE_BYTES or len(child["events"]) >= 256:
                     raise OracleError(f"{child['name']} emitted invalid/excessive diagnostic records")
-                item = strict_json(line)
+                try:
+                    item = strict_json(line)
+                except (ValueError, RecursionError) as error:
+                    # The group controller must attribute a broken diagnostic
+                    # to its producer while still collecting sibling STOPs.
+                    raise OracleError(f"{child['name']} emitted invalid JSON") from error
                 if not isinstance(item, dict) or not isinstance(item.get("event"), str):
                     raise OracleError(f"{child['name']} emitted an invalid event")
                 name = item["event"]
