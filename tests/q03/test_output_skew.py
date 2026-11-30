@@ -76,6 +76,41 @@ class OutputSkewTests(unittest.TestCase):
         self.write([self.track([0]), self.track([241])])
         self.assertFalse(skew.analyze(self.path, 1, skew.FIRST)["within_window_limits"])
 
+    def test_program_relative_delays_through_cli(self):
+        rng = np.random.default_rng(162)
+        dry = np.convolve(rng.normal(0, 700, 2 * skew.RATE), [0.25, 0.5, 0.25], mode="same")
+        self.write([dry, -0.7 * np.roll(dry, 48) + 22, 1.5 * np.roll(dry, -24)])
+        cmd = [sys.executable, str(ROOT / "scripts/q03/output_skew.py"), "analyze-program",
+               str(self.path), "--windows", "2"]
+        report = json.loads(subprocess.run(cmd, check=True, capture_output=True).stdout)
+        self.assertEqual(report["expected_windows"], 2)
+        self.assertEqual([p["worst_signed_frames"] for p in report["pairs"]], [48, -24, -72])
+        self.assertEqual([p["measured"] for p in report["pairs"]], [2, 2, 2])
+
+    def test_program_refuses_silence_periodicity_unrelated_or_clipped_audio(self):
+        rng = np.random.default_rng(984)
+        noise = rng.integers(-1000, 1000, skew.RATE, dtype="<i2")
+        tone = np.round(np.sin(np.arange(skew.RATE) * 2 * np.pi / 48) * 1000)
+        clipped = noise.copy()
+        clipped[skew.FIRST + 5] = 32767
+        for first, second, reason in (
+                (noise * 0, noise, "quiet_reference"), (tone, tone, "ambiguous"),
+                (noise, noise[::-1], "missing"), (clipped, noise, "clipped_reference")):
+            with self.subTest(reason=reason):
+                self.write([first, second])
+                report = skew.analyze(self.path, 1, skew.FIRST, program=True)
+                self.assertEqual(report["detection_errors"], {reason: 1})
+                self.assertFalse(report["within_window_limits"])
+
+    def test_program_counts_partial_capture_and_skew_outlier(self):
+        noise = np.random.default_rng(234).integers(-1000, 1000, skew.RATE, dtype="<i2")
+        self.write([noise, np.roll(noise, -300)])
+        report = skew.analyze(self.path, 2, skew.FIRST, program=True)
+        self.assertFalse(report["within_window_limits"])
+        self.assertEqual(report["pairs"][0]["worst_signed_frames"], -300)
+        self.assertEqual(report["pairs"][0]["measured"], 1)
+        self.assertEqual(report["first_detection_failure"], {"window": 1, "reason": "incomplete_window"})
+
     def test_invalid_capture_geometry(self):
         for channels, rate in ((1, 48000), (2, 44100)):
             self.write([self.track([0])] * channels, rate)

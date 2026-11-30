@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import itertools
 import json
-import math
 import sys
 import wave
 from collections import Counter
@@ -19,6 +18,9 @@ CHIPS = 128
 CHIP_FRAMES = 4
 LENGTH = CHIPS * CHIP_FRAMES
 PROFILE = "q03-pcm48-coded-marker-v1"
+PROGRAM_PROFILE = "q03-pcm48-common-program-v1"
+PROGRAM_SEARCH = 2048
+PROGRAM_LENGTH = 4096
 
 
 def count_arg(value):
@@ -57,7 +59,13 @@ def locate(samples, template):
     squares = np.cumsum(np.r_[0., x * x])
     power = np.maximum(0., squares[width:] - squares[:-width]
                        - (sums[width:] - sums[:-width]) ** 2 / width)
-    scores = np.abs(np.correlate(x, template, "valid"))
+    if width <= LENGTH:
+        scores = np.abs(np.correlate(x, template, "valid"))
+    else:
+        # One long program window per pair per second; bound work with an FFT.
+        size = 1 << (len(x) + width - 2).bit_length()
+        product = np.fft.rfft(x, size) * np.fft.rfft(template[::-1], size)
+        scores = np.abs(np.fft.irfft(product, size)[width - 1:len(x)])
     scores /= np.sqrt(np.maximum(power, 1.) * np.dot(template, template))
     scores[power < width * 8 ** 2] = 0
     at = int(np.argmax(scores))
@@ -72,9 +80,48 @@ def locate(samples, template):
     return at, None
 
 
-def analyze(path, count, first_frame):
-    if first_frame < SEARCH:
-        raise ValueError("first marker must allow the full leading search window")
+def observe_markers(pcm, index):
+    offsets = []
+    errors = []
+    template = marker(index).astype(np.float64)
+    for channel, samples in enumerate(pcm.T, start=1):
+        offset, reason = locate(samples, template)
+        offsets.append(offset)
+        if reason:
+            errors.append({"channel": channel, "reason": reason})
+    delays = {(a, b): offsets[b] - offsets[a] for a, b in itertools.combinations(range(len(offsets)), 2)
+              if offsets[a] is not None and offsets[b] is not None}
+    return delays, errors
+
+
+def observe_program(pcm):
+    delays, errors = {}, []
+    for a in range(pcm.shape[1] - 1):
+        reference = pcm[PROGRAM_SEARCH:PROGRAM_SEARCH + PROGRAM_LENGTH, a]
+        template = reference.astype(np.float64)
+        template -= template.mean()
+        reference_error = None
+        if np.any((reference == -32768) | (reference == 32767)):
+            reference_error = "clipped_reference"
+        elif np.dot(template, template) < len(template) * 8 ** 2:
+            reference_error = "quiet_reference"
+        for b in range(a + 1, pcm.shape[1]):
+            reason = reference_error
+            if reason is None:
+                at, reason = locate(pcm[:, b], template)
+                if reason is None:
+                    delays[a, b] = at - PROGRAM_SEARCH
+            if reason:
+                errors.append({"channels": [a + 1, b + 1], "reason": reason})
+    return delays, errors
+
+
+def analyze(path, count, first_frame, program=False):
+    radius = PROGRAM_SEARCH if program else SEARCH
+    length = PROGRAM_LENGTH if program else LENGTH
+    unit = "window" if program else "marker"
+    if first_frame < radius:
+        raise ValueError("first frame must allow the full leading search window")
     with open(path, "rb") as raw:
         digest = hashlib.file_digest(raw, "sha256").hexdigest()
         raw.seek(0)
@@ -87,10 +134,9 @@ def analyze(path, count, first_frame):
             pairs = {pair: [] for pair in itertools.combinations(range(channels), 2)}
             errors = Counter()
             first_failure = None
-            window = 2 * SEARCH + LENGTH
+            window = 2 * radius + length
             for index in range(count):
-                left = first_frame + index * RATE - SEARCH
-                offsets = [None] * channels
+                left = first_frame + index * RATE - radius
                 if left + window <= frames:
                     src.setpos(left)
                     data = src.readframes(window)
@@ -99,32 +145,29 @@ def analyze(path, count, first_frame):
                 if len(data) != window * channels * 2:
                     errors["incomplete_window"] += 1
                     if first_failure is None:
-                        first_failure = {"marker": index, "reason": "incomplete_window"}
+                        first_failure = {unit: index, "reason": "incomplete_window"}
                     continue
                 pcm = np.frombuffer(data, dtype="<i2").reshape(-1, channels)
-                template = marker(index).astype(np.float64)
-                for channel in range(channels):
-                    offsets[channel], reason = locate(pcm[:, channel], template)
-                    if reason:
-                        errors[reason] += 1
-                        if first_failure is None:
-                            first_failure = {"marker": index, "channel": channel + 1, "reason": reason}
-                for (a, b), observations in pairs.items():
-                    if offsets[a] is not None and offsets[b] is not None:
-                        observations.append((offsets[b] - offsets[a], index))
+                delays, problems = observe_program(pcm) if program else observe_markers(pcm, index)
+                for problem in problems:
+                    errors[problem["reason"]] += 1
+                    if first_failure is None:
+                        first_failure = {unit: index, **problem}
+                for pair, delay in delays.items():
+                    pairs[pair].append((delay, index))
     results = []
     for (a, b), observations in pairs.items():
         magnitudes = sorted(abs(delta) for delta, _ in observations)
-        p99 = magnitudes[math.ceil(0.99 * len(magnitudes)) - 1] if magnitudes else None
+        p99 = magnitudes[(99 * len(magnitudes) - 1) // 100] if magnitudes else None
         worst = max(observations, key=lambda item: abs(item[0]), default=(None, None))
         results.append({"channels": [a + 1, b + 1], "measured": len(observations),
                         "p99_abs_frames": p99, "max_abs_frames": magnitudes[-1] if magnitudes else None,
-                        "worst_signed_frames": worst[0], "worst_marker": worst[1]})
+                        "worst_signed_frames": worst[0], f"worst_{unit}": worst[1]})
     within = all(row["measured"] == count and row["p99_abs_frames"] <= 96 and
                  row["max_abs_frames"] <= 240 for row in results)
-    return {"profile": PROFILE, "capture_sha256": digest, "capture_frames": frames,
-            "sample_rate_hz": RATE, "first_frame": first_frame, "expected_markers": count,
-            "marker_interval_frames": RATE, "search_radius_frames": SEARCH,
+    return {"profile": PROGRAM_PROFILE if program else PROFILE, "capture_sha256": digest, "capture_frames": frames,
+            "sample_rate_hz": RATE, "first_frame": first_frame, f"expected_{unit}s": count,
+            f"{unit}_interval_frames": RATE, "search_radius_frames": radius, "template_frames": length,
             "limits_frames": {"p99_abs": 96, "max_abs": 240},
             "detection_errors": dict(errors), "first_detection_failure": first_failure,
             "pairs": results, "within_window_limits": within}
@@ -138,14 +181,20 @@ def main():
     for sub in (gen, read):
         sub.add_argument("wav")
         sub.add_argument("--markers", type=count_arg, required=True)
-    read.add_argument("--first-frame", type=int, default=FIRST,
-                      help="expected first marker position on the capture clock (default 24000)")
+    music = subs.add_parser("analyze-program", help="compare common program audio in an existing capture")
+    music.add_argument("wav")
+    music.add_argument("--windows", required=True, type=count_arg)
+    for sub in (music, read):
+        sub.add_argument("--first-frame", type=int, default=FIRST,
+                         help="expected first reference position on the capture clock (default 24000)")
     args = parser.parse_args()
     try:
         if args.command == "generate":
             stimulus(args.wav, args.markers)
             return 0
-        report = analyze(args.wav, args.markers, args.first_frame)
+        program = args.command == "analyze-program"
+        count = args.windows if program else args.markers
+        report = analyze(args.wav, count, args.first_frame, program=program)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["within_window_limits"] else 1
     except (OSError, wave.Error, ValueError, EOFError) as error:
