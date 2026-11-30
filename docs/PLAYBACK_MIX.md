@@ -75,8 +75,9 @@ Only `schema` is required. Omitted settings use these defaults:
 | `members.<id>.role` | `"stereo"` | `"stereo"`, `"left"`, `"right"`, `"mono"` |
 | `events` | `[]` | Up to 128 changes in strictly increasing frame order |
 
-Member IDs are the strings `"1"` through the selected member count, matching the
-output filenames. A member omitted from the plan retains the default settings.
+With `--room-catalog`, use the selected rooms’ stable numeric IDs as JSON keys,
+for example `"701"`. With `--members` or `--profiles`, IDs run from `"1"` through
+the member count. These IDs also identify each room’s output file. A member omitted from the plan retains the default settings.
 Unknown members and fields are errors. Percentages describe **linear sample
 amplitude**, not decibels, acoustic loudness or a device's calibrated volume scale.
 The plan cannot boost above the source amplitude.
@@ -107,6 +108,53 @@ target unchanged preserves its current ramp.
 The engine represents gain in Q16 fixed point, with 65,536 representing unity.
 Integer rounding uses nearest values with exact ties away from zero, for both
 sample signs. An identity plan leaves every input sample bit unchanged.
+
+## Change a room while the program is playing
+
+Pass a local pipe to `--mix-control-fd` to change gain and mute during the run.
+For example, to enter commands in a terminal while playing a local WAV, use
+this shell pipeline. Type one JSON object followed by Enter for each change.
+
+```bash
+cat | python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input recording.wav --wav-frames 384000 --members 2 \
+  --mix-control-fd 0 --output-dir build/live-mix-001
+```
+
+Mute the second room over 10 ms, then restore its volume over 20 ms.
+
+```jsonl
+{"seq":1,"ramp_frames":480,"members":{"2":{"muted":true}}}
+{"seq":2,"ramp_frames":960,"members":{"2":{"muted":false,"gain_percent":75}}}
+```
+
+A controller can supply another inherited descriptor for the commands, including
+when stdin already carries raw PCM. Use a separate pipe with one reader and one
+trusted local writer. Closing it leaves playback running with the most recently
+accepted settings. Each sequence number must exceed the last accepted number
+and be an integer from 1 through 9007199254740991. An invalid command leaves
+the settings and sequence unchanged. A replay cannot restart a ramp.
+
+The sender polls once when preparing a new 256-frame source block and admits at
+most one complete command per block. It applies the update at the first frame of
+that block for all rooms. Previously sealed packets, queued retries and samples
+already buffered at a receiver retain their original gain. Expect the change at
+the reported source frame after the transport lookahead. Commands arriving
+after the final block has been sealed cannot affect that program.
+
+An optional `--mix` supplies initial gains, channel routing and scheduled events.
+A command can change the master and several rooms atomically using the same
+gain, mute and ramp rules as a scheduled event. A scheduled event already at the
+chosen block boundary takes precedence and the live command is rejected. A ramp
+that cannot finish inside the program is also rejected. The combined limit is
+128 events. Command lines must be UTF-8 JSON, newline-terminated and at most
+2,048 bytes before the newline.
+
+The session and partial transport reports include the combined, replayable
+`mix` plan and a `mix_control` receipt. The receipt records accepted sequence
+numbers and their effective frames, counts rejected commands by reason and
+reports whether the reader observed EOF. Inputs still queued when the program
+ends have no acceptance receipt.
 
 ## Delivery and output verification
 
@@ -147,11 +195,11 @@ even if a muted room happens to have received only zero samples.
 
 A plan is a regular JSON file of at most 64 KiB, with at most eight members and
 128 events. Admission rejects duplicate keys, noninteger gains and frame positions,
-invalid ranges, nonregular files and files changed during reading. Plans are
-snapshotted and immutable for the run. Mixing processes at most one 256-frame block
+invalid ranges, nonregular files and files changed during reading. The initial plan file is
+snapshotted before playback. Mixing processes at most one 256-frame block
 per call; it does not retain another full source copy per member.
 
 The existing finite source and receiver limits still apply, including the prepared
-receiver's 4 MiB capture limit. This interface schedules changes before playback;
-it is not an interactive control service. Continuous playback, runtime pause/seek,
-native G02 controls and physical audio qualification remain separate work.
+receiver's 4 MiB capture limit. The control pipe operates on the host.
+Continuous playback, runtime pause/seek, native G02 controls and physical audio
+qualification remain separate work.

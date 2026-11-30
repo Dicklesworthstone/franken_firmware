@@ -64,15 +64,10 @@ class _Room:
 
 
 @dataclass(frozen=True)
-class MixPlan:
+class MixRenderer:
     frames: int
     members: tuple[int, ...]
     _rooms: tuple[_Room, ...] = field(repr=False)
-    _manifest: str = field(repr=False)
-
-    def metadata(self):
-        """Return a fresh normalized manifest without paths or private identities."""
-        return json.loads(self._manifest)
 
     def render(self, member, start_frame, pcm):
         """Transform up to one packet without maintaining a mutable audio cursor."""
@@ -109,6 +104,15 @@ class MixPlan:
             struct.pack_into("<hh", output, offset * FRAME_BYTES,
                              _rounded(left * gain, UNITY), _rounded(right * gain, UNITY))
         return bytes(output)
+
+
+@dataclass(frozen=True)
+class MixPlan(MixRenderer):
+    _manifest: str = field(repr=False)
+
+    def metadata(self):
+        """Return a fresh normalized manifest without paths or private identities."""
+        return json.loads(self._manifest)
 
 
 def _admission(members, frames):
@@ -160,6 +164,50 @@ def _target(master, room):
     return _rounded(master["gain_percent"] * room["gain_percent"] * UNITY, 10_000)
 
 
+def normalize_event(event, peers, frames, previous):
+    """Validate the complete group update before mutating any gain or ramp."""
+    _object(event, {"at_frame", "ramp_frames", "master", "members"}, "invalid_event")
+    at, duration = event.get("at_frame"), event.get("ramp_frames")
+    if (type(at) is not int or type(duration) is not int or not previous < at < frames
+            or not 1 <= duration <= RATE or at + duration >= frames):
+        raise MixError("invalid_event_range")
+    if "master" not in event and "members" not in event:
+        raise MixError("empty_update")
+    record = {"at_frame": at, "ramp_frames": duration}
+    if "master" in event:
+        record["master"] = _settings(event["master"], update=True)
+    if "members" in event:
+        record["members"] = _member_settings(event["members"], peers, update=True)
+    return record
+
+
+class MixEnvelopes:
+    """Compile admitted events in timeline order, once each."""
+    def __init__(self, master, settings):
+        self.master = dict(master)
+        self.settings = {peer: dict(room) for peer, room in settings.items()}
+        self.ramps = {}
+        for peer, room in settings.items():
+            initial = _target(master, room)
+            self.ramps[peer] = [_Ramp(0, initial, initial, 0)]
+
+    def apply(self, record):
+        self.master.update(record.get("master", {}))
+        for peer, update in record.get("members", {}).items():
+            self.settings[peer].update(update)
+        at = record["at_frame"]
+        for peer, room in self.settings.items():
+            target = _target(self.master, room)
+            last = self.ramps[peer][-1]
+            # Keep an ongoing mute or unaffected room's ramp intact.
+            if target != last.target:
+                self.ramps[peer].append(_Ramp(at, last.gain(at), target, record["ramp_frames"]))
+
+    def rooms(self, peers):
+        return tuple(_Room(self.settings[str(peer)]["role"], tuple(self.ramps[str(peer)]),
+                           tuple(ramp.at for ramp in self.ramps[str(peer)])) for peer in peers)
+
+
 def parse_plan(value, *, members, frames):
     """Admit and compile an immutable plan for one exact group and frame horizon."""
     peers = _admission(members, frames)
@@ -175,36 +223,14 @@ def parse_plan(value, *, members, frames):
         raise MixError("invalid_events")
     normalized = {"schema": SCHEMA, "master": dict(master),
                   "members": {key: dict(row) for key, row in settings.items()}, "events": []}
-    ramps = {str(peer): [_Ramp(0, _target(master, settings[str(peer)]),
-                              _target(master, settings[str(peer)]), 0)] for peer in peers}
+    envelopes = MixEnvelopes(master, settings)
     previous = -1
     for event in events:
-        _object(event, {"at_frame", "ramp_frames", "master", "members"}, "invalid_event")
-        at, duration = event.get("at_frame"), event.get("ramp_frames")
-        if (type(at) is not int or type(duration) is not int or not previous < at < frames
-                or not 1 <= duration <= RATE or at + duration >= frames):
-            raise MixError("invalid_event_range")
-        if "master" not in event and "members" not in event:
-            raise MixError("empty_update")
-        record = {"at_frame": at, "ramp_frames": duration}
-        if "master" in event:
-            record["master"] = _settings(event["master"], update=True)
-            master.update(record["master"])
-        if "members" in event:
-            record["members"] = _member_settings(event["members"], peers, update=True)
-            for peer, update in record["members"].items():
-                settings[peer].update(update)
-        for peer, room in settings.items():
-            target = _target(master, room)
-            last = ramps[peer][-1]
-            # A gain change while muted still updates intent, but cannot restart
-            # an ongoing mute or change another room's unrelated ramp.
-            if target != last.target:
-                ramps[peer].append(_Ramp(at, last.gain(at), target, duration))
+        record = normalize_event(event, peers, frames, previous)
+        envelopes.apply(record)
         normalized["events"].append(record)
-        previous = at
-    rooms = tuple(_Room(settings[str(peer)]["role"], tuple(ramps[str(peer)]),
-                        tuple(ramp.at for ramp in ramps[str(peer)])) for peer in peers)
+        previous = record["at_frame"]
+    rooms = envelopes.rooms(peers)
     return MixPlan(frames, peers, rooms, json.dumps(normalized, sort_keys=True, separators=(",", ":")))
 
 
@@ -224,6 +250,17 @@ def _no_number(_value):
     raise MixError("invalid_json_number")
 
 
+def decode_json(data):
+    """Decode a bounded control or manifest with deterministic field types."""
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields,
+                          parse_float=_no_number, parse_constant=_no_number)
+    except MixError:
+        raise
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise MixError("invalid_json") from error
+
+
 def read_plan(path, *, members, frames):
     """Snapshot a small ordinary JSON file before any receiver is admitted."""
     peers = _admission(members, frames)
@@ -238,12 +275,6 @@ def read_plan(path, *, members, frames):
             if (len(data) != info.st_size or _stamp(os.fstat(source.fileno())) != before
                     or _stamp(os.stat(path, follow_symlinks=False)) != before):
                 raise MixError("plan_changed")
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields,
-                           parse_float=_no_number, parse_constant=_no_number)
-    except MixError:
-        raise
     except OSError as error:
         raise MixError("unreadable_plan") from error
-    except (UnicodeError, ValueError, RecursionError) as error:
-        raise MixError("invalid_json") from error
-    return parse_plan(value, members=peers, frames=frames)
+    return parse_plan(decode_json(data), members=peers, frames=frames)

@@ -15,6 +15,7 @@ import struct
 import time
 
 from pcm import BLOCK_FRAMES, FRAME_BYTES, MAX_FRAMES, RATE
+from live_mix import LiveMix
 from mix import MixPlan
 
 
@@ -320,7 +321,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
         raise ValueError("copies must be 1 or 2 and service must be callable")
     controls = _states(sock, peers)
     states = controls.values()
-    if mix is not None and (not isinstance(mix, MixPlan) or mix.frames != frames
+    if mix is not None and (not isinstance(mix, (MixPlan, LiveMix)) or mix.frames != frames
                             or mix.members != tuple(sorted(peers))):
         raise ValueError("mix must match the admitted members and source horizon")
     keys = _keys(key, peers, mix)
@@ -363,9 +364,11 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
             if shared:
                 packets[seq] = _packet(little, seq, stream, epoch, anchor_ns, key)
             else:
+                start = seq * BLOCK_FRAMES
+                snapshot = mix.before_block(start) if isinstance(mix, LiveMix) else mix
                 sealed = {}
                 for state in states:
-                    samples = little if mix is None else mix.render(state.number, seq * BLOCK_FRAMES, little)
+                    samples = little if snapshot is None else snapshot.render(state.number, start, little)
                     if mix is not None:
                         state.pcm_digest.update(samples)
                         state.pcm_frames += count

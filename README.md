@@ -264,7 +264,9 @@ Pass `--mix mix.json` to apply group master gain, independent room gain/mute,
 and stereo, left, right or mono routing. The [room control guide](docs/PLAYBACK_MIX.md)
 includes a complete example and the bounded JSON format. It can also schedule
 smooth changes at exact frame positions on the common program timeline,
-including transitions inside a transport packet.
+including transitions inside a transport packet. During playback, a local controller
+can send gain and mute commands through `--mix-control-fd`. The session record
+identifies the first frame affected by each accepted command.
 
 Each room receives its own authenticated samples from the same source read or
 decoder. Prepared captures must match that room's expected sample hash; the

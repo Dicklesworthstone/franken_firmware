@@ -118,7 +118,7 @@ def receive(args):
             payload = block["payload"]
             length = min(256, frames - position)
             assert len(payload) == length * 4
-            if (peer == 1 and sequence == 0
+            if (str(peer) == os.environ.get("FFW_TEST_WAVE_SIGNAL_PEER", "1") and sequence == 0
                     and os.environ.get("FFW_TEST_WAVE_SIGNAL_FIRST") == "1"):
                 marker = Path(options["--output"]).parent / "first-datagram.sha256"
                 marker.write_text(hashlib.sha256(payload).hexdigest(), encoding="ascii")

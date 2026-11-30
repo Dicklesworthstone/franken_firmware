@@ -27,6 +27,7 @@ import protected
 import playlist
 from cancellation import Cancellation, PlaybackCancelled, stop_group
 from decoder import DecodedSource, DecoderError
+from live_mix import LiveMix, control_pipe
 from mix import read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from rooms import read_group
@@ -536,6 +537,13 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
         report.write("\n")
 
 
+def _mix_details(plan):
+    report = {"mix": plan.metadata(), "authentication": "per-member"}
+    if isinstance(plan, LiveMix):
+        report["mix_control"] = plan.receipt()
+    return report
+
+
 def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details,
              *, copies=1, service=None, complete_source=None, session=None, mix=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -553,7 +561,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
             diagnostic = {"reason": "decoded source did not complete", "source_failure": str(error),
                           "peers": details.get("transport", {})}
             if mix is not None:
-                diagnostic.update(mix=mix.metadata(), authentication="per-member")
+                diagnostic.update(_mix_details(mix))
             settle_partial(children, receivers, profiles, frames, anchor, directory, set(),
                            diagnostic, session=session)
 
@@ -575,7 +583,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
             if mix is not None:
                 expected = _member_pcm_hashes(error.peers, frames)
                 eligible.intersection_update(expected)
-                diagnostic.update(mix=mix.metadata(), authentication="per-member")
+                diagnostic.update(_mix_details(mix))
             if "playlist" in details:
                 diagnostic["playlist"] = details["playlist"]
             if complete_source is not None:
@@ -602,11 +610,13 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
-         cancellation=None, **options) -> dict:
+         cancellation=None, mix_control_fd=None, **options) -> dict:
     """Publish a complete finite group, or retain an acknowledged cancellation."""
     session = _RunControl(cancellation)
     try:
-        return _play(binary, source, members, directory, session=session, **options)
+        with control_pipe(mix_control_fd, options.get("pcm_input")):
+            return _play(binary, source, members, directory, session=session,
+                         mix_control_fd=mix_control_fd, **options)
     except PlaybackCancelled as error:
         # Owned child and decoder contexts have retired their processes before
         # this record becomes visible. Cancellation never publishes audio.
@@ -620,7 +630,7 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
 def _play(binary: Path, source: Path | None, members: int | None, directory: Path, *, session,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
-         playlist_path=None, mix_path=None, room_catalog=None, group_id=None) -> dict:
+         playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None) -> dict:
     group = None
     if room_catalog is not None or group_id is not None:
         if room_catalog is None or group_id is None or members is not None or profiles is not None:
@@ -671,7 +681,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         raise ValueError("--pcm-copies 2 requires prepared receivers")
     wave_input = not decoded and source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
-    if mix_path is not None and pcm_input is None and not wave_input and not decoded and playlist_path is None:
+    if ((mix_path is not None or mix_control_fd is not None)
+            and pcm_input is None and not wave_input and not decoded and playlist_path is None):
         raise ValueError("--mix requires PCM input; use --decode-frames for a compressed source")
     if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded and playlist_path is None:
         raise ValueError("--pcm-copies requires a WAV source, --decode-frames, --pcm-stdin or --playlist")
@@ -726,8 +737,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         details["group"] = group.metadata()
     ids = tuple(by_member)
     plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
-    if plan is not None:
-        details.update(mix=plan.metadata(), authentication="per-member")
+    if mix_control_fd is not None:
+        plan = LiveMix(mix_control_fd, plan, ids, frames)
     stream = secrets.randbelow(2**64 - 1) + 1
     key = (secrets.token_bytes(32) if plan is None else
            {member: secrets.token_bytes(32) for member in ids})
@@ -776,6 +787,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     prepared_hashes = {row["pcm_sha256"] for row in outputs.values() if row["profile"] == "prepared"}
     if plan is None and len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
+    if plan is not None:
+        details.update(_mix_details(plan))
     result = {"schema": "ffw.host-group.v1", **details, "frames": frames, "anchor_ns": anchor, "members": outputs}
     with (staged / "session.json").open("x", encoding="utf-8") as out:
         json.dump(result, out, sort_keys=True)
@@ -802,6 +815,8 @@ def main(argv=None):
                         help="one PCM packet or two identical copies spaced 10 ms apart")
     parser.add_argument("--mix", type=Path,
                         help="bounded JSON plan for sample-timed master/room gain, mute and channel routing")
+    parser.add_argument("--mix-control-fd", type=int,
+                        help="inherited local pipe carrying live master/room gain and mute JSON lines")
     parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
     parser.add_argument("--group", help="group ID to select from --room-catalog")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
@@ -819,7 +834,8 @@ def main(argv=None):
                           pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
                           pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
                           decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
-                          playlist_path=args.playlist, mix_path=args.mix, cancellation=cancellation)
+                          playlist_path=args.playlist, mix_path=args.mix, mix_control_fd=args.mix_control_fd,
+                          cancellation=cancellation)
     except PlaybackCancelled as error:
         report = getattr(error, "report", None)
         detail = ("stop confirmed" if report and report["stop_confirmed"] else
