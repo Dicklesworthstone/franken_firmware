@@ -225,7 +225,30 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
-For an external decoder, pipe interleaved signed 16-bit little-endian PCM at
+To decode a local FLAC, WAV, MP3 or Ogg file through an owned FFmpeg process,
+use `--decode-frames`. The coordinator converts mono/stereo audio and other
+supported input rates to 48 kHz stereo PCM16, then selects the requested range.
+Frame offsets always refer to that converted timeline. This example decodes
+four seconds starting one minute into a local file:
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input program.flac --decode-start-frame 2880000 --decode-frames 192000 \
+  --members 2 --output-dir build/decoded-group-001
+```
+
+Install FFmpeg on the host or select its executable with `--decoder-binary`.
+The coordinator snapshots at most 32 MiB of local input, forces the detected
+demuxer, and permits only pipe input/output in the decoder. It sends samples
+while decoding, with bounded stderr handling and process cleanup. Before any
+successful or recovered member output is published, the decoder must supply
+exactly the declared samples, reach EOF and exit successfully. A short, surplus,
+failed or hanging decoder cannot produce a completed group. The session summary
+records the input hash, canonical range, output hash and verified decoder status.
+This is a host decoding option; it does not admit another native firmware codec
+or a provider session. The existing finite receiver limits still apply.
+
+For a caller-managed external decoder, pipe interleaved signed 16-bit little-endian PCM at
 48 kHz, stereo, directly into the coordinator. Declare the exact frame horizon.
 This example sends four seconds from a local audio file through two receivers:
 
@@ -239,10 +262,12 @@ The coordinator sends blocks as they arrive, applies per-member credit, and
 hashes the original samples. It consumes exactly the declared range. Early
 EOF and missed send deadlines fail the group. Each prepared output must
 match the input hash before the group becomes visible in `audio/`.
+This pipe interface does not own or verify the upstream producer's exit status;
+use the managed file option above when that check is required.
 
-WAV and raw PCM inputs with `prepared` receivers also accept `--pcm-copies 2`.
-The host sends each sealed
-packet twice, with a 10 ms spacing, to tolerate losing one copy. Both copies
+WAV, managed decoded files and raw PCM inputs with `prepared` receivers also
+accept `--pcm-copies 2`. The host sends each sealed packet twice, with a 10 ms
+spacing, to tolerate losing one copy. Both copies
 carry the same sequence, samples and authentication tag; the receiver admits
 an unseen reordered packet and rejects a duplicate it already accepted. The
 extra copy is sent only before the original audio deadline. This uses up to

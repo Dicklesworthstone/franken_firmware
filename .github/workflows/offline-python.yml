@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/offline-python.yml'
       - 'scripts/update/**'
+      - 'scripts/playback/**'
+      - 'tests/playback/**'
+      - 'tests/source_runtime/**'
+      - 'tests/n01/reference_frames.py'
       - 'tests/update/**'
       - 'tests/u02/**'
       - 'tests/u01/e2e.py'
@@ -35,16 +39,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install prebuilt native cryptography dependencies
+      - name: Install prebuilt cryptography and host decoding dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends python3-cryptography libsodium23
+          sudo apt-get install --yes --no-install-recommends python3-cryptography libsodium23 ffmpeg
 
       - name: Check Python syntax
         run: |
           /usr/bin/python3 -m py_compile \
             scripts/update/*.py \
             scripts/update/ffw-package \
+            scripts/playback/*.py \
+            tests/playback/test_*.py \
             tests/update/test_*.py \
             toolchain/src/mkinitramfs.py \
             toolchain/src/check-softfloat-symbols.py \
@@ -62,6 +68,10 @@ jobs:
 
       - name: Verify signed packages and independent U02 compatibility
         run: /usr/bin/python3 -B -W error -m unittest discover -s tests/update -p 'test_*.py' -v
+
+      - name: Verify host decoding, PCM delivery and group completion
+        # Real FFmpeg processes and localhost peers; no Rust compilation or hardware.
+        run: /usr/bin/python3 -B -W error -m unittest discover -s tests/playback -p 'test_*.py' -v
 
       - name: Verify initramfs archive and payload composition
         run: |

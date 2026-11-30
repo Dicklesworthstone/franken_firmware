@@ -1,0 +1,305 @@
+"""Supervise a local FFmpeg excerpt producer for the host PCM transport.
+
+The source is a pinned ordinary file, passed as stdin to an explicitly selected
+demuxer. FFmpeg can open only pipe protocols. This is an optional host decoder,
+not an admitted native firmware codec or a provider session.
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import time
+
+
+RATE = 48_000
+CHANNELS = 2
+FRAME_BYTES = CHANNELS * 2
+MAX_FRAMES = 1_000_000
+MAX_SOURCE_BYTES = 32 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
+MAX_READ_BYTES = 64 * 1024
+MAX_RUNTIME_SECONDS = 60.0
+_STDERR_READS_PER_SERVICE = 4
+_STDERR_CHUNK_BYTES = 4096
+
+
+class DecoderError(ValueError):
+    """A bounded, pathname-free decoder failure suitable for caller diagnostics."""
+
+    def __init__(self, code: str, *, returncode: int | None = None):
+        self.code = code
+        self.returncode = returncode
+        detail = f" (exit {returncode})" if returncode is not None else ""
+        super().__init__(f"external decoder: {code}{detail}")
+
+
+def _demuxer(header: bytes) -> str:
+    if header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+        return "wav"
+    if header[:4] == b"fLaC":
+        return "flac"
+    if header[:4] == b"OggS":
+        return "ogg"
+    if header[:3] == b"ID3":
+        return "mp3"
+    if (len(header) >= 4 and header[0] == 0xff and header[1] & 0xe0 == 0xe0
+            and header[1] & 0x18 != 0x08 and header[1] & 0x06 == 0x02
+            and header[2] & 0xf0 != 0xf0 and header[2] & 0x0c != 0x0c):
+        return "mp3"
+    raise DecoderError("unsupported_local_format")
+
+
+def _stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class _CountedOutput:
+    """Binary FIFO facade; consumers must use its bounded read/read1 methods."""
+
+    def __init__(self, owner, stream):
+        self._owner = owner
+        self._stream = stream
+        self.bytes_read = 0
+        self.eof = False
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    @property
+    def closed(self):
+        return self._stream.closed
+
+    def read(self, size: int = -1):
+        self._owner._check_open()
+        if type(size) is not int or not 0 <= size <= MAX_READ_BYTES:
+            raise DecoderError("bounded_output_read_required")
+        if size == 0:
+            return b""
+        remaining = self._owner.frames * FRAME_BYTES - self.bytes_read
+        # Even a consumer requesting beyond the horizon reads at most one
+        # surplus byte. No unbounded read-all or allocation is exposed.
+        data = self._stream.read(min(size, remaining + 1))
+        if data:
+            if len(data) > remaining:
+                self._owner._fail("output_surplus")
+            self.bytes_read += len(data)
+        elif data == b"":
+            self.eof = True
+        return data
+
+    read1 = read
+
+
+class DecodedSource:
+    """An owned decoder process with exact canonical-frame completion.
+
+    Read ``pipe`` through ``read`` or ``read1``, call ``service`` while publishing,
+    then call ``finish`` before acknowledging successful playback. The pipe is
+    nonblocking. Neither all expected bytes nor a zero exit alone establishes
+    completion: both pipes must reach EOF and the declared byte count must match.
+    ``finish`` does not consume an unread audio tail to manufacture that match.
+    """
+
+    def __init__(self, source: Path, *, frames: int, start_frame: int = 0,
+                 executable: Path | str = "ffmpeg"):
+        if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+                or type(start_frame) is not int or start_frame < 0
+                or start_frame > (1 << 63) - 1 - frames):
+            raise DecoderError("invalid_frame_range")
+        if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+            raise DecoderError("safe_process_supervision_unavailable")
+        self.frames = frames
+        self.start_frame = start_frame
+        self._process = None
+        self._source = None
+        self._closed = False
+        self._finished = False
+        self._fault = None
+        self._returncode = None
+        self._ownership_lost = False
+        self._stderr_bytes = 0
+        self._stderr_eof = False
+        self._started = time.monotonic()
+        try:
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            # No read-ahead buffer: the descriptor inherited as stdin must be
+            # at byte zero, not at a buffered reader's underlying file offset.
+            self._source = os.fdopen(os.open(source, flags), "rb", buffering=0)
+            info = os.fstat(self._source.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
+                self._fail("invalid_local_source")
+            self._source_stamp = _stamp(info)
+            self.demuxer = _demuxer(self._source.read(128))
+            self._source.seek(0)
+            # Conversion precedes trimming: start/count always refer to the
+            # canonical 48 kHz output timeline, including mono/rate conversion.
+            filters = (f"aresample={RATE},aformat=sample_fmts=s16:channel_layouts=stereo,"
+                       f"atrim=start_sample={start_frame}:end_sample={start_frame + frames},"
+                       "asetpts=N/SR/TB")
+            command = [os.fspath(executable), "-hide_banner", "-nostdin", "-loglevel", "error",
+                       "-nostats", "-xerror", "-threads", "1", "-filter_threads", "1",
+                       "-protocol_whitelist", "pipe", "-f", self.demuxer, "-i", "pipe:0",
+                       "-map", "0:a:0", "-vn", "-sn", "-dn", "-af", filters,
+                       "-ac", str(CHANNELS), "-ar", str(RATE), "-c:a", "pcm_s16le",
+                       "-threads", "1", "-f", "s16le", "pipe:1"]
+            self._process = subprocess.Popen(command, stdin=self._source, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, bufsize=0, close_fds=True,
+                                             start_new_session=True)
+            os.set_blocking(self._process.stdout.fileno(), False)
+            os.set_blocking(self._process.stderr.fileno(), False)
+            self.pipe = _CountedOutput(self, self._process.stdout)
+        except DecoderError:
+            self.close()
+            raise
+        except (OSError, ValueError, TypeError):
+            self.close()
+            # FFmpeg diagnostics and local paths never become public result text.
+            raise DecoderError("source_or_decoder_unavailable") from None
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def _fail(self, code, *, returncode=None):
+        if self._fault is None:
+            self._fault = DecoderError(code, returncode=returncode)
+        raise self._fault
+
+    def _check_open(self):
+        if self._fault is not None:
+            raise self._fault
+        if self._closed:
+            raise DecoderError("decoder_closed")
+
+    def _observe_exit(self):
+        if self._returncode is not None:
+            return
+        try:
+            status = os.waitid(os.P_PID, self._process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except InterruptedError:
+            return
+        except ChildProcessError:
+            self._ownership_lost = True
+            self._fail("process_ownership_lost")
+        if status is not None:
+            self._returncode = (status.si_status if status.si_code == os.CLD_EXITED
+                                else -status.si_status)
+
+    def service(self):
+        """Drain bounded stderr work and observe status without reaping the leader."""
+        self._check_open()
+        if time.monotonic() - self._started >= MAX_RUNTIME_SECONDS:
+            self._fail("runtime_timeout")
+        if not self._stderr_eof:
+            for _ in range(_STDERR_READS_PER_SERVICE):
+                try:
+                    data = os.read(self._process.stderr.fileno(), _STDERR_CHUNK_BYTES)
+                except BlockingIOError:
+                    break
+                except InterruptedError:
+                    continue
+                if not data:
+                    self._stderr_eof = True
+                    break
+                self._stderr_bytes += len(data)
+                if self._stderr_bytes > MAX_STDERR_BYTES:
+                    self._fail("stderr_limit")
+        self._observe_exit()
+        if self._returncode not in (None, 0):
+            self._fail("decoder_exit", returncode=self._returncode)
+
+    def finish(self, timeout=2.0):
+        """Require the consumed horizon, clean EOF and successful exit before END."""
+        self._check_open()
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+                or not 0 < timeout <= MAX_RUNTIME_SECONDS):
+            raise DecoderError("invalid_finish_timeout")
+        if self._finished:
+            return self.metadata()
+        self.service()
+        if self.pipe.bytes_read != self.frames * FRAME_BYTES:
+            self._fail("output_short")
+        deadline = min(self._started + MAX_RUNTIME_SECONDS, time.monotonic() + timeout)
+        while True:
+            self.service()
+            if not self.pipe.eof:
+                try:
+                    surplus = os.read(self.pipe.fileno(), 1)
+                except BlockingIOError:
+                    surplus = None
+                except InterruptedError:
+                    surplus = None
+                if surplus:
+                    self._fail("output_surplus")
+                if surplus == b"":
+                    self.pipe.eof = True
+            if self.pipe.eof and self._stderr_eof and self._returncode == 0:
+                if _stamp(os.fstat(self._source.fileno())) != self._source_stamp:
+                    self._fail("source_changed")
+                self._finished = True
+                return self.metadata()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._fail("completion_timeout")
+            readers = []
+            if not self.pipe.eof:
+                readers.append(self.pipe.fileno())
+            if not self._stderr_eof:
+                readers.append(self._process.stderr.fileno())
+            try:
+                select.select(readers, [], [], min(remaining, 0.01))
+            except InterruptedError:
+                continue
+
+    def metadata(self):
+        """Return only scalar source/format facts, never command text or stderr."""
+        return {"placement": "host_external", "decoder": "ffmpeg", "demuxer": self.demuxer,
+                "codec": "pcm-s16le", "rate_hz": RATE, "channels": CHANNELS,
+                "start_frame": self.start_frame, "frames": self.frames,
+                "bytes_read": self.pipe.bytes_read, "stderr_bytes": self._stderr_bytes,
+                "returncode": self._returncode, "complete": self._finished}
+
+    def close(self):
+        """Retire only the owned group, before releasing its unreaped leader PID."""
+        if self._closed:
+            return
+        self._closed = True
+        process = self._process
+        try:
+            if process is not None:
+                # waitid(WNOWAIT) above keeps this group leader's PID reserved.
+                # Never poll/wait/reap it before signalling its own descendants.
+                # Check again even after observing an earlier terminal status:
+                # an unrelated child reaper or SIGCHLD policy may have released
+                # the PID since then. Lost ownership must never signal its number.
+                if not self._ownership_lost:
+                    try:
+                        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    except ChildProcessError:
+                        self._ownership_lost = True
+                if self._ownership_lost:
+                    self._fail("process_ownership_lost")
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=2.0)
+        finally:
+            if process is not None:
+                process.stdout.close()
+                process.stderr.close()
+            if self._source is not None:
+                self._source.close()
+
+    def __exit__(self, exc_type, *_):
+        try:
+            self.close()
+        except (OSError, subprocess.TimeoutExpired, DecoderError):
+            if exc_type is None:
+                raise DecoderError("cleanup_failed") from None
+        return False

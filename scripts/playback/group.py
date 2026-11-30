@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE.parents[1] / "tests/source_runtime"))
 from run_group import good_receiver, require_peer_drained, sender_views
 from run_loopback import Children, loopback_address
 import protected
+from decoder import DecodedSource, DecoderError
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, publish_stream, read_wave
@@ -265,14 +266,23 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
 
 
 def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details,
-             *, copies=1):
+             *, copies=1, service=None, complete_source=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles)
         # Includes the future anchor and final feedback, also for a full 1M-frame
         # protected run that lasts longer than the publisher's short-run default.
         timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
-                  "timeout": frames / RATE + 6.0, "copies": copies}
+                  "timeout": frames / RATE + 6.0, "copies": copies, "service": service}
+
+        def reject_source(error):
+            # Receiving all declared bytes cannot turn a failed or unterminated
+            # decoder into an admitted source. No member can publish its capture.
+            details.pop("source_pcm_sha256", None)
+            settle_partial(children, receivers, profiles, frames, anchor, directory, set(),
+                           {"reason": "decoded source did not complete", "source_failure": str(error),
+                            "peers": details.get("transport", {})})
+
         try:
             if pipe is None:
                 details["transport"] = publish(sock, clip, peers, **timing)
@@ -286,17 +296,33 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
                         counts["sent_packets"] == counts["consumed_next"] == blocks and
                         counts["accepted_reports"] > 0}
             digest = clip.sha256 if clip is not None else getattr(error, "source_pcm_sha256", None)
+            diagnostic = {"reason": str(error), "peers": error.peers}
+            if complete_source is not None:
+                try:
+                    diagnostic["decoder"] = complete_source()
+                except DecoderError as source_error:
+                    diagnostic["source_failure"] = str(source_error)
+                    digest = None
             # Without all original samples, raw captures cannot be verified.
             settle_partial(children, receivers, profiles, frames, anchor, directory,
                            eligible if digest is not None else set(),
-                           {"reason": str(error), "peers": error.peers}, digest)
+                           diagnostic, digest)
             raise
+        except DecoderError as error:
+            reject_source(error)
+            raise
+        if complete_source is not None:
+            try:
+                details["decoder"] = complete_source()
+            except DecoderError as error:
+                reject_source(error)
+                raise
     return anchor
 
 
 def play(binary: Path, source: Path | None, members: int, directory: Path, *,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
-         pcm_copies=1) -> dict:
+         pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
     selected = tuple(profiles) if profiles is not None else ("prepared",) * members
@@ -310,16 +336,30 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         raise ValueError("a PCM pipe requires --pcm-frames and accepts no WAV range")
     if pcm_input is None and pcm_frames is not None:
         raise ValueError("--pcm-frames requires --pcm-stdin")
+    decoded = decode_frames is not None
+    if decoded:
+        if (source is None or pcm_input is not None or wav_start_frame is not None
+                or wav_frames is not None):
+            raise ValueError("--decode-frames requires a source file and accepts no WAV range or PCM pipe")
+        if type(decode_frames) is not int or not 1 <= decode_frames <= MAX_FRAMES:
+            raise ValueError("decoded frame count outside receiver limit")
+        if decode_start_frame is None:
+            decode_start_frame = 0
+        if (type(decode_start_frame) is not int or decode_start_frame < 0
+                or decode_start_frame > (1 << 63) - 1 - decode_frames):
+            raise ValueError("decoded source start outside supported range")
+    elif decode_start_frame is not None or decoder_binary is not None:
+        raise ValueError("--decode-start-frame and --decoder-binary require --decode-frames")
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("PCM delivery requires one or two copies")
     if pcm_copies == 2 and any(profile != "prepared" for profile in selected):
         # Protected render summaries currently combine benign replay refusals
         # with other ingress failures. Preserve their strict acceptance gate.
         raise ValueError("--pcm-copies 2 requires prepared receivers")
-    wave_input = source is not None and (source.suffix.lower() in {".wav", ".wave"} or
+    wave_input = not decoded and source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
-    if pcm_copies != 1 and pcm_input is None and not wave_input:
-        raise ValueError("--pcm-copies requires a WAV source or --pcm-stdin")
+    if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded:
+        raise ValueError("--pcm-copies requires a WAV source, --decode-frames or --pcm-stdin")
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
@@ -329,6 +369,13 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     if pcm_input is not None:
         frames = pcm_frames
         details = {"codec": "pcm-s16le", "input": "stdin"}
+    elif decoded:
+        owned = directory / "source.container"
+        snapshot(source, owned)
+        frames = decode_frames
+        with owned.open("rb") as handle:
+            source_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        details = {"codec": "pcm-s16le", "input": "managed-decoder", "source_sha256": source_digest}
     elif wave_input:
         clip = read_wave(source, start_frame=0 if wav_start_frame is None else wav_start_frame,
                          frame_count=wav_frames)
@@ -348,7 +395,13 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with Children(directory, CHILD_TIMEOUT_MS / 1000 + 5) as children:
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options)
-        if pcm_input is not None or clip is not None:
+        if decoded:
+            with DecodedSource(owned, frames=frames, start_frame=decode_start_frame,
+                               executable="ffmpeg" if decoder_binary is None else decoder_binary) as decoder:
+                anchor = send_pcm(children, None, decoder.pipe, frames, peers, receivers, by_member,
+                                  key, stream, directory, details, copies=pcm_copies,
+                                  service=decoder.service, complete_source=decoder.finish)
+        elif pcm_input is not None or clip is not None:
             anchor = send_pcm(children, clip, pcm_input, frames, peers, receivers, by_member,
                               key, stream, directory, details, copies=pcm_copies)
         else:
@@ -356,7 +409,7 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         finish_receivers(children, receivers, frames, by_member)
     if "source_sha256" in details:
         with owned.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != info.sha256:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != details["source_sha256"]:
                 raise ValueError("owned input changed during playback")
 
     # A whole group becomes visible together. Failed runs retain private
@@ -384,6 +437,11 @@ def main(argv=None):
     inputs.add_argument("--input", type=Path, help="finite MP3, Ogg Vorbis, or PCM WAV")
     inputs.add_argument("--pcm-stdin", action="store_true", help="stream headerless 48 kHz stereo S16LE from a pipe")
     parser.add_argument("--pcm-frames", type=int, help="exact finite frame horizon for --pcm-stdin")
+    parser.add_argument("--decode-frames", type=int,
+                        help="decode this exact number of 48 kHz stereo frames from a local file with FFmpeg")
+    parser.add_argument("--decode-start-frame", type=int,
+                        help="first frame after conversion to 48 kHz stereo (default zero)")
+    parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable (default ffmpeg on PATH)")
     parser.add_argument("--pcm-copies", type=int, choices=(1, 2), default=1,
                         help="one PCM packet or two identical copies spaced 10 ms apart")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
@@ -398,7 +456,8 @@ def main(argv=None):
         result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
                       wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
                       pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
-                      pcm_copies=args.pcm_copies)
+                      pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
+                      decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)
         return 1
