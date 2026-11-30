@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 from typing import Any
 
 try:  # Python >= 3.11; without it the configured-linker record says so instead of guessing.
@@ -191,27 +192,33 @@ def optional_probe_pattern(name: str, enosys_errno: str) -> str:
 def inspect_static_elf(path: pathlib.Path, arch: str) -> dict[str, Any]:
     """Facts about the exact binary that was booted that back the probe's `libc=none` claim: a 32-bit
     big-endian ELF for the right machine with neither PT_INTERP nor PT_DYNAMIC (no loader, no shared libc)."""
-    with path.open("rb") as handle:
-        data = handle.read(1 << 16)
     out: dict[str, Any] = {"is_elf": False, "problems": []}
-    if len(data) < 52 or data[:4] != b"\x7fELF":
-        out["problems"].append("not_elf")
-        return out
-    out["is_elf"] = True
-    if data[4] != 1 or data[5] != 2:
-        out["problems"].append("not_elf32_big_endian")
-        return out
-    machine = int.from_bytes(data[18:20], "big")
-    phoff = int.from_bytes(data[28:32], "big")
-    phentsize = int.from_bytes(data[42:44], "big")
-    phnum = int.from_bytes(data[44:46], "big")
-    out.update({"machine": machine, "machine_matches_arch": machine == ELF_MACHINE.get(arch)})
-    if not out["machine_matches_arch"]:
-        out["problems"].append("machine_does_not_match_arch")
-    if phentsize != 32 or phnum == 0 or phoff + phnum * phentsize > len(data):
+    with path.open("rb") as handle:
+        data = handle.read(52)
+        if len(data) < 52 or data[:4] != b"\x7fELF":
+            out["problems"].append("not_elf")
+            return out
+        out["is_elf"] = True
+        if data[4] != 1 or data[5] != 2:
+            out["problems"].append("not_elf32_big_endian")
+            return out
+        machine = int.from_bytes(data[18:20], "big")
+        phoff = int.from_bytes(data[28:32], "big")
+        phentsize = int.from_bytes(data[42:44], "big")
+        phnum = int.from_bytes(data[44:46], "big")
+        out.update({"machine": machine, "machine_matches_arch": machine == ELF_MACHINE.get(arch)})
+        if not out["machine_matches_arch"]:
+            out["problems"].append("machine_does_not_match_arch")
+        if phoff < 52 or phentsize != 32 or not 1 <= phnum <= 2048:
+            out["problems"].append("program_headers_unreadable")
+            return out
+        # Bound the size of the table independently of its offset within the file.
+        handle.seek(phoff)
+        table = handle.read(phnum * phentsize)
+    if len(table) != phnum * phentsize:
         out["problems"].append("program_headers_unreadable")
         return out
-    types = {int.from_bytes(data[phoff + i * 32: phoff + i * 32 + 4], "big") for i in range(phnum)}
+    types = {int.from_bytes(table[i:i + 4], "big") for i in range(0, len(table), phentsize)}
     out.update({"has_interp": PT_INTERP in types, "has_dynamic": PT_DYNAMIC in types})
     out["static"] = not (out["has_interp"] or out["has_dynamic"])
     if not out["static"]:
@@ -1080,11 +1087,11 @@ def stage_replay(arch: str, path: str, digest: str, speaker: bool, legacy_random
     if hashlib.sha256(image).hexdigest() != digest:
         raise ArchiveReplayError(f"{arch}: archive sha256 mismatch")
     try:
-        receipt = mkinitramfs.verify_initramfs_bytes(image, require_legacy_random=legacy_random)
         entries = mkinitramfs.parse_cpio_bytes(mkinitramfs.decompress_archive(image))
-    except (ValueError, OSError, EOFError) as exc:
+        files = mkinitramfs.verify_boot_entries(entries, None, legacy_random)
+    except (ValueError, OSError, EOFError, zlib.error) as exc:
         raise ArchiveReplayError(f"{arch}: invalid initramfs") from exc
-    files = {entry["name"]: entry for entry in entries}
+    receipt = {"archive_sha256": digest, "init_sha256": files["init"]["sha256"]}
     triple = "mips-unknown-linux-musl" if arch == "mips" else "powerpc-unknown-linux-musl"
     bindir = target / triple / "release"
     bindir.mkdir(parents=True)
@@ -1102,7 +1109,7 @@ def stage_replay(arch: str, path: str, digest: str, speaker: bool, legacy_random
         binary.write_bytes(files[member]["data"])
         if inspect_static_elf(binary, arch)["problems"]:
             raise ArchiveReplayError(f"{arch}: /{member} failed the static target ELF check")
-    suffix = ".cpio.gz" if receipt["compressed_bytes"] is not None else ".cpio"
+    suffix = ".cpio.gz" if image[:2] == b"\x1f\x8b" else ".cpio"
     receipt["snapshot"] = f"initramfs-{arch}{suffix}"
     with (results / receipt["snapshot"]).open("xb") as output:
         output.write(image)

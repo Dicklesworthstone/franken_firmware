@@ -585,22 +585,47 @@ class PackageFilesAndCLI(unittest.TestCase):
         return ["--initramfs-files", str(files), "--expected-init-sha256", hashlib.sha256(init).hexdigest()]
 
     def test_cli_creates_and_verifies_pinned_target_images_for_both_isas(self) -> None:
+        with mock.patch.object(sys, "path", [str(ROOT / "toolchain/src"), *sys.path]):
+            replay = importlib.import_module("run-qemu-verification")
+        staging = self.root / "inspection"
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
         for isa, machine, flags in (("ppc32-be", 20, 0), ("mips32r2-be", 8, 0x70001000)):
             with self.subTest(isa=isa):
                 self.config.write_text(json.dumps(dict(configuration(), isa=isa)))
-                elf = self._elf(machine, flags)
-                opts = self._image(elf, elf)
+                # Exercise a valid ELF program-header table past 64 KiB.
+                elf = bytearray(self._elf(machine, flags))
+                late_table = 65536
+                elf[28:32] = late_table.to_bytes(4, "big")
+                table = elf[52:84]
+                elf.extend(bytes(late_table - len(elf)))
+                elf.extend(table)
+                opts = self._image(bytes(elf), bytes(elf))
                 bundle = self.root / isa
                 created = self.cli(*self.create_arguments(bundle), *opts)
                 self.assertEqual(created.returncode, 0, created.stderr)
                 verified = self.cli("verify", "--bundle", bundle, "--trusted-key", self.public, *opts)
                 self.assertEqual(verified.returncode, 0, verified.stderr)
                 expected = json.loads(created.stdout)["initramfs"]
-                self.assertEqual(json.loads(verified.stdout)["initramfs"], expected)
+                release = json.loads(verified.stdout)
+                self.assertEqual(release["initramfs"], expected)
                 self.assertEqual(expected["init_elf_target"], isa)
                 self.assertEqual(expected["init_sha256"], opts[-1])
                 self.assertEqual((expected["speaker_executables"], expected["pinned_files"]), (1, 1))
                 self.assertEqual((bundle / "artifact.bin").read_bytes(), self.artifact.read_bytes())
+                # Pass the signed digest to the same preflight the QEMU CLI uses.
+                arch = "ppc" if machine == 20 else "mips"
+                payload = bundle / "artifact.bin"
+                receipt = replay.stage_replay(arch, str(payload), release["artifact_sha256"],
+                                              True, False, staging, snapshots)
+                self.assertEqual(receipt["init_sha256"], expected["init_sha256"])
+                self.assertEqual((snapshots / receipt["snapshot"]).read_bytes(), payload.read_bytes())
+                payload.chmod(0o600)
+                payload.write_bytes(payload.read_bytes() + b"changed after package verification")
+                with self.assertRaisesRegex(replay.ArchiveReplayError, "sha256 mismatch"):
+                    replay.stage_replay(arch, str(payload), release["artifact_sha256"],
+                                        True, False, staging, snapshots)
+
 
     def test_signed_opaque_package_still_requires_consumer_image_policy(self) -> None:
         opts = self._image(self._elf(20), self._elf(8, 0x70001000))

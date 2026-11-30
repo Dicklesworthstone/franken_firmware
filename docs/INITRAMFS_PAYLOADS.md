@@ -133,3 +133,42 @@ digest, the retained snapshot filename and the embedded PID-1 digest. These are
 generic Malta and g3beige boot checks. They do not measure Sonos driver or board
 behavior. The separate `--speaker-controls` runs deliberately rebuild altered
 images and use the loose-binary workflow.
+
+### Pass signed package payloads to QEMU
+
+For both architectures, use a speaker-smoke PID-1 at `/init` and the matching
+target executable at `/franken-speaker`. Put the per-architecture release
+configuration and payload manifest in separate directories. Each `init.sha256`
+below contains the trusted 64-character lowercase SHA-256 of its PID-1. Use
+a public key provisioned separately from either package. The
+[release package guide](../scripts/update/README.md) describes the formats.
+
+```bash
+set -eu
+for arch in mips ppc; do
+  init_sha=$(cat ".local-real/$arch/init.sha256")
+  scripts/update/ffw-package create \
+    --config ".local-real/$arch/release.json" --artifact "build/$arch.cpio.gz" \
+    --private-key .local-real/release-key.pem --output-dir "build/$arch-package" \
+    --initramfs-files ".local-real/$arch/files.json" --expected-init-sha256 "$init_sha"
+  scripts/update/ffw-package verify \
+    --bundle "build/$arch-package" --trusted-key .local-real/trusted-release-key.pub.pem \
+    --initramfs-files ".local-real/$arch/files.json" --expected-init-sha256 "$init_sha" \
+    > "build/$arch-verified.json"
+done
+
+signed_digest() {
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["artifact_sha256"])' < "$1"
+}
+mips_sha=$(signed_digest build/mips-verified.json)
+ppc_sha=$(signed_digest build/ppc-verified.json)
+python3 toolchain/src/run-qemu-verification.py \
+  --archive-mips build/mips-package/artifact.bin "$mips_sha" \
+  --archive-ppc build/ppc-package/artifact.bin "$ppc_sha" \
+  --archive-speaker --results-dir build/signed-replay-001 --timeout 60
+```
+
+`verify` authenticates the complete archive digest and checks the payload tree
+and executable identities against the release policy. The boot runner rechecks
+that digest on its input snapshot. Replacement of `artifact.bin` after package
+verification fails before guest startup.
