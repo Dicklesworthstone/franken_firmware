@@ -742,6 +742,77 @@ def padded_gnu_section(size, *, fp=3, endian="big"):
     return section + (4 + len(name) + padding).to_bytes(4, endian) + name + bytes(padding)
 
 
+class LegacyFP64Cases(FixtureCase):
+    """The header flag denotes the deprecated ABI, not every hard-float ABI.
+
+    GNU as sets EF_MIPS_FP64 only for Val_GNU_MIPS_ABI_FP_OLD_64 (4):
+    https://gnu.googlesource.com/binutils-gdb/+/3fb6f5457e5b53fdb73a98a24b3764e821e8ccc5/gas/config/tc-mips.c
+    See mips_elf_final_processing, after reading Tag_GNU_MIPS_ABI_FP.
+    """
+
+    def tagged_image(self, fp, carrier, *, endian="big", legacy=True):
+        sections, segments = [], []
+        if carrier in ("gnu", "combined"):
+            sections.append((SHT_GNU_ATTRIBUTES, gnu_attribute_section(fp, endian=endian)))
+        record = abi_record(fp=fp, endian=endian)
+        if carrier in ("section", "combined"):
+            sections.append((SHT_MIPS_ABIFLAGS, record))
+        if carrier in ("segment", "combined"):
+            segments.append((PT_MIPS_ABIFLAGS, record))
+        return elf_image(
+            endian=endian, flags=MIPS32R2_O32 | (0x200 if legacy else 0),
+            sections=sections, segments=segments,
+        )[0]
+
+    def test_explicit_legacy_header_rejects_every_other_fp_variant(self):
+        for endian in ("big", "little"):
+            for carrier in ("gnu", "section", "segment", "combined"):
+                for fp in (1, 2, 3, 5, 6, 7):
+                    with self.subTest(endian=endian, carrier=carrier, fp=fp):
+                        self.refuses("elf_abi_conflict", self.tagged_image(fp, carrier, endian=endian))
+
+    def test_legacy_header_accepts_absent_unspecified_and_matching_metadata(self):
+        for endian in ("big", "little"):
+            raw, _ = elf_image(endian=endian, flags=MIPS32R2_O32 | 0x200)
+            self.assertEqual(self.measure(raw)["arch.float_abi"], "hard")
+            for carrier in ("gnu", "section", "segment", "combined"):
+                for fp in (0, 4):
+                    with self.subTest(endian=endian, carrier=carrier, fp=fp):
+                        raw = self.tagged_image(fp, carrier, endian=endian)
+                        self.assertEqual(self.measure(raw)["arch.float_abi"], "hard")
+            # An unspecified declaration cannot erase a matching legacy tag
+            # supplied by the other metadata source.
+            for mips, gnu in ((0, 4), (4, 0)):
+                with self.subTest(endian=endian, mips=mips, gnu=gnu):
+                    raw, _ = elf_image(endian=endian, flags=MIPS32R2_O32 | 0x200, sections=[
+                        (SHT_MIPS_ABIFLAGS, abi_record(fp=mips, endian=endian)),
+                        (SHT_GNU_ATTRIBUTES, gnu_attribute_section(gnu, endian=endian)),
+                    ])
+                    self.assertEqual(self.measure(raw)["arch.float_abi"], "hard")
+
+    def test_other_fp_variants_do_not_require_the_legacy_header_flag(self):
+        for endian in ("big", "little"):
+            for carrier in ("gnu", "section", "segment", "combined"):
+                for fp in (0, 1, 2, 3, 5, 6, 7):
+                    with self.subTest(endian=endian, carrier=carrier, fp=fp):
+                        raw = self.tagged_image(fp, carrier, endian=endian, legacy=False)
+                        expected = None if fp == 0 else "soft" if fp == 3 else "hard"
+                        self.assertEqual(self.measure(raw)["arch.float_abi"], expected)
+
+    def test_conflicting_hard_float_cannot_publish_a_registry_record(self):
+        for carrier in ("gnu", "section", "segment", "combined"):
+            for fp in (1, 6):
+                with self.subTest(carrier=carrier, fp=fp):
+                    raw = self.tagged_image(fp, carrier)
+                    status, stdout, err, out = RegistryIntegrationCases.run_tool(
+                        self, raw, "--expect-abi", "o32", "--expect-float-abi", "hard",
+                    )
+                    self.assertEqual(status, 2, err)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("error[elf_abi_conflict]", err)
+                    self.assertFalse(out.exists())
+
+
 class GNUAttributeCases(FixtureCase):
     def test_gnu_only_mips_metadata_in_both_classes_and_byte_orders(self):
         for bits in (32, 64):
@@ -835,13 +906,13 @@ class GNUAttributeCases(FixtureCase):
             sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(0))],
         )
         self.assertEqual(self.measure(unspecified)["arch.float_abi"], "hard")
-        # Historical EF_MIPS_FP64 is a coarse declaration, unlike the two
-        # explicit numeric tags, which must agree with each other.
+        # EF_MIPS_FP64 denotes the deprecated FP64 convention (4). Agreement
+        # between two modern FP64 tags (6) cannot erase that header conflict.
         legacy_hard, _ = elf_image(flags=MIPS32R2_O32 | 0x200, sections=[
             (SHT_MIPS_ABIFLAGS, abi_record(fp=6)),
             (SHT_GNU_ATTRIBUTES, gnu_attribute_section(6)),
         ])
-        self.assertEqual(self.measure(legacy_hard)["arch.float_abi"], "hard")
+        self.refuses("elf_abi_conflict", legacy_hard)
         wrong_width, _ = elf_image(flags=0x80000020, sections=[
             (SHT_MIPS_ABIFLAGS, abi_record(fp=0, isa=64, gpr=1)),
             (SHT_GNU_ATTRIBUTES, gnu_attribute_section(3)),

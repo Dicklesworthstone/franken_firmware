@@ -299,9 +299,13 @@ def _mips_float_abi(fh, header, size, end, fields, abi, gnu_fp=None, tables=None
         raise ToolError("elf_abi_conflict", "MIPS extended float ABI variants require the O32 ABI")
     if legacy_fp64 and gpr == 2:
         raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags conflict with 64-bit general registers")
+    # GNU as sets EF_MIPS_FP64 specifically for Val_GNU_MIPS_ABI_FP_OLD_64
+    # (4); modern FP64 (6/7) differs in its callee-saved register convention.
+    # Compare this explicit header declaration before reducing tags to hard/soft.
+    # Absent/ANY metadata remains compatible with a header-only legacy image.
+    if legacy_fp64 and fp not in (0, 4):
+        raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags conflict with the declared floating-point ABI")
     measured = None if fp == 0 else "soft" if fp == 3 else "hard"
-    if header_float is not None and measured == "soft":
-        raise ToolError("elf_abi_conflict", "MIPS float ABI disagrees with the ELF header")
     return measured or header_float
 
 
