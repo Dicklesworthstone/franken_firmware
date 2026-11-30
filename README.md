@@ -295,8 +295,9 @@ the per-track manifest ranges replace the single-file range flags.
 
 `audio/session.json` records each track's canonical source range, contiguous
 output-frame offsets, source and sample hashes, and verified decoder completion.
-It includes no source paths. Prepared member samples must match the assembled
-program hash. If transport fails, a verified healthy member can still publish
+It includes no source paths. Without `--mix`, prepared member samples must match
+the assembled program hash; with it, each member must match its own transformed
+sample hash. If transport fails, a verified healthy member can still publish
 its complete program under `partial/`, with the track map retained in
 `transport-failure.json`.
 
@@ -320,8 +321,9 @@ ffmpeg -v error -i program.flac -t 4 -f s16le -ac 2 -ar 48000 pipe:1 | \
 
 The coordinator sends blocks as they arrive, applies per-member credit, and
 hashes the original samples. It consumes exactly the declared range. Early
-EOF and missed send deadlines fail the group. Each prepared output must
-match the input hash before the group becomes visible in `audio/`.
+EOF and missed send deadlines fail the group. Each prepared output must match
+the input hash, or its own transformed hash with `--mix`, before the group
+becomes visible in `audio/`.
 This pipe interface does not own or verify the upstream producer's exit status;
 use the managed file option above when that check is required.
 
@@ -346,6 +348,13 @@ transfer the coordinator records per-peer delivery evidence in
 receive permission to finish. Each such member must also pass its own
 playout or HAL-stop checks before its complete WAV is exposed under
 `partial/`. The command exits unsuccessfully and leaves `audio/` unpublished.
+
+Partial recovery observes every receiver's process exit and diagnostic EOFs
+against one five-second budget before checking its completion and samples.
+Malformed output is attributed to the member that emitted it. A broken or
+unresponsive member cannot transfer its diagnostic failure to another room's
+complete capture, and eligible members keep their completion window before
+the failed run's final stop handling.
 
 ### Cancel a running group
 

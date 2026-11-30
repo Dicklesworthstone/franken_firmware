@@ -399,6 +399,59 @@ def _member_pcm_hashes(counts, frames):
     return result
 
 
+def _observe_partial(children, receivers, errors, *, session=None):
+    """Observe each terminal process independently before validating its output.
+
+    All END/STOP decisions have already been sent. In particular, eligible
+    members retain their whole completion window without an early STOP.
+    """
+    previous_deadline = children.deadline
+    children.deadline = min(previous_deadline, time.monotonic() + 5.0)
+    pending = {member for member in receivers if str(member) not in errors}
+    try:
+        while pending:
+            if session is not None:
+                session.check()
+            for member in tuple(pending):
+                receiver = receivers[member]
+                try:
+                    status = children.status(receiver)
+                except (ValueError, OSError):
+                    errors[str(member)] = "receiver_status_unavailable"
+                    pending.remove(member)
+                    continue
+                if status is not None and receiver["open"] == 0:
+                    # Existing completion validators now either succeed or fail
+                    # immediately; none can block behind another member.
+                    pending.remove(member)
+            if not pending or time.monotonic() >= children.deadline:
+                break
+            try:
+                children.pump()
+            except (ValueError, OSError) as error:
+                # The shared pump can fail on any producer. Do not attach its
+                # diagnostic to the healthy member currently being recovered.
+                # Include already failed members: another malformed line from
+                # the same child must not poison the remaining pending peers.
+                message = str(error)
+                matched = False
+                for member, receiver in receivers.items():
+                    if message.startswith(receiver["name"] + " "):
+                        errors.setdefault(str(member), "receiver_observation_failed")
+                        pending.discard(member)
+                        matched = True
+                if not matched:
+                    if time.monotonic() < children.deadline:
+                        for member in pending:
+                            errors[str(member)] = "receiver_observation_failed"
+                        pending.clear()
+                    break
+        for member in pending:
+            errors[str(member)] = "receiver_completion_deadline"
+    finally:
+        children.deadline = previous_deadline
+
+
 def settle_partial(children, receivers, profiles, frames, anchor, directory, eligible,
                    diagnostic, source_pcm_sha256=None, *, session=None, member_pcm_sha256=None):
     """Settle only verified peers after a sender failure. The group still fails."""
@@ -415,7 +468,7 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
             children.command(receiver, command)
         except (ValueError, OSError):
             errors[str(member)] = "control_request_failed"
-    children.deadline = min(children.deadline, time.monotonic() + 5.0)
+    _observe_partial(children, receivers, errors, session=session)
     if eligible:
         staged, partial = directory / "partial-preparing", directory / "partial"
         staged.mkdir(mode=0o700)
