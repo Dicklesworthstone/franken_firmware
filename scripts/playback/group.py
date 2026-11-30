@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import stat
 import subprocess
@@ -23,6 +25,7 @@ from run_group import good_receiver, require_peer_drained, sender_views
 from run_loopback import Children, loopback_address
 import protected
 import playlist
+from cancellation import Cancellation, PlaybackCancelled, stop_group
 from decoder import DecodedSource, DecoderError
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
@@ -31,7 +34,94 @@ from wave_source import WaveTransferError, publish, publish_stream, read_wave
 CHILD_TIMEOUT_MS = 60_000
 
 
-def snapshot(source: Path, target: Path) -> None:
+class _CancellableChildren(Children):
+    """Observe requests at owned-process boundaries, never inside a signal handler."""
+
+    def __init__(self, artifacts, timeout, checkpoint):
+        super().__init__(artifacts, timeout)
+        self.checkpoint = checkpoint
+
+    def pump(self):
+        self.checkpoint()
+        super().pump()
+        self.checkpoint()
+
+    def event(self, *args, **kwargs):
+        self.checkpoint()
+        return super().event(*args, **kwargs)
+
+    def completed(self, *args, **kwargs):
+        self.checkpoint()
+        return super().completed(*args, **kwargs)
+
+
+class _RunControl:
+    """Track the exact child protocol stage needed to acknowledge cancellation."""
+
+    def __init__(self, cancellation):
+        self.cancellation = cancellation
+        self.directory = None
+        self.phase = "preparing"
+        self.frames = self.anchor_ns = None
+        self.receivers, self.profiles = {}, {}
+        self.started_members, self.end_permitted, self.completed_members = set(), set(), set()
+        self.sender = None
+        self.stopped = None
+
+    def check(self):
+        if self.cancellation is not None:
+            self.cancellation.check()
+
+    def suspend(self):
+        if self.cancellation is not None:
+            self.cancellation.suspend()
+
+    @contextmanager
+    def children(self, directory):
+        self.phase = "provisioning"
+        supervisor = (Children(directory, CHILD_TIMEOUT_MS / 1000 + 5)
+                      if self.cancellation is None else
+                      _CancellableChildren(directory, CHILD_TIMEOUT_MS / 1000 + 5, self.check))
+        with supervisor as children:
+            try:
+                self.check()
+                yield children
+            except PlaybackCancelled:
+                self.suspend()
+                self.stopped = stop_group(children, self.receivers, self.profiles,
+                                          self.frames, self.anchor_ns, self.started_members,
+                                          self.end_permitted, sender=self.sender)
+                raise
+
+    def record_cancellation(self, error):
+        self.suspend()
+        if self.directory is None:
+            return
+        report = self.stopped
+        if report is None:
+            # Before admission there is no renderer output to stop. After the
+            # normal child context, only validated completions may qualify.
+            missing = self.started_members - self.completed_members
+            report = {"started_members": sorted(self.started_members), "stopped_members": [],
+                      "completed_members": sorted(self.completed_members),
+                      "unstarted_members": sorted(set(self.receivers) - self.started_members),
+                      "member_errors": {str(member): "stop_unconfirmed" for member in missing},
+                      "sender": {"state": "not_started" if self.sender is None else "completed",
+                                 "stop_requested": False},
+                      "stop_confirmed": not missing}
+        report = {"schema": "ffw.host-group-cancellation.v1",
+                  "signal": signal.Signals(error.signum).name, "phase": self.phase,
+                  "frames": self.frames, "anchor_ns": self.anchor_ns, **report}
+        if getattr(error, "cleanup_failed", False) or (self.directory / "cleanup-errors.json").exists():
+            report["cleanup_failed"] = True
+            report["stop_confirmed"] = False
+        with (self.directory / "cancellation.json").open("x", encoding="utf-8") as output:
+            json.dump(report, output, sort_keys=True)
+            output.write("\n")
+        error.report = report
+
+
+def snapshot(source: Path, target: Path, *, checkpoint=None) -> None:
     """Bound the owned input before exposing it to the inspector and sender."""
     flags = os.O_RDONLY | os.O_NONBLOCK
     with os.fdopen(os.open(source, flags), "rb") as reader:
@@ -41,6 +131,8 @@ def snapshot(source: Path, target: Path) -> None:
         left = before.st_size
         with target.open("xb") as writer:
             while left:
+                if checkpoint is not None:
+                    checkpoint()
                 chunk = reader.read(min(left, 64 * 1024))
                 if not chunk:
                     raise ValueError("source shortened during snapshot")
@@ -68,14 +160,17 @@ def validate_session(frames, anchor, profiles):
         raise ValueError("group timeline is outside the receiver limits")
 
 
-def provision_receivers(children, binary, profiles, run, key, options):
-    peers, receivers, endpoints = {}, {}, set()
+def provision_receivers(children, binary, profiles, run, key, options, *, session=None):
+    peers, receivers, endpoints = {}, {} if session is None else session.receivers, set()
     for member, profile in profiles.items():
+        if session is not None:
+            session.check()
         mode = (["--source-loopback-receive"] if profile == "prepared" else
                 ["--source-loopback-render", "--board", profile])
         receiver = children.spawn(f"member-{member}", [
             str(binary), *mode, "--output", str(run / f"member-{member}.jsonl"),
             "--peer-id", str(member), *options])
+        receivers[member] = receiver
         children.command(receiver, f"KEY {key.hex()}\n")
         ready = children.event(receiver, "ready")
         if type(ready.get("peer_id")) is not int or ready["peer_id"] != member:
@@ -91,10 +186,19 @@ def provision_receivers(children, binary, profiles, run, key, options):
     return peers, receivers
 
 
-def start_timeline(children, receivers, control, frames, profiles):
+def start_timeline(children, receivers, control, frames, profiles, *, session=None):
     anchor = time.time_ns() + 2_000_000_000
     validate_session(frames, anchor, profiles)
-    for receiver in receivers.values():
+    if session is not None:
+        session.check()
+        session.anchor_ns = anchor
+        session.phase = "playback"
+    for member, receiver in receivers.items():
+        if session is not None:
+            session.check()
+            # Conservatively include a child even if a pipe write fails after
+            # exposing part of START. STOP is ordered behind that same input.
+            session.started_members.add(member)
         children.command(receiver, f"START {control[0]}:{control[1]} {anchor} {frames}\n")
     for member, receiver in receivers.items():
         started = children.event(receiver, "started")
@@ -110,7 +214,10 @@ def start_timeline(children, receivers, control, frames, profiles):
     return anchor
 
 
-def send_container(children, binary, source, info, receivers, peers, key, options, profiles):
+def send_container(children, binary, source, info, receivers, peers, key, options, profiles,
+                   *, session=None):
+    if session is not None:
+        session.check()
     routes = [f"{member}@{media[0]}:{media[1]}@{control[0]}:{control[1]}"
               for member, (media, control) in peers.items()]
     # A stalled sender must reach its terminal summary while healthy receivers
@@ -120,13 +227,18 @@ def send_container(children, binary, source, info, receivers, peers, key, option
         min(CHILD_TIMEOUT_MS, (info.frames * 1000 + RATE - 1) // RATE + 10_000))
     sender = children.spawn("sender", [str(binary), "--source-loopback-send", "--input", str(source),
                             "--codec", info.codec, "--peers", ",".join(routes), *sender_options])
+    if session is not None:
+        session.sender = sender
     children.command(sender, f"KEY {key.hex()}\n")
     ready = children.event(sender, "ready")
     control = endpoint(ready.get("control"))
     if ready.get("peer_ids") != list(peers) or any(control in pair for pair in peers.values()):
         raise ValueError("sender did not admit the provisioned group")
-    anchor = start_timeline(children, receivers, control, info.frames, profiles)
+    anchor = start_timeline(children, receivers, control, info.frames, profiles, session=session)
+    if session is not None:
+        session.check()
     children.command(sender, f"GO {anchor}\n")
+    sender["go_sent"] = True
     while (status := children.status(sender)) is None or sender["open"]:
         children.pump()
     if status.si_code == os.CLD_EXITED and status.si_status == 2:
@@ -155,7 +267,7 @@ def send_container(children, binary, source, info, receivers, peers, key, option
                 eligible.add(member)
         settle_partial(children, receivers, profiles, info.frames, anchor, source.parent, eligible,
                        {"reason": "compressed source group did not drain", "sender_exit": 2,
-                        "published_frames": summary["published_frames"], "peers": views})
+                        "published_frames": summary["published_frames"], "peers": views}, session=session)
         raise ValueError("compressed source group did not drain")
     children.completed(sender)
     sent = children.event(sender, "done")
@@ -185,14 +297,22 @@ def check_completion(children, member, receiver, profile, frames):
         protected.validate_done(done, peer=member, board=profile, frames=frames)
 
 
-def finish_receivers(children, receivers, frames, profiles):
+def finish_receivers(children, receivers, frames, profiles, *, session=None):
+    if session is not None:
+        session.phase = "finishing"
+        session.check()
     for member, receiver in receivers.items():
         if profiles[member] == "prepared":
             check_prepared(children, member, receiver, frames)
-    for receiver in receivers.values():
+    for member, receiver in receivers.items():
+        if session is not None:
+            session.check()
+            session.end_permitted.add(member)
         children.command(receiver, f"END {frames}\n")
     for member, receiver in receivers.items():
         check_completion(children, member, receiver, profiles[member], frames)
+        if session is not None:
+            session.completed_members.add(member)
 
 
 def export_member(directory, staged, member, profile, frames, anchor, source_pcm_sha256=None):
@@ -208,12 +328,16 @@ def export_member(directory, staged, member, profile, frames, anchor, source_pcm
 
 
 def settle_partial(children, receivers, profiles, frames, anchor, directory, eligible,
-                   diagnostic, source_pcm_sha256=None):
+                   diagnostic, source_pcm_sha256=None, *, session=None):
     """Settle only verified peers after a sender failure. The group still fails."""
     settled, errors, stopped = {}, {}, []
     # Issue each member's decision before waiting for any one process.
     # Even an unresponsive member cannot withhold END from healthy siblings.
     for member, receiver in receivers.items():
+        if session is not None:
+            session.check()
+            if member in eligible:
+                session.end_permitted.add(member)
         command = f"END {frames}\n" if member in eligible else "STOP\n"
         try:
             children.command(receiver, command)
@@ -237,13 +361,6 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
                                                    anchor, source_pcm_sha256)
             except (ValueError, OSError) as error:
                 errors[str(member)] = f"member completion failed: {error}"
-        hashes = {v["pcm_sha256"] for v in candidates.values() if v["profile"] == "prepared"}
-        for member, result in candidates.items():
-            if result["profile"] == "prepared" and len(hashes) > 1:
-                errors[str(member)] = "prepared_members_disagree"
-                continue
-            (staged / result["file"]).rename(partial / result["file"])
-            settled[str(member)] = result
     for member, receiver in receivers.items():
         if member not in eligible and str(member) not in errors:
             try:
@@ -259,6 +376,19 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
                 stopped.append(member)
             except (ValueError, OSError):
                 errors[str(member)] = "receiver_stop_incomplete"
+    # Finish every interruptible observation before publishing any partial
+    # capture. Once these renames begin, the preceding transport failure owns
+    # the terminal result; a later signal cannot relabel it as cancellation.
+    if session is not None:
+        session.check()
+    if eligible:
+        hashes = {v["pcm_sha256"] for v in candidates.values() if v["profile"] == "prepared"}
+        for member, result in candidates.items():
+            if result["profile"] == "prepared" and len(hashes) > 1:
+                errors[str(member)] = "prepared_members_disagree"
+                continue
+            (staged / result["file"]).rename(partial / result["file"])
+            settled[str(member)] = result
     with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
         json.dump({**diagnostic, "anchor_ns": anchor, "frames": frames,
                    "source_pcm_sha256": source_pcm_sha256,
@@ -267,10 +397,10 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
 
 
 def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details,
-             *, copies=1, service=None, complete_source=None):
+             *, copies=1, service=None, complete_source=None, session=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles)
+        anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles, session=session)
         # Includes the future anchor and final feedback, also for a full 1M-frame
         # protected run that lasts longer than the publisher's short-run default.
         timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
@@ -282,7 +412,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
             details.pop("source_pcm_sha256", None)
             settle_partial(children, receivers, profiles, frames, anchor, directory, set(),
                            {"reason": "decoded source did not complete", "source_failure": str(error),
-                            "peers": details.get("transport", {})})
+                            "peers": details.get("transport", {})}, session=session)
 
         try:
             if pipe is None:
@@ -309,7 +439,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
             # Without all original samples, raw captures cannot be verified.
             settle_partial(children, receivers, profiles, frames, anchor, directory,
                            eligible if digest is not None else set(),
-                           diagnostic, digest)
+                           diagnostic, digest, session=session)
             raise
         except DecoderError as error:
             reject_source(error)
@@ -324,6 +454,22 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 
 def play(binary: Path, source: Path | None, members: int, directory: Path, *,
+         cancellation=None, **options) -> dict:
+    """Publish a complete finite group, or retain an acknowledged cancellation."""
+    session = _RunControl(cancellation)
+    try:
+        return _play(binary, source, members, directory, session=session, **options)
+    except PlaybackCancelled as error:
+        # Owned child and decoder contexts have retired their processes before
+        # this record becomes visible. Cancellation never publishes audio.
+        try:
+            session.record_cancellation(error)
+        except OSError:
+            error.report = None
+        raise
+
+
+def _play(binary: Path, source: Path | None, members: int, directory: Path, *, session,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None) -> dict:
@@ -333,6 +479,8 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
         raise ValueError("select one profile per member from prepared, play1, play5")
     by_member = dict(enumerate(selected, 1))
+    session.profiles = by_member
+    session.check()
     if sum(value is not None for value in (source, pcm_input, playlist_path)) != 1:
         raise ValueError("choose a source file, PCM pipe or playlist")
     if playlist_path is not None and any(value is not None for value in (
@@ -377,10 +525,14 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         raise ValueError("expected an executable franken-speaker binary")
     directory = directory.absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    session.directory = directory
+    session.check()
     clip = None
     if playlist_path is not None:
+        session.frames = specification.frames
         prepared = playlist.prepare(specification, directory,
-                                    executable="ffmpeg" if decoder_binary is None else decoder_binary)
+                                    executable="ffmpeg" if decoder_binary is None else decoder_binary,
+                                    checkpoint=session.check)
         clip = prepared.clip
         frames = clip.frames
         details = {"codec": "pcm-s16le", "input": "playlist", "source_pcm_sha256": clip.sha256,
@@ -390,7 +542,7 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         details = {"codec": "pcm-s16le", "input": "stdin"}
     elif decoded:
         owned = directory / "source.container"
-        snapshot(source, owned)
+        snapshot(source, owned, checkpoint=session.check)
         frames = decode_frames
         with owned.open("rb") as handle:
             source_digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -403,29 +555,37 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
                    "source_start_frame": clip.start_frame, "source_frames": clip.source_frames}
     else:
         owned = directory / "source.container"
-        snapshot(source, owned)
+        snapshot(source, owned, checkpoint=session.check)
         info = inspect_source(owned)
         frames = info.frames
         details = {"codec": info.codec, "source_sha256": info.sha256}
     validate_session(frames, time.time_ns() + 2_000_000_000, by_member)
+    session.frames = frames
+    session.check()
     ids = tuple(range(1, members + 1))
     stream = secrets.randbelow(2**64 - 1) + 1
     key = secrets.token_bytes(32)
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
-    with Children(directory, CHILD_TIMEOUT_MS / 1000 + 5) as children:
-        peers, receivers = provision_receivers(children, binary, by_member, directory, key, options)
+    with session.children(directory) as children:
+        peers, receivers = provision_receivers(children, binary, by_member, directory, key, options,
+                                              session=session)
         if decoded:
             with DecodedSource(owned, frames=frames, start_frame=decode_start_frame,
-                               executable="ffmpeg" if decoder_binary is None else decoder_binary) as decoder:
+                               executable="ffmpeg" if decoder_binary is None else decoder_binary,
+                               checkpoint=session.check) as decoder:
                 anchor = send_pcm(children, None, decoder.pipe, frames, peers, receivers, by_member,
                                   key, stream, directory, details, copies=pcm_copies,
-                                  service=decoder.service, complete_source=decoder.finish)
+                                  service=decoder.service, complete_source=decoder.finish, session=session)
         elif pcm_input is not None or clip is not None:
             anchor = send_pcm(children, clip, pcm_input, frames, peers, receivers, by_member,
-                              key, stream, directory, details, copies=pcm_copies)
+                              key, stream, directory, details, copies=pcm_copies,
+                              service=session.check, session=session)
         else:
-            anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member)
-        finish_receivers(children, receivers, frames, by_member)
+            anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member,
+                                    session=session)
+        finish_receivers(children, receivers, frames, by_member, session=session)
+    session.phase = "exporting"
+    session.check()
     if "source_sha256" in details:
         with owned.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != details["source_sha256"]:
@@ -435,9 +595,11 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     # diagnostics and partial staging data but never publish a completed group.
     staged = directory / "preparing"
     staged.mkdir(mode=0o700)
-    outputs = {f"member-{member}": export_member(directory, staged, member, profile, frames, anchor,
-                                                details.get("source_pcm_sha256"))
-               for member, profile in by_member.items()}
+    outputs = {}
+    for member, profile in by_member.items():
+        session.check()
+        outputs[f"member-{member}"] = export_member(directory, staged, member, profile, frames, anchor,
+                                                    details.get("source_pcm_sha256"))
     prepared_hashes = {row["pcm_sha256"] for row in outputs.values() if row["profile"] == "prepared"}
     if len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
@@ -445,6 +607,7 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     with (staged / "session.json").open("x", encoding="utf-8") as out:
         json.dump(result, out, sort_keys=True)
         out.write("\n")
+    session.check()
     staged.rename(directory / "audio")
     return result
 
@@ -473,12 +636,19 @@ def main(argv=None):
     try:
         profiles = args.profiles.split(",") if args.profiles is not None else None
         members = args.members if args.members is not None else (len(profiles) if profiles is not None else 2)
-        result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
-                      wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
-                      pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
-                      pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
-                      decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
-                      playlist_path=args.playlist)
+        with Cancellation() as cancellation:
+            result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
+                          wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
+                          pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
+                          pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
+                          decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
+                          playlist_path=args.playlist, cancellation=cancellation)
+    except PlaybackCancelled as error:
+        report = getattr(error, "report", None)
+        detail = ("stop confirmed" if report and report["stop_confirmed"] else
+                  "stop confirmation incomplete; inspect retained diagnostics")
+        print(f"group playback cancelled: {detail}", file=sys.stderr)
+        return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)
         return 1

@@ -153,8 +153,16 @@ def read_manifest(path: Path) -> PlaylistSpec:
         raise PlaylistError("manifest_unavailable") from None
 
 
+@dataclass(frozen=True)
+class _Budget:
+    deadline: float
+    checkpoint: object = None
+
+
 def _remaining(deadline, index=None):
-    remaining = deadline - time.monotonic()
+    if deadline.checkpoint is not None:
+        deadline.checkpoint()
+    remaining = deadline.deadline - time.monotonic()
     if remaining <= 0:
         raise PlaylistError("preparation_timeout", track=index)
     return remaining
@@ -254,7 +262,7 @@ def _decode(track, path, destination, executable, deadline, index):
     digest = hashlib.sha256()
     try:
         with DecodedSource(path, frames=track.frames, start_frame=track.start_frame,
-                           executable=executable) as source:
+                           executable=executable, checkpoint=deadline.checkpoint) as source:
             position = 0
             while position < len(destination):
                 _remaining(deadline, index)
@@ -278,7 +286,8 @@ def _decode(track, path, destination, executable, deadline, index):
         raise PlaylistError(error.code, track=index, returncode=error.returncode) from None
 
 
-def prepare(spec: PlaylistSpec, directory: Path, *, executable="ffmpeg", timeout=60.0) -> PreparedPlaylist:
+def prepare(spec: PlaylistSpec, directory: Path, *, executable="ffmpeg", timeout=60.0,
+            checkpoint=None) -> PreparedPlaylist:
     """Prepare all clips before playback, retaining snapshots in the owned run directory.
 
     ``directory`` must be the caller's private, existing run directory. This
@@ -290,7 +299,9 @@ def prepare(spec: PlaylistSpec, directory: Path, *, executable="ffmpeg", timeout
     if (type(timeout) not in (int, float) or not math.isfinite(timeout)
             or not 0 < timeout <= MAX_PREPARE_SECONDS):
         raise PlaylistError("invalid_preparation_timeout")
-    deadline = time.monotonic() + timeout
+    if checkpoint is not None and not callable(checkpoint):
+        raise PlaylistError("invalid_checkpoint")
+    deadline = _Budget(time.monotonic() + timeout, checkpoint)
     try:
         directory = Path(directory)
         if not stat.S_ISDIR(os.stat(directory, follow_symlinks=False).st_mode):

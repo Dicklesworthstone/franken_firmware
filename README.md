@@ -332,6 +332,31 @@ receive permission to finish. Each such member must also pass its own
 playout or HAL-stop checks before its complete WAV is exposed under
 `partial/`. The command exits unsuccessfully and leaves `audio/` unpublished.
 
+### Cancel a running group
+
+Press **Ctrl-C** or send `SIGTERM` to the coordinator to cancel preparation or
+playback. The signal handler records the request; bounded checkpoints stop
+source work and send `STOP` to every receiver that received `START`, plus the
+compressed sender when present. Receivers still awaiting `START` are retired
+without claiming a protocol acknowledgment. Managed decoders are terminated
+through their owned process groups; a caller-managed stdin producer remains
+the caller's responsibility.
+
+The coordinator observes all stop responses against one five-second deadline.
+A stalled member cannot hide another member's acknowledgment. Protected
+receivers must report an acknowledged stop and release every output buffer;
+an already completed receiver is recorded separately. Repeated signals preserve
+the first request while cleanup finishes. Cancellation after `END` still checks
+the receiver's actual stop and buffer ownership.
+
+`cancellation.json` records started, stopped, completed and unstarted members,
+member errors, sender state and whether the stop was confirmed. A request alone
+never counts as confirmation. The command exits **130 for SIGINT** or **143 for
+SIGTERM**, including when a member's stop remains unconfirmed. An observed
+cancellation publishes no complete or partial WAV output; private staging and
+diagnostics remain available. The final publication is the completion boundary:
+a signal arriving after a result is published does not retract that result.
+
 A `harness` build can render the same program through several synthetic board
 profiles in one group. List profiles in member order. For example:
 

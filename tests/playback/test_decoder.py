@@ -67,6 +67,25 @@ class DecoderTests(unittest.TestCase):
                 source.service()
         return bytes(result)
 
+    def test_cleanup_failure_preserves_original_cancellation_and_reports_uncertainty(self):
+        from cancellation import PlaybackCancelled
+        import signal
+
+        executable = self.producer("time.sleep(30)\n")
+        source = DecodedSource(self.source, frames=1, executable=executable)
+        request = PlaybackCancelled(signal.SIGINT)
+        try:
+            with mock.patch.object(source, "close", side_effect=OSError("owned cleanup failed")):
+                with self.assertRaises(PlaybackCancelled) as caught:
+                    with source:
+                        raise request
+            self.assertIs(caught.exception, request)
+            self.assertTrue(caught.exception.cleanup_failed)
+            self.assertFalse(source.pipe.closed)
+        finally:
+            source.close()
+        self.assertTrue(source.pipe.closed)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires the optional FFmpeg host decoder")
     def test_real_wav_excerpt_preserves_every_sample_and_source_fd_origin(self):
         with DecodedSource(self.source, start_frame=17, frames=4097) as source:

@@ -106,15 +106,18 @@ class DecodedSource:
     """
 
     def __init__(self, source: Path, *, frames: int, start_frame: int = 0,
-                 executable: Path | str = "ffmpeg"):
+                 executable: Path | str = "ffmpeg", checkpoint=None):
         if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
                 or type(start_frame) is not int or start_frame < 0
                 or start_frame > (1 << 63) - 1 - frames):
             raise DecoderError("invalid_frame_range")
+        if checkpoint is not None and not callable(checkpoint):
+            raise DecoderError("invalid_checkpoint")
         if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
             raise DecoderError("safe_process_supervision_unavailable")
         self.frames = frames
         self.start_frame = start_frame
+        self._checkpoint = checkpoint
         self._process = None
         self._source = None
         self._closed = False
@@ -192,6 +195,8 @@ class DecodedSource:
 
     def service(self):
         """Drain bounded stderr work and observe status without reaping the leader."""
+        if self._checkpoint is not None:
+            self._checkpoint()
         self._check_open()
         if time.monotonic() - self._started >= MAX_RUNTIME_SECONDS:
             self._fail("runtime_timeout")
@@ -296,10 +301,13 @@ class DecodedSource:
             if self._source is not None:
                 self._source.close()
 
-    def __exit__(self, exc_type, *_):
+    def __exit__(self, exc_type, exc_value, _traceback):
         try:
             self.close()
         except (OSError, subprocess.TimeoutExpired, DecoderError):
             if exc_type is None:
                 raise DecoderError("cleanup_failed") from None
+            # Preserve the original failure/cancellation, but let its owner
+            # report that terminating the producer was not fully confirmed.
+            exc_value.cleanup_failed = True
         return False
