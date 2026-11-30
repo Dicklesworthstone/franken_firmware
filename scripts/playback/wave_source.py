@@ -15,6 +15,7 @@ import struct
 import time
 
 from pcm import BLOCK_FRAMES, FRAME_BYTES, MAX_FRAMES, RATE
+from mix import MixPlan
 
 
 MEDIA = struct.Struct(">4sBBBBQQQQQQHBBHH")
@@ -136,6 +137,9 @@ class _Peer:
     duplicate_packets: int = 0
     expired_duplicates: int = 0
     duplicates: deque = field(default_factory=deque, repr=False)
+    pcm_digest: object = field(default=None, repr=False)
+    pcm_frames: int = 0
+    pcm_horizon: int = 0
 
     def credit(self, report, key, stream, epoch):
         if (len(report) == 48 and report[:5] == b"FFWR\x01"
@@ -149,11 +153,16 @@ class _Peer:
         self.rejected_reports += 1
 
     def counts(self):
-        return {"sent_packets": self.sent_packets, "sent_frames": self.sent_frames,
-                "consumed_next": self.consumed_next, "accepted_reports": self.accepted_reports,
-                "rejected_reports": self.rejected_reports, "failure": self.failure,
-                "sent_copies": self.sent_copies, "duplicate_packets": self.duplicate_packets,
-                "expired_duplicates": self.expired_duplicates}
+        result = {"sent_packets": self.sent_packets, "sent_frames": self.sent_frames,
+                  "consumed_next": self.consumed_next, "accepted_reports": self.accepted_reports,
+                  "rejected_reports": self.rejected_reports, "failure": self.failure,
+                  "sent_copies": self.sent_copies, "duplicate_packets": self.duplicate_packets,
+                  "expired_duplicates": self.expired_duplicates}
+        if self.pcm_digest is not None:
+            result.update(mixed_frames=self.pcm_frames,
+                          expected_pcm_sha256=(self.pcm_digest.hexdigest()
+                                               if self.pcm_frames == self.pcm_horizon else None))
+        return result
 
 
 def _states(sock, peers):
@@ -174,6 +183,22 @@ def _states(sock, peers):
             addresses.add(addr)
         controls[control] = _Peer(number, media)
     return controls
+
+
+def _keys(key, peers, plan):
+    """Snapshot member credentials before source ingestion or network effects.
+
+    N01 has no recipient field. Differing room samples therefore require distinct
+    authentication keys, even though all members share a stream and timeline.
+    """
+    if isinstance(key, bytes) and len(key) == 32 and plan is None:
+        return {member: key for member in peers}
+    if (not isinstance(key, dict) or any(type(member) is not int for member in key)
+            or set(key) != set(peers)
+            or any(not isinstance(value, bytes) or len(value) != 32 for value in key.values())
+            or len(set(key.values())) != len(key)):
+        raise ValueError("PCM mixing requires a distinct 32-byte key per member")
+    return key.copy()
 
 
 class WaveTransferError(ValueError):
@@ -233,13 +258,15 @@ class _PipeSource:
 
 
 def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_ns, timeout=20.0,
-                   copies=1, service=None):
+                   copies=1, service=None, mix=None):
     """Read exactly frames of raw stereo 48 kHz signed LE16 PCM while publishing.
 
     The caller retains the pipe, its blocking mode, and any data after the
     declared horizon. Return the source PCM SHA-256 and per-peer credit counters.
     copies=2 adds one paced, deadline-bounded identical copy of each datagram.
     service, when supplied, is a bounded nonblocking callback for child supervision.
+    mix applies one admitted per-member plan after reading each original block
+    once. Its per-member PCM hashes are distinct from the returned source hash.
     """
     source = _PipeSource(fileobj)
     previous = os.get_blocking(source.fd)
@@ -247,7 +274,7 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
     try:
         counts = _publish(sock, frames, source.block, peers, key=key, stream=stream, epoch=epoch,
                           anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd,
-                          copies=copies, service=service)
+                          copies=copies, service=service, mix=mix)
         return source.digest.hexdigest(), counts
     except WaveTransferError as error:
         # A healthy peer can complete even when a different peer stalls.
@@ -259,7 +286,8 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
         os.set_blocking(source.fd, previous)
 
 
-def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, copies=1, service=None):
+def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, copies=1,
+            service=None, mix=None):
     """Publish cached PCM and await final N01 credit, with optional two-copy redundancy.
 
     Credit is the highest authenticated sequence consumed, not proof of every
@@ -274,16 +302,17 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, c
         return clip.pcm[start:start + size]
 
     return _publish(sock, clip.frames, block, peers, key=key, stream=stream, epoch=epoch,
-                    anchor_ns=anchor_ns, timeout=timeout, input_fd=None, copies=copies, service=service)
+                    anchor_ns=anchor_ns, timeout=timeout, input_fd=None, copies=copies,
+                    service=service, mix=mix)
 
 
 def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, timeout, input_fd,
-             copies=1, service=None):
+             copies=1, service=None, mix=None):
     # The receiver capture separately proves N04 actually prepared each block.
     if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES or type(anchor_ns) is not int or anchor_ns < MARGIN_NS
             or anchor_ns + (frames - 1) * 1_000_000_000 // RATE > 1 << 62):
         raise ValueError("frame count or presentation timeline outside the finite transport limits")
-    if (not isinstance(key, bytes) or len(key) != 32 or type(stream) is not int
+    if (type(stream) is not int
             or not 1 <= stream < 1 << 64 or type(epoch) is not int or not 0 <= epoch < 1 << 64
             or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60):
         raise ValueError("invalid source key, stream, epoch or timeout")
@@ -291,6 +320,15 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
         raise ValueError("copies must be 1 or 2 and service must be callable")
     controls = _states(sock, peers)
     states = controls.values()
+    if mix is not None and (not isinstance(mix, MixPlan) or mix.frames != frames
+                            or mix.members != tuple(sorted(peers))):
+        raise ValueError("mix must match the admitted members and source horizon")
+    keys = _keys(key, peers, mix)
+    shared = isinstance(key, bytes)
+    if mix is not None:
+        for state in states:
+            state.pcm_digest = hashlib.sha256()
+            state.pcm_horizon = frames
     # Convert the host-wall anchor to a monotonic deadline once, just as the
     # receivers do. Reject an uncertain mapping rather than following wall jumps.
     before = time.monotonic_ns()
@@ -302,23 +340,41 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
     end = after + int(timeout * 1_000_000_000)
     blocks = (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
     # A peer can be at most (250 - 50) ms behind another and still meet its
-    # send cutoff: fewer than 38 blocks. Keep 64 sealed datagrams regardless
-    # of stream duration. Stalled members cannot delay a healthy peer's source.
+    # send cutoff: fewer than 38 blocks. Keep 64 sequence positions regardless
+    # of duration: one shared datagram, or at most eight member datagrams, per
+    # position. Stalled members cannot delay a healthy peer's source.
     packets = {}
     next_seq = 0
 
-    def next_packet(seq):
+    def cached_packet(seq, member):
+        return packets[seq] if shared else packets[seq][member]
+
+    def next_packet(seq, member):
         nonlocal next_seq
         if seq not in packets:
+            if seq != next_seq:
+                raise ValueError("source packet requested outside the bounded sequential window")
             count = min(BLOCK_FRAMES, frames - seq * BLOCK_FRAMES)
             little = read_block(seq, count * FRAME_BYTES)
             if little is None:
                 return None
-            packets[seq] = _packet(little, seq, stream, epoch, anchor_ns, key)
+            if not isinstance(little, bytes) or len(little) != count * FRAME_BYTES:
+                raise ValueError("source block does not match the admitted frame count")
+            if shared:
+                packets[seq] = _packet(little, seq, stream, epoch, anchor_ns, key)
+            else:
+                sealed = {}
+                for state in states:
+                    samples = little if mix is None else mix.render(state.number, seq * BLOCK_FRAMES, little)
+                    if mix is not None:
+                        state.pcm_digest.update(samples)
+                        state.pcm_frames += count
+                    sealed[state.number] = _packet(samples, seq, stream, epoch, anchor_ns, keys[state.number])
+                packets[seq] = sealed
             next_seq += 1
             if len(packets) > 64:
                 del packets[seq - 64]
-        return packets[seq]
+        return cached_packet(seq, member)
 
     previous = sock.gettimeout()
     sock.setblocking(False)
@@ -338,7 +394,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                 except BlockingIOError:
                     break
                 if addr in controls:
-                    controls[addr].credit(report, key, stream, epoch)
+                    state = controls[addr]
+                    state.credit(report, keys[state.number], stream, epoch)
             if all((s.consumed_next == blocks and not s.duplicates) or s.failure is not None
                    for s in states):
                 if any(s.failure is not None for s in states):
@@ -375,7 +432,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                         elif now < end:
                             # The oldest admissible retry is at most 200 ms
                             # behind the next original, well inside 64 packets.
-                            wire = packets[repeated]
+                            wire = cached_packet(repeated, state.number)
                             try:
                                 wrote = sock.sendto(wire, state.media)
                             except BlockingIOError:
@@ -417,7 +474,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                 if service is not None:
                     service()
                 try:
-                    wire = next_packet(seq)
+                    wire = next_packet(seq, state.number)
                 except EOFError as error:
                     for member in states:
                         if member.failure is None and member.sent_packets < blocks:
