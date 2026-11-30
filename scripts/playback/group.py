@@ -264,14 +264,15 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
         report.write("\n")
 
 
-def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details):
+def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details,
+             *, copies=1):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles)
         # Includes the future anchor and final feedback, also for a full 1M-frame
         # protected run that lasts longer than the publisher's short-run default.
         timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
-                  "timeout": frames / RATE + 6.0}
+                  "timeout": frames / RATE + 6.0, "copies": copies}
         try:
             if pipe is None:
                 details["transport"] = publish(sock, clip, peers, **timing)
@@ -294,7 +295,8 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 
 def play(binary: Path, source: Path | None, members: int, directory: Path, *,
-         wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None) -> dict:
+         wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
+         pcm_copies=1) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
     selected = tuple(profiles) if profiles is not None else ("prepared",) * members
@@ -308,13 +310,21 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         raise ValueError("a PCM pipe requires --pcm-frames and accepts no WAV range")
     if pcm_input is None and pcm_frames is not None:
         raise ValueError("--pcm-frames requires --pcm-stdin")
+    if type(pcm_copies) is not int or pcm_copies not in (1, 2):
+        raise ValueError("PCM delivery requires one or two copies")
+    if pcm_copies == 2 and any(profile != "prepared" for profile in selected):
+        # Protected render summaries currently combine benign replay refusals
+        # with other ingress failures. Preserve their strict acceptance gate.
+        raise ValueError("--pcm-copies 2 requires prepared receivers")
+    wave_input = source is not None and (source.suffix.lower() in {".wav", ".wave"} or
+                  wav_start_frame is not None or wav_frames is not None)
+    if pcm_copies != 1 and pcm_input is None and not wave_input:
+        raise ValueError("--pcm-copies requires a WAV source or --pcm-stdin")
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
     directory = directory.absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    wave_input = source is not None and (source.suffix.lower() in {".wav", ".wave"} or
-                  wav_start_frame is not None or wav_frames is not None)
     clip = None
     if pcm_input is not None:
         frames = pcm_frames
@@ -340,7 +350,7 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options)
         if pcm_input is not None or clip is not None:
             anchor = send_pcm(children, clip, pcm_input, frames, peers, receivers, by_member,
-                              key, stream, directory, details)
+                              key, stream, directory, details, copies=pcm_copies)
         else:
             anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member)
         finish_receivers(children, receivers, frames, by_member)
@@ -374,6 +384,8 @@ def main(argv=None):
     inputs.add_argument("--input", type=Path, help="finite MP3, Ogg Vorbis, or PCM WAV")
     inputs.add_argument("--pcm-stdin", action="store_true", help="stream headerless 48 kHz stereo S16LE from a pipe")
     parser.add_argument("--pcm-frames", type=int, help="exact finite frame horizon for --pcm-stdin")
+    parser.add_argument("--pcm-copies", type=int, choices=(1, 2), default=1,
+                        help="one PCM packet or two identical copies spaced 10 ms apart")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
     parser.add_argument("--profiles", help="one comma-separated profile per member: prepared, play1, play5")
     parser.add_argument("--output-dir", required=True, type=Path, help="new private run directory")
@@ -385,7 +397,8 @@ def main(argv=None):
         members = args.members if args.members is not None else (len(profiles) if profiles is not None else 2)
         result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
                       wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
-                      pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames)
+                      pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
+                      pcm_copies=args.pcm_copies)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)
         return 1

@@ -1,6 +1,7 @@
 """Lossless, explicitly provisioned finite PCM source for localhost N01 receivers."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -20,6 +21,8 @@ MEDIA = struct.Struct(">4sBBBBQQQQQQHBBHH")
 WINDOW = 16                         # CarrierLimits::baseline().window_packets
 LOOKAHEAD_NS = 250_000_000          # Matches source_runtime_cli's MUSIC source
 MARGIN_NS = 50_000_000             # Receiver work + lead = 40 ms, plus clock/transport margin
+DUPLICATE_DELAY_NS = 10_000_000     # Optional second copy, independent of high-water credit
+SERVICE_INTERVAL_NS = 10_000_000    # A publisher never sleeps longer while servicing children
 PCM_GUID = bytes.fromhex("0100000000001000800000aa00389b71")
 
 
@@ -129,6 +132,10 @@ class _Peer:
     rejected_reports: int = 0
     failure: str | None = None
     waiting_input: bool = False
+    sent_copies: int = 0
+    duplicate_packets: int = 0
+    expired_duplicates: int = 0
+    duplicates: deque = field(default_factory=deque, repr=False)
 
     def credit(self, report, key, stream, epoch):
         if (len(report) == 48 and report[:5] == b"FFWR\x01"
@@ -144,7 +151,9 @@ class _Peer:
     def counts(self):
         return {"sent_packets": self.sent_packets, "sent_frames": self.sent_frames,
                 "consumed_next": self.consumed_next, "accepted_reports": self.accepted_reports,
-                "rejected_reports": self.rejected_reports, "failure": self.failure}
+                "rejected_reports": self.rejected_reports, "failure": self.failure,
+                "sent_copies": self.sent_copies, "duplicate_packets": self.duplicate_packets,
+                "expired_duplicates": self.expired_duplicates}
 
 
 def _states(sock, peers):
@@ -223,18 +232,22 @@ class _PipeSource:
         return block
 
 
-def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
+def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_ns, timeout=20.0,
+                   copies=1, service=None):
     """Read exactly frames of raw stereo 48 kHz signed LE16 PCM while publishing.
 
     The caller retains the pipe, its blocking mode, and any data after the
     declared horizon. Return the source PCM SHA-256 and per-peer credit counters.
+    copies=2 adds one paced, deadline-bounded identical copy of each datagram.
+    service, when supplied, is a bounded nonblocking callback for child supervision.
     """
     source = _PipeSource(fileobj)
     previous = os.get_blocking(source.fd)
     os.set_blocking(source.fd, False)
     try:
         counts = _publish(sock, frames, source.block, peers, key=key, stream=stream, epoch=epoch,
-                          anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd)
+                          anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd,
+                          copies=copies, service=service)
         return source.digest.hexdigest(), counts
     except WaveTransferError as error:
         # A healthy peer can complete even when a different peer stalls.
@@ -246,8 +259,13 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
         os.set_blocking(source.fd, previous)
 
 
-def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
-    """Publish cached PCM through the supplied socket and await final N01 credit."""
+def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, copies=1, service=None):
+    """Publish cached PCM and await final N01 credit, with optional two-copy redundancy.
+
+    Credit is the highest authenticated sequence consumed, not proof of every
+    earlier packet or of playout. The controller must still verify capture PCM.
+    With a nonblocking service callback, each poll wait is limited to 10 ms.
+    """
     if not isinstance(clip.pcm, bytes) or len(clip.pcm) % FRAME_BYTES:
         raise ValueError("invalid PCM sample geometry")
 
@@ -256,10 +274,11 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
         return clip.pcm[start:start + size]
 
     return _publish(sock, clip.frames, block, peers, key=key, stream=stream, epoch=epoch,
-                    anchor_ns=anchor_ns, timeout=timeout, input_fd=None)
+                    anchor_ns=anchor_ns, timeout=timeout, input_fd=None, copies=copies, service=service)
 
 
-def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, timeout, input_fd):
+def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, timeout, input_fd,
+             copies=1, service=None):
     # The receiver capture separately proves N04 actually prepared each block.
     if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES or type(anchor_ns) is not int or anchor_ns < MARGIN_NS
             or anchor_ns + (frames - 1) * 1_000_000_000 // RATE > 1 << 62):
@@ -268,6 +287,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
             or not 1 <= stream < 1 << 64 or type(epoch) is not int or not 0 <= epoch < 1 << 64
             or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60):
         raise ValueError("invalid source key, stream, epoch or timeout")
+    if type(copies) is not int or copies not in (1, 2) or (service is not None and not callable(service)):
+        raise ValueError("copies must be 1 or 2 and service must be callable")
     controls = _states(sock, peers)
     states = controls.values()
     # Convert the host-wall anchor to a monotonic deadline once, just as the
@@ -303,6 +324,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
     sock.setblocking(False)
     try:
         while True:
+            if service is not None:
+                service()
             now = time.monotonic_ns()
             if now >= end:
                 for state in states:
@@ -316,7 +339,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                     break
                 if addr in controls:
                     controls[addr].credit(report, key, stream, epoch)
-            if all(s.consumed_next == blocks or s.failure is not None for s in states):
+            if all((s.consumed_next == blocks and not s.duplicates) or s.failure is not None
+                   for s in states):
                 if any(s.failure is not None for s in states):
                     raise WaveTransferError("incomplete WAV group transfer", states)
                 return {s.number: s.counts() for s in states}
@@ -324,6 +348,51 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
             progress = False
             waiting_for_pipe = False
             for state in states:
+                if state.failure is not None:
+                    continue
+                # FFWR retires through the highest consumed sequence. It cannot
+                # identify a hole, so even credit beyond this sequence must not
+                # cancel its proactive second copy. Duplicate admission and
+                # sample completeness remain the receiver's responsibilities.
+                if state.duplicates:
+                    repeated, due = state.duplicates[0]
+                    cutoff = anchor + repeated * BLOCK_FRAMES * 1_000_000_000 // RATE - MARGIN_NS
+                    now = time.monotonic_ns()
+                    if now >= cutoff:
+                        state.duplicates.popleft()
+                        state.expired_duplicates += 1
+                        progress = True
+                    elif now < due:
+                        wake = min(wake, due, cutoff)
+                    else:
+                        if service is not None:
+                            service()
+                        now = time.monotonic_ns()
+                        if now >= cutoff:
+                            state.duplicates.popleft()
+                            state.expired_duplicates += 1
+                            progress = True
+                        elif now < end:
+                            # The oldest admissible retry is at most 200 ms
+                            # behind the next original, well inside 64 packets.
+                            wire = packets[repeated]
+                            try:
+                                wrote = sock.sendto(wire, state.media)
+                            except BlockingIOError:
+                                wake = min(wake, now + 1_000_000, cutoff)
+                            except OSError:
+                                state.failure = "media_send_error"
+                                progress = True
+                            else:
+                                state.duplicates.popleft()
+                                if wrote != len(wire):
+                                    state.failure = "short_media_datagram"
+                                else:
+                                    state.sent_copies += 1
+                                    state.duplicate_packets += 1
+                                progress = True
+                        else:
+                            wake = end
                 seq = state.sent_packets
                 if seq == blocks or state.failure is not None:
                     continue
@@ -334,7 +403,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                     state.failure = "source_starved" if state.waiting_input else "send_deadline"
                     progress = True
                     continue
-                if seq - state.consumed_next >= WINDOW:
+                if seq - state.consumed_next >= WINDOW or len(state.duplicates) >= WINDOW:
                     wake = min(wake, cutoff)
                     continue
                 due = stamp - LOOKAHEAD_NS
@@ -345,6 +414,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                     state.failure = "source_window_expired"
                     progress = True
                     continue
+                if service is not None:
+                    service()
                 try:
                     wire = next_packet(seq)
                 except EOFError as error:
@@ -359,6 +430,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                     continue
                 # Time may have elapsed while ingesting fragmented PCM and sealing
                 # the datagram. Recheck admission at the actual send boundary.
+                if service is not None:
+                    service()
                 if time.monotonic_ns() >= min(end, cutoff):
                     state.failure = "send_deadline"
                     progress = True
@@ -376,10 +449,16 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                     state.failure = "short_media_datagram"
                     progress = True
                     continue
+                if copies == 2:
+                    state.duplicates.append((seq, time.monotonic_ns() + DUPLICATE_DELAY_NS))
+                state.sent_copies += 1
                 state.sent_packets += 1
                 state.sent_frames += min(BLOCK_FRAMES, frames - seq * BLOCK_FRAMES)
                 progress = True
             if not progress:
+                if service is not None:
+                    service()
+                    wake = min(wake, time.monotonic_ns() + SERVICE_INTERVAL_NS)
                 poll = select.poll()
                 poll.register(sock, select.POLLIN)
                 if waiting_for_pipe:

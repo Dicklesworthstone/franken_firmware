@@ -240,6 +240,21 @@ hashes the original samples. It consumes exactly the declared range. Early
 EOF and missed send deadlines fail the group. Each prepared output must
 match the input hash before the group becomes visible in `audio/`.
 
+WAV and raw PCM inputs with `prepared` receivers also accept `--pcm-copies 2`.
+The host sends each sealed
+packet twice, with a 10 ms spacing, to tolerate losing one copy. Both copies
+carry the same sequence, samples and authentication tag; the receiver admits
+an unseen reordered packet and rejects a duplicate it already accepted. The
+extra copy is sent only before the original audio deadline. This uses up to
+twice the media bandwidth, with bounded per-member queues; the default remains
+one copy. It is proactive redundancy: the existing credit reports the highest
+accepted position and cannot identify every missing earlier packet. Captured
+samples still determine whether playback was complete. Per-member transport
+counters distinguish original packets, duplicate packets and expired copies.
+Protected `play1` and `play5` profiles currently reject this option: their
+ingress summaries do not distinguish a harmless duplicate from another refused
+packet, and their strict completion checks remain required.
+
 If a member stalls, the sender continues serving healthy members. On a failed
 transfer the coordinator records per-peer delivery evidence in
 `transport-failure.json`. Only a member with verified final credit can

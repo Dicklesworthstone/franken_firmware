@@ -193,6 +193,21 @@ class GroupCoordinatorTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli(self.root / "oversize", 9).returncode, 0)
         self.assertFalse((self.root / "oversize").exists())
 
+    def test_redundancy_rejects_native_sender_and_protected_profiles_before_starting(self):
+        for profile, input_file, message in (
+                ("prepared", SOURCE, "requires a WAV source"),
+                ("play5", self.root / "unopened.wav", "requires prepared receivers")):
+            with self.subTest(profile=profile):
+                output = self.root / f"copies-{profile}"
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/playback/group.py"),
+                     "--binary", str(self.binary), "--input", str(input_file),
+                     "--profiles", profile, "--pcm-copies", "2", "--output-dir", str(output)],
+                    capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(output.exists())
+
 
 if __name__ == "__fixture__":
     fixture_process(sys.argv[1:])
