@@ -25,11 +25,14 @@ if TYPE_CHECKING:
     from ffw_initramfs import InitramfsPolicy
 
 from ffw_crypto import Crypto
+from ffw_elf import validate_elf_artifact
 from ffw_errors import PackageError
 from ffw_manifest import (
     DOMAIN, FEATURES, ISAS, MAX_MANIFEST, encode_body, parse_manifest,
     release_claims, strict_json, validate_config,
 )
+
+from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
 CHUNK_BYTES = 64 * 1024
 MAX_CONFIG = 16 * 1024
@@ -140,6 +143,19 @@ def _read_file(
     return raw, info
 
 
+@contextlib.contextmanager
+def _external_trust_store(
+    path: str | os.PathLike[str] | None, crypto: Crypto,
+) -> Iterator[tuple[TrustStore, str, int, os.stat_result] | None]:
+    """Retain the independently selected trust snapshot until work completes."""
+    if path is None:
+        yield None
+        return
+    with _regular(path, MAX_TRUST_STORE) as (fd, info):
+        raw = _read_exact(fd, info.st_size)
+        yield parse_trust_store(raw, crypto), hashlib.sha256(raw).hexdigest(), fd, info
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -186,7 +202,11 @@ def _hash_exact(fd: int, size: int) -> bytes:
     return digest.digest()
 
 
-def _snapshot(source: int, size: int, directory: int) -> bytes:
+@contextlib.contextmanager
+def _snapshot(
+    source: int, size: int, directory: int, *, elf_isa: str | None = None,
+) -> Iterator[tuple[bytes, dict[str, Any] | None]]:
+    """Keep custody of the copied payload through completion publication."""
     target = _new_file(directory, "artifact.bin")
     try:
         digest = hashlib.sha256()
@@ -202,12 +222,19 @@ def _snapshot(source: int, size: int, directory: int) -> bytes:
             raise PackageError("input_changed")
         os.fchmod(target, 0o400)
         os.fsync(target)
+        before = os.fstat(target)
         copied = digest.digest()
         # Hash the actual destination again before a manifest/descriptor can
         # attest a completed copy. This is not a target-flash durability claim.
         if not hmac.compare_digest(_hash_exact(target, size), copied):
             raise PackageError("output_integrity")
-        return copied
+        executable = (
+            validate_elf_artifact(target, size, elf_isa)
+            if elf_isa is not None else None
+        )
+        _check_stable(target, before, "artifact.bin", directory)
+        yield copied, executable
+        _check_stable(target, before, "artifact.bin", directory)
     finally:
         os.close(target)
 
@@ -237,8 +264,12 @@ def _json_bytes(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
-def _summary(manifest: dict[str, Any], status: str) -> dict[str, Any]:
-    return {
+def _summary(
+    manifest: dict[str, Any], status: str,
+    executable: dict[str, Any] | None = None,
+    trust_digest: str | None = None,
+) -> dict[str, Any]:
+    result = {
         **_descriptor(manifest),
         "schema": RESULT_SCHEMA,
         "status": status,
@@ -257,6 +288,11 @@ def _summary(manifest: dict[str, Any], status: str) -> dict[str, Any]:
         "device_admission": "not_evaluated",
         "vendor_acceptance": "not_claimed",
     }
+    if executable is not None:
+        result["executable"] = executable
+    if trust_digest is not None:
+        result["trust_store_sha256"] = trust_digest
+    return result
 
 
 def create_bundle(
@@ -265,7 +301,9 @@ def create_bundle(
     private_key_path: str | os.PathLike[str],
     output_dir: str | os.PathLike[str],
     password: bytes | None = None,
-    *, initramfs: InitramfsPolicy | None = None,
+    *, require_static_elf: bool = False,
+    trust_store_path: str | os.PathLike[str] | None = None,
+    initramfs: InitramfsPolicy | None = None,
 ) -> dict[str, Any]:
     """Create a new signed package; retain partial output on every failure.
 
@@ -275,7 +313,8 @@ def create_bundle(
     """
     try:
         return _create_bundle(
-            config_path, artifact_path, private_key_path, output_dir, password, initramfs,
+            config_path, artifact_path, private_key_path, output_dir, password,
+            require_static_elf, trust_store_path, initramfs,
         )
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
@@ -287,9 +326,15 @@ def _create_bundle(
     private_key_path: str | os.PathLike[str],
     output_dir: str | os.PathLike[str],
     password: bytes | None,
+    require_static_elf: bool,
+    trust_store_path: str | os.PathLike[str] | None,
     initramfs: InitramfsPolicy | None,
 ) -> dict[str, Any]:
     _require_posix()
+    if type(require_static_elf) is not bool:
+        raise PackageError("invalid_arguments")
+    if require_static_elf and initramfs is not None:
+        raise PackageError("invalid_artifact_policy")
     if password is not None and (
         not isinstance(password, bytes) or not 1 <= len(password) <= MAX_PASSPHRASE
     ):
@@ -301,10 +346,20 @@ def _create_bundle(
     key = crypto.load_private_key(pem, password)
     public = crypto.public_bytes(key.public_key())
 
-    with _regular(artifact_path, initramfs.max_size if initramfs else MAX_ARTIFACT) as (source, artifact_info):
+    with (
+        _external_trust_store(trust_store_path, crypto) as trust,
+        _regular(
+            artifact_path, initramfs.max_size if initramfs is not None else MAX_ARTIFACT,
+        ) as (source, artifact_info),
+    ):
+        if trust is not None:
+            trust[0].require_signer(public)
         if artifact_info.st_size == 0:
             raise PackageError("artifact_size_out_of_range")
-        if _identity(artifact_info) in (_identity(key_info), _identity(config_info)):
+        inputs = [_identity(key_info), _identity(config_info)]
+        if trust is not None:
+            inputs.append(_identity(trust[3]))
+        if _identity(artifact_info) in inputs:
             raise PackageError("artifact_is_private_input")
         output = os.path.abspath(os.fspath(output_dir))
         parent_path, name = os.path.split(output)
@@ -316,27 +371,40 @@ def _create_bundle(
             except FileExistsError:
                 raise PackageError("output_exists") from None
             with _directory(name, parent) as directory:
-                digest = _snapshot(source, artifact_info.st_size, directory)
-                _check_stable(source, artifact_info, artifact_path)
-                image = {}
-                if initramfs is not None:
-                    with _regular("artifact.bin", initramfs.max_size, directory=directory) as (fd, info):
-                        image = _inspect_initramfs(initramfs, fd, info.st_size, digest, fields["isa"])
-                body = encode_body(fields, public, artifact_info.st_size, digest)
-                raw_manifest = body + crypto.sign(key, DOMAIN + body)
-                manifest = parse_manifest(raw_manifest)
-                _write_new(directory, "manifest.ffwm", raw_manifest)
-                # Publish the descriptor only after both data files are
-                # synchronized and independently reread.
-                os.fsync(directory)
-                descriptor = _json_bytes(_descriptor(manifest))
-                if len(descriptor) > MAX_DESCRIPTOR:
-                    raise PackageError("bundle_descriptor_too_large")
-                _write_new(directory, "bundle.json", descriptor)
-                os.fsync(directory)
-                os.fsync(parent)
-                _entries(directory)
-                return {**_summary(manifest, "created"), **image}
+                isa = next(name for name, code in ISAS.items() if code == fields["isa"])
+                with _snapshot(
+                    source, artifact_info.st_size, directory,
+                    elf_isa=isa if require_static_elf else None,
+                ) as (digest, executable):
+                    image = {}
+                    if initramfs is not None:
+                        with _regular(
+                            "artifact.bin", initramfs.max_size, directory=directory,
+                        ) as (fd, info):
+                            image = _inspect_initramfs(
+                                initramfs, fd, info.st_size, digest, fields["isa"],
+                            )
+                    _check_stable(source, artifact_info, artifact_path)
+                    if trust is not None:
+                        _check_stable(trust[2], trust[3], trust_store_path)
+                    body = encode_body(fields, public, artifact_info.st_size, digest)
+                    raw_manifest = body + crypto.sign(key, DOMAIN + body)
+                    manifest = parse_manifest(raw_manifest)
+                    _write_new(directory, "manifest.ffwm", raw_manifest)
+                    # Publish the descriptor only after both data files are
+                    # synchronized and independently reread.
+                    os.fsync(directory)
+                    descriptor = _json_bytes(_descriptor(manifest))
+                    if len(descriptor) > MAX_DESCRIPTOR:
+                        raise PackageError("bundle_descriptor_too_large")
+                    _write_new(directory, "bundle.json", descriptor)
+                    os.fsync(directory)
+                    os.fsync(parent)
+                    _entries(directory)
+                    return {**_summary(
+                        manifest, "created", executable,
+                        trust[1] if trust is not None else None,
+                    ), **image}
 
 
 def _inspect_initramfs(
@@ -344,6 +412,7 @@ def _inspect_initramfs(
 ) -> dict[str, Any]:
     # Parse exactly the bytes covered by the manifest, before signing on
     # creation and after verifying the signature on the consumer side.
+    os.lseek(fd, 0, os.SEEK_SET)
     data = _read_exact(fd, size)
     if not hmac.compare_digest(hashlib.sha256(data).digest(), expected_digest):
         raise PackageError("artifact_digest_mismatch")
@@ -352,31 +421,48 @@ def _inspect_initramfs(
 
 def verify_bundle(
     bundle_dir: str | os.PathLike[str],
-    trusted_key_path: str | os.PathLike[str],
-    *, initramfs: InitramfsPolicy | None = None,
+    trusted_key_path: str | os.PathLike[str] | None = None,
+    *, require_static_elf: bool = False,
+    trust_store_path: str | os.PathLike[str] | None = None,
+    initramfs: InitramfsPolicy | None = None,
 ) -> dict[str, Any]:
-    """Verify a package with an independently provisioned public PEM key.
+    """Verify with exactly one independently provisioned PEM key or trust store.
 
-    This checks signature, package structure, release declarations and exact
-    payload bytes. It does not replace the Rust engine's current device policy.
-    The unsigned descriptor never supplies filenames or trusted manifest facts.
+    Signature, package structure, release declarations and exact payload bytes
+    are checked before optional ELF inspection. This does not replace current
+    device admission policy. The descriptor supplies neither paths nor trust.
     """
     try:
-        return _verify_bundle(bundle_dir, trusted_key_path, initramfs)
+        return _verify_bundle(
+            bundle_dir, trusted_key_path, require_static_elf, trust_store_path, initramfs,
+        )
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
 
 
 def _verify_bundle(
     bundle_dir: str | os.PathLike[str],
-    trusted_key_path: str | os.PathLike[str],
+    trusted_key_path: str | os.PathLike[str] | None,
+    require_static_elf: bool,
+    trust_store_path: str | os.PathLike[str] | None,
     initramfs: InitramfsPolicy | None,
 ) -> dict[str, Any]:
     _require_posix()
+    if type(require_static_elf) is not bool:
+        raise PackageError("invalid_arguments")
+    if require_static_elf and initramfs is not None:
+        raise PackageError("invalid_artifact_policy")
+    if (trusted_key_path is None) == (trust_store_path is None):
+        raise PackageError("invalid_trust_source")
     crypto = Crypto()
-    pem, _ = _read_file(trusted_key_path, MAX_KEY)
-    public = crypto.load_public_key(pem)
-    with _directory(bundle_dir) as directory, contextlib.ExitStack() as metadata:
+    with (
+        _external_trust_store(trust_store_path, crypto) as trust,
+        _directory(bundle_dir) as directory,
+        contextlib.ExitStack() as metadata,
+    ):
+        if trusted_key_path is not None:
+            key_fd, key_info = metadata.enter_context(_regular(trusted_key_path, MAX_KEY))
+            public = crypto.load_public_key(_read_exact(key_fd, key_info.st_size))
         _entries(directory)
         descriptor_fd, descriptor_info = metadata.enter_context(_regular(
             "bundle.json", MAX_DESCRIPTOR, directory=directory,
@@ -384,11 +470,12 @@ def _verify_bundle(
         manifest_fd, manifest_info = metadata.enter_context(_regular(
             "manifest.ffwm", MAX_MANIFEST, directory=directory,
         ))
-        # Keep both handles open until payload hashing and all checks finish.
-        # ExitStack runs each regular-file stability check before success can
-        # escape, including mutation/replacement during a large payload read.
+        # Trust and metadata handles stay open through hashing and policy
+        # checks. Their context exits detect mutation/replacement before success.
         descriptor = strict_json(_read_exact(descriptor_fd, descriptor_info.st_size))
         manifest = parse_manifest(_read_exact(manifest_fd, manifest_info.st_size))
+        if trust is not None:
+            public = trust[0].find(manifest["key_id"])
         if not hmac.compare_digest(
             manifest["key_id"], hashlib.sha256(public).digest()[:8],
         ):
@@ -406,7 +493,8 @@ def _verify_bundle(
             raise PackageError("bundle_descriptor_mismatch")
         image = {}
         with _regular(
-            "artifact.bin", initramfs.max_size if initramfs else MAX_ARTIFACT, directory=directory,
+            "artifact.bin", initramfs.max_size if initramfs is not None else MAX_ARTIFACT,
+            directory=directory,
         ) as (fd, info):
             if info.st_size != manifest["artifact_size"]:
                 raise PackageError("artifact_size_mismatch")
@@ -416,8 +504,16 @@ def _verify_bundle(
                 )
             elif not hmac.compare_digest(_hash_exact(fd, info.st_size), manifest["artifact_sha256"]):
                 raise PackageError("artifact_digest_mismatch")
+            isa = next(name for name, code in ISAS.items() if code == manifest["isa"])
+            executable = (
+                validate_elf_artifact(fd, info.st_size, isa)
+                if require_static_elf else None
+            )
         _entries(directory)
-        return {**_summary(manifest, "verified"), **image}
+        return {**_summary(
+            manifest, "verified", executable,
+            trust[1] if trust is not None else None,
+        ), **image}
 
 
 def read_passphrase_fd(fd: int, timeout: float = 5.0) -> bytes:
@@ -490,9 +586,23 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("config", "artifact", "private-key", "output-dir"):
         create.add_argument("--" + name, required=True)
     create.add_argument("--passphrase-fd", type=int)
+    create.add_argument(
+        "--trust-store",
+        help="Require the signing key to be active in this external trust store.",
+    )
+    create.add_argument(
+        "--require-static-elf", action="store_true",
+        help="Require a bounded static ELF executable matching the release ISA.",
+    )
     verify = commands.add_parser("verify", allow_abbrev=False)
     verify.add_argument("--bundle", required=True)
-    verify.add_argument("--trusted-key", required=True)
+    trust_source = verify.add_mutually_exclusive_group(required=True)
+    trust_source.add_argument("--trusted-key")
+    trust_source.add_argument("--trust-store")
+    verify.add_argument(
+        "--require-static-elf", action="store_true",
+        help="Require a bounded static ELF executable matching the signed ISA.",
+    )
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
@@ -500,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
         initramfs = None
         if args.initramfs_files is not None or args.expected_init_sha256 is not None:
+            if args.require_static_elf:
+                raise PackageError("invalid_artifact_policy")
             from ffw_initramfs import InitramfsPolicy
 
             initramfs = InitramfsPolicy.from_options(args.initramfs_files, args.expected_init_sha256)
@@ -508,10 +620,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.passphrase_fd is not None:
                 password = read_passphrase_fd(args.passphrase_fd)
             result = create_bundle(
-                args.config, args.artifact, args.private_key, args.output_dir, password, initramfs=initramfs,
+                args.config, args.artifact, args.private_key, args.output_dir, password,
+                require_static_elf=args.require_static_elf,
+                trust_store_path=args.trust_store, initramfs=initramfs,
             )
         else:
-            result = verify_bundle(args.bundle, args.trusted_key, initramfs=initramfs)
+            result = verify_bundle(
+                args.bundle, args.trusted_key,
+                require_static_elf=args.require_static_elf,
+                trust_store_path=args.trust_store, initramfs=initramfs,
+            )
         print(_json_bytes(result).decode("ascii"), end="")
         return 0
     except PackageError as error:

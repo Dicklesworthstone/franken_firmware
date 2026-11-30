@@ -157,6 +157,95 @@ payload. Without the two image options, opaque-package hashing and the existing
 FFWM wire format work as before. Image checks do not run the code or qualify its
 float ABI, instruction use, retained kernel, driver contract or physical board.
 
+## Signing-key rotation and revocation
+
+Use an independently provisioned trust-store file when releases span more than
+one signing key. Replace these explanatory placeholders with the 32 raw public
+key bytes encoded as 64 lowercase hexadecimal characters:
+
+```json
+{
+  "schema": "ffw.u02.trust-store.v1",
+  "keys": [
+    {"public_key": "<old public key hex>", "revoked": true},
+    {"public_key": "<current public key hex>", "revoked": false}
+  ]
+}
+```
+
+```bash
+scripts/update/ffw-package verify \
+  --bundle build/release-package-001 \
+  --trust-store .local-real/release-trust.json
+```
+
+Verification requires exactly one of `--trusted-key` and `--trust-store`. The
+store admits at most four keys, including revoked entries, within 4 KiB of JSON.
+All keys undergo U02's native public-point checks. IDs are derived from the
+first eight SHA-256 bytes; duplicate IDs, unknown fields and nonboolean
+revocation values are refused. Empty stores admit no signer. Unknown or revoked
+signers fail before payload processing, without falling back to another key.
+
+During rotation, provision both active keys and verify releases signed by each,
+then explicitly mark the retired key revoked. Optional `--trust-store PATH` on
+`create` also requires the private key's full public key to be active before
+creating an output directory. The selected store stays open throughout the
+operation; mutation or replacement prevents success. Results include
+`trust_store_sha256`, binding the exact policy bytes used. Neither policy nor
+public keys are added to the package, and FFWM bytes remain unchanged.
+
+This is an external policy snapshot. The tool does not distribute trust,
+authenticate policy updates, establish their freshness or rollback protection,
+or change a device's independently provisioned trust. U02 must still apply its
+own current device policy. Trust stores work with opaque payloads or the optional
+initramfs and standalone-executable inspections.
+
+## Require a standalone static executable
+
+Add `--require-static-elf` to both creation and verification when the artifact
+must be a standalone executable for the release's declared ISA:
+
+```bash
+scripts/update/ffw-package create \
+  --config .local-real/release.json --artifact build/franken-speaker \
+  --private-key .local-real/release-key.pem \
+  --trust-store .local-real/release-trust.json \
+  --output-dir build/executable-package-001 --require-static-elf
+
+scripts/update/ffw-package verify \
+  --bundle build/executable-package-001 \
+  --trust-store .local-real/release-trust.json --require-static-elf
+```
+
+This explicit profile requires ELF32 big-endian `ET_EXEC`, the declared machine
+and header ABI, bounded tables and spans, ordered nonoverlapping load ranges,
+4 KiB load-page congruence, distinct mapped pages for nonempty load segments,
+and four file-backed bytes at the executable entry point. Dynamic
+linking/interpreters, PIE and incompatible MIPS
+ISA/ABI declarations are refused. Present MIPS ABI-flags sections and segments
+must agree and declare the selected ISA; stripped files remain supported.
+The limits are 1,024 program headers and 4,096 section headers. No executable is
+mapped or run. This standalone profile cannot be combined with the initramfs
+options, which inspect a different artifact representation.
+
+Creation inspects the copied payload after destination hash verification and
+before signing, retaining that descriptor until publication finishes. The
+consumer repeats inspection on the descriptor whose bytes matched the signed
+digest. Late mutation or replacement cannot return successful creation or
+verification; partial files remain available for inspection.
+
+The `executable` result reports its structural profile, explicit MIPS revision
+evidence, `mapping_page_bytes: 4096` and declared load memory. It retains
+`runtime_compatibility: "not_evaluated"`. Declared memory is not RSS or a measured
+kernel/driver/process budget. Headers do not prove actual instruction use,
+floating-point support, syscall or board compatibility, other kernel page sizes,
+safe DSP or execution. The MIPS r2 header flag also represents revisions 3/5;
+absent ABI-flags metadata cannot resolve that distinction.
+
+The option leaves package bytes unchanged and records no new signed capability.
+Default opaque-payload support remains; consumers that require an executable
+must request their own check. A preflight refusal publishes no signed manifest.
+
 ## Configuration and admission boundaries
 
 Only `ppc32-be` and `mips32r2-be` are representable by this manifest format.
