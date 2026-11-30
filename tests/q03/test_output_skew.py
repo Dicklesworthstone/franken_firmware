@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import wave
 
 import numpy as np
@@ -110,6 +111,54 @@ class OutputSkewTests(unittest.TestCase):
         self.assertEqual(report["pairs"][0]["worst_signed_frames"], -300)
         self.assertEqual(report["pairs"][0]["measured"], 1)
         self.assertEqual(report["first_detection_failure"], {"window": 1, "reason": "incomplete_window"})
+
+    def test_common_transient_cannot_hide_late_program(self):
+        rng = np.random.default_rng(123)
+        a = rng.integers(-100, 100, skew.RATE, dtype="<i2")
+        b = np.roll(a, 300)
+        for samples in (a, b):
+            samples[skew.FIRST + 1200] = 24000
+        self.write([a, b])
+        report = skew.analyze(self.path, 1, skew.FIRST, program=True)
+        self.assertFalse(report["within_window_limits"])
+        self.assertEqual(report["detection_errors"], {"inconsistent_program_delay": 1})
+        self.assertEqual(report["pairs"][0]["measured"], 0)
+
+    def test_single_click_cannot_establish_program_alignment(self):
+        click = np.zeros(skew.RATE, dtype="<i2")
+        click[skew.FIRST + 300] = 20000
+        self.write([click, click])
+        report = skew.analyze(self.path, 1, skew.FIRST, program=True)
+        self.assertFalse(report["within_window_limits"])
+        self.assertEqual(report["detection_errors"], {"insufficient_program_support": 1})
+
+    def test_music_excerpt_with_quiet_intro_drums_and_harmonics(self):
+        rng = np.random.default_rng(55)
+        t = np.arange(skew.RATE)
+        # A pitched chord under two independent, short percussive bursts.
+        mix = 140 * np.sin(t * (2 * np.pi * 220 / skew.RATE))
+        mix += 120 * np.sin(t * (2 * np.pi * 329.63 / skew.RATE))
+        for offset in (1400, 2800):
+            start = skew.FIRST + offset
+            mix[start:start + 500] += rng.normal(0, 1600, 500) * np.exp(-np.arange(500) / 200)
+        mix[skew.FIRST:skew.FIRST + 1024] = 0
+        self.write([mix, np.roll(mix, -63) * -0.8 + 17])
+        report = skew.analyze(self.path, 1, skew.FIRST, program=True)
+        self.assertTrue(report["within_window_limits"], report)
+        self.assertEqual(report["pairs"][0]["worst_signed_frames"], -63)
+
+    def test_in_place_change_after_hash_invalidates_capture(self):
+        self.write([self.track([0]), self.track([0])])
+        original = skew.observe_markers
+
+        def change_audio(pcm, index):
+            with self.path.open("ab") as out:
+                out.write(b"changed")
+            return original(pcm, index)
+
+        with mock.patch.object(skew, "observe_markers", side_effect=change_audio):
+            with self.assertRaisesRegex(ValueError, "capture changed"):
+                skew.analyze(self.path, 1, skew.FIRST)
 
     def test_invalid_capture_geometry(self):
         for channels, rate in ((1, 48000), (2, 44100)):

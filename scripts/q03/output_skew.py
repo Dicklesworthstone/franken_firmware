@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import itertools
 import json
+import os
+import stat
 import sys
 import wave
 from collections import Counter
@@ -21,6 +23,7 @@ PROFILE = "q03-pcm48-coded-marker-v1"
 PROGRAM_PROFILE = "q03-pcm48-common-program-v1"
 PROGRAM_SEARCH = 2048
 PROGRAM_LENGTH = 4096
+PROGRAM_PART = PROGRAM_LENGTH // 4
 
 
 def count_arg(value):
@@ -94,6 +97,23 @@ def observe_markers(pcm, index):
     return delays, errors
 
 
+def corroborate_delay(reference, candidate, delay):
+    """Demand timing evidence in distinct parts of the reference excerpt."""
+    supported = 0
+    for start in range(0, PROGRAM_LENGTH, PROGRAM_PART):
+        template = reference[start:start + PROGRAM_PART].astype(np.float64)
+        template -= template.mean()
+        if np.dot(template, template) < PROGRAM_PART * 8 ** 2:
+            continue
+        samples = candidate[start:start + 2 * PROGRAM_SEARCH + PROGRAM_PART]
+        at, reason = locate(samples, template)
+        if reason is None:
+            if abs((at - PROGRAM_SEARCH) - delay) > 1:
+                return "inconsistent_program_delay"
+            supported += 1
+    return None if supported >= 2 else "insufficient_program_support"
+
+
 def observe_program(pcm):
     delays, errors = {}, []
     for a in range(pcm.shape[1] - 1):
@@ -110,10 +130,20 @@ def observe_program(pcm):
             if reason is None:
                 at, reason = locate(pcm[:, b], template)
                 if reason is None:
-                    delays[a, b] = at - PROGRAM_SEARCH
+                    delay = at - PROGRAM_SEARCH
+                    reason = corroborate_delay(reference, pcm[:, b], delay)
+                    if reason is None:
+                        delays[a, b] = delay
             if reason:
                 errors.append({"channels": [a + 1, b + 1], "reason": reason})
     return delays, errors
+
+
+def capture_identity(raw):
+    info = os.fstat(raw.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("capture must be a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def analyze(path, count, first_frame, program=False):
@@ -122,7 +152,8 @@ def analyze(path, count, first_frame, program=False):
     unit = "window" if program else "marker"
     if first_frame < radius:
         raise ValueError("first frame must allow the full leading search window")
-    with open(path, "rb") as raw:
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as raw:
+        before = capture_identity(raw)
         digest = hashlib.file_digest(raw, "sha256").hexdigest()
         raw.seek(0)
         with wave.open(raw, "rb") as src:
@@ -155,6 +186,8 @@ def analyze(path, count, first_frame, program=False):
                         first_failure = {unit: index, **problem}
                 for pair, delay in delays.items():
                     pairs[pair].append((delay, index))
+        if capture_identity(raw) != before:
+            raise ValueError("capture changed during hashing or measurement")
     results = []
     for (a, b), observations in pairs.items():
         magnitudes = sorted(abs(delta) for delta, _ in observations)
