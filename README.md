@@ -68,6 +68,11 @@ It boots a repository-built PID-1 probe on generic Malta and g3beige machines.
 The repository does not provide an emulated Sonos board or a ready-made Sonos
 speaker on the LAN.
 
+For offline image composition, the [initramfs payload guide](docs/INITRAMFS_PAYLOADS.md)
+shows how to package an existing executable and hash-pinned configuration
+files, generate their parent directories, and verify the complete archive
+without needing the original payload files.
+
 ## Why
 
 Sonos hardware lasts for years; the software around it does not keep up. The

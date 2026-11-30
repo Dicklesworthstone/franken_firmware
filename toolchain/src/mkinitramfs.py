@@ -23,6 +23,8 @@ import io
 import json
 import os
 import pathlib
+import re
+import stat
 import sys
 from typing import Any, Iterable
 
@@ -33,6 +35,11 @@ S_IFREG = 0o100000
 
 NEWC_MAGIC = b"070701"
 TRAILER_NAME = "TRAILER!!!"
+MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_ENTRIES = 4096
+MAX_MANIFEST_BYTES = 1024 * 1024
+FILES_SCHEMA = "ffw.initramfs.files.v1"
 
 DEFAULT_DEVICE_NODES: tuple[tuple[str, int, tuple[int, int]], ...] = (
     ("dev/console", S_IFCHR | 0o600, (5, 1)),
@@ -47,6 +54,46 @@ DEFAULT_DEVICE_NODES: tuple[tuple[str, int, tuple[int, int]], ...] = (
 )
 
 DEFAULT_DIRS: tuple[str, ...] = (".", "dev", "proc", "sys", "tmp")
+
+
+def check_archive_path(name: str) -> None:
+    """Require an unambiguous Linux pathname within the archive root."""
+    if not isinstance(name, str) or not name or len(name.encode("utf-8")) >= 4096:
+        raise ValueError("archive path must be nonempty and shorter than PATH_MAX")
+    parts = name.split("/")
+    if (name.startswith("/") or len(parts) > 32 or "\\" in name
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            or any(part in ("", ".", "..") or len(part.encode("utf-8")) > 255 for part in parts)):
+        raise ValueError("noncanonical or escaping archive path")
+
+
+def read_regular_file(path: pathlib.Path, limit: int) -> bytes:
+    """Read a bounded snapshot without following a leaf symlink or opening a FIFO."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("input must be an ordinary regular file")
+        if info.st_size > limit:
+            raise ValueError("input exceeds its byte limit")
+        data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("input exceeds its byte limit")
+        return data
+
+
+def decompress_archive(archive_bytes: bytes) -> bytes:
+    """Bound gzip expansion, including concatenated gzip members."""
+    if len(archive_bytes) > MAX_ARCHIVE_BYTES:
+        raise ValueError("archive exceeds its byte limit")
+    if archive_bytes[:2] != b"\x1f\x8b":
+        return archive_bytes
+    with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes)) as source:
+        raw = source.read(MAX_ARCHIVE_BYTES + 1)
+    if len(raw) > MAX_ARCHIVE_BYTES:
+        raise ValueError("uncompressed archive exceeds its byte limit")
+    return raw
 
 
 def normalize_dev_tuple(dev: tuple[int, int] | None) -> tuple[int, int]:
@@ -114,7 +161,52 @@ def build_cpio_bytes(
     init_bytes: bytes,
     extra_entries: Iterable[tuple[str, int, bytes, tuple[int, int] | None]] = (),
 ) -> bytes:
-    """Build a complete uncompressed newc CPIO archive padded to a 512-byte boundary."""
+    """Build a deterministic newc archive, emitting directories before their children.
+
+    Extra entries may be regular files, directories or explicit character devices.
+    Ambiguous file/directory prefixes are rejected before encoding any entries.
+    """
+    if not isinstance(init_bytes, bytes) or len(init_bytes) > MAX_PAYLOAD_BYTES:
+        raise ValueError("init payload exceeds its byte limit or is not bytes")
+    extras = []
+    modes = {name: S_IFDIR | 0o755 for name in DEFAULT_DIRS}
+    modes.update({name: mode for name, mode, _ in DEFAULT_DEVICE_NODES})
+    modes["init"] = S_IFREG | 0o755
+    total = len(init_bytes)
+    for name, mode, data, dev in extra_entries:
+        if len(extras) >= MAX_ENTRIES:
+            raise ValueError("too many extra archive entries")
+        check_archive_path(name)
+        if name in modes or name == TRAILER_NAME:
+            raise ValueError("extra entry collides with an existing archive entry")
+        if (type(mode) is not int or mode < 0 or mode & ~0o177777
+                or (mode & S_IFMT) not in (S_IFREG, S_IFDIR, S_IFCHR)):
+            raise ValueError("unsupported extra archive entry mode")
+        if not isinstance(data, bytes):
+            raise ValueError("extra entry data must be bytes")
+        if (mode & S_IFMT) != S_IFREG and data:
+            raise ValueError("directories and devices cannot contain payload data")
+        if (mode & S_IFMT) != S_IFCHR and dev is not None:
+            raise ValueError("only a character device can carry device numbers")
+        normalize_dev_tuple(dev)
+        total += len(data)
+        if total > MAX_PAYLOAD_BYTES:
+            raise ValueError("combined payload exceeds its byte limit")
+        modes[name] = mode
+        extras.append((name, mode, data, dev))
+
+    parents = set()
+    for name, _, _, _ in extras:
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            if parent == TRAILER_NAME or (parent in modes and (modes[parent] & S_IFMT) != S_IFDIR):
+                raise ValueError("archive path parent is not a directory")
+            if parent not in modes:
+                parents.add(parent)
+    if len(modes) + len(parents) + 1 > MAX_ENTRIES:
+        raise ValueError("too many archive entries including parent directories")
+
     buf = io.BytesIO()
     ino = 300
 
@@ -129,7 +221,15 @@ def build_cpio_bytes(
     ino += 1
     buf.write(encode_newc_entry("init", S_IFREG | 0o755, data=init_bytes, ino=ino))
 
-    for name, mode, data, dev in extra_entries:
+    # Canonical depth/name order is independent of manifest order, and preserves
+    # explicitly requested directory modes instead of generating duplicates.
+    directories = [(name, S_IFDIR | 0o755, b"", None) for name in parents]
+    directories.extend(entry for entry in extras if (entry[1] & S_IFMT) == S_IFDIR)
+    for name, mode, data, dev in sorted(directories, key=lambda entry: (entry[0].count("/"), entry[0])):
+        ino += 1
+        buf.write(encode_newc_entry(name, mode, data=data, dev=dev, ino=ino))
+    for name, mode, data, dev in sorted(
+            (entry for entry in extras if (entry[1] & S_IFMT) != S_IFDIR), key=lambda entry: entry[0]):
         ino += 1
         buf.write(encode_newc_entry(name, mode, data=data, dev=dev, ino=ino))
 
@@ -137,6 +237,8 @@ def build_cpio_bytes(
     tail_pad = (512 - (buf.tell() % 512)) % 512
     if tail_pad:
         buf.write(b"\0" * tail_pad)
+    if buf.tell() > MAX_ARCHIVE_BYTES:
+        raise ValueError("uncompressed archive exceeds its byte limit")
     return buf.getvalue()
 
 
@@ -150,26 +252,27 @@ def compress_deterministic_gzip(raw_cpio: bytes) -> bytes:
 
 def parse_cpio_bytes(raw: bytes) -> list[dict[str, Any]]:
     """Independently parse a raw newc CPIO archive and verify alignment/padding invariants."""
+    if len(raw) > MAX_ARCHIVE_BYTES:
+        raise ValueError("uncompressed archive exceeds its byte limit")
     entries: list[dict[str, Any]] = []
     off = 0
     saw_trailer = False
     seen_names: set[str] = set()
 
     while off < len(raw):
-        if raw[off:] == b"\0" * len(raw[off:]):
+        if raw[off:off + 6] == b"\0" * min(6, len(raw) - off) and not any(raw[off:]):
             break
+        if len(entries) >= MAX_ENTRIES:
+            raise ValueError("too many archive entries")
         if off + 110 > len(raw):
             raise ValueError(f"truncated CPIO header at offset {off}")
         magic = raw[off : off + 6]
         if magic != NEWC_MAGIC:
             raise ValueError(f"invalid CPIO magic at offset {off}: {magic!r}")
-        try:
-            fields = [
-                int(raw[off + 6 + i * 8 : off + 14 + i * 8].decode("ascii"), 16)
-                for i in range(13)
-            ]
-        except Exception as exc:
-            raise ValueError(f"malformed hex header field at offset {off}") from exc
+        encoded_fields = [raw[off + 6 + i * 8 : off + 14 + i * 8] for i in range(13)]
+        if any(re.fullmatch(rb"[0-9a-fA-F]{8}", field) is None for field in encoded_fields):
+            raise ValueError(f"malformed hex header field at offset {off}")
+        fields = [int(field, 16) for field in encoded_fields]
 
         (
             ino,
@@ -201,10 +304,8 @@ def parse_cpio_bytes(raw: bytes) -> list[dict[str, Any]]:
         if name in seen_names:
             raise ValueError(f"duplicate CPIO entry {name!r}")
         seen_names.add(name)
-        if name != "." and (not name or name.startswith("/") or any(
-            part in ("", ".", "..") for part in name.split("/")
-        )):
-            raise ValueError("noncanonical or escaping archive path")
+        if name != ".":
+            check_archive_path(name)
 
         # Crucial invariant: align header+namesize first, then align filesize separately.
         dataoff = (name_end + 3) & ~3
@@ -265,12 +366,10 @@ def verify_initramfs_bytes(
     Historical archives without that provider remain verifiable. When present,
     its node is always checked; new builds require it explicitly.
     """
-    if archive_bytes[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(archive_bytes)
-    else:
-        raw = archive_bytes
+    raw = decompress_archive(archive_bytes)
 
     entries = parse_cpio_bytes(raw)
+    verify_archive_tree(entries)
     by_name = {e["name"]: e for e in entries}
 
     if require_legacy_random and "dev/random" not in by_name:
@@ -326,31 +425,60 @@ def verify_initramfs_bytes(
 RESERVED_NAMES = frozenset({"init", TRAILER_NAME, *DEFAULT_DIRS, *(name for name, _, _ in DEFAULT_DEVICE_NODES)})
 
 
+def verify_archive_tree(entries: Iterable[dict[str, Any]]) -> None:
+    """Verify unpacking semantics, including parents and independent file custody."""
+    directories = set()
+    for entry in entries:
+        name = entry["name"]
+        if name == TRAILER_NAME:
+            continue
+        if (entry["mode"] & S_IFMT) != S_IFDIR and entry["nlink"] != 1:
+            # newc links share (ino, devmajor, devminor); later data can replace
+            # the bytes of an earlier path despite its own per-entry hash.
+            raise ValueError("hard-linked archive entries are outside this profile")
+        if "/" in name and name.rsplit("/", 1)[0] not in directories:
+            raise ValueError("archive parent directory is missing or follows its child")
+        if (entry["mode"] & S_IFMT) == S_IFDIR:
+            if entry["filesize"]:
+                raise ValueError("archive directory contains payload data")
+            directories.add(name)
+
+
 def check_extra_files(extra_files: Iterable[tuple[str, int, bytes]]) -> list[tuple[str, int, bytes]]:
-    """Validate extra regular files for the archive: a plain relative name that does not collide with `init`, the
-    standard directories or device nodes (or with another extra), and a regular-file mode."""
+    """Validate bounded regular files with unambiguous, noncolliding archive paths."""
     checked: list[tuple[str, int, bytes]] = []
     seen: set[str] = set()
+    total = 0
     for name, mode, data in extra_files:
-        parts = name.split("/")
-        if not name or name.startswith("/") or any(part in ("", ".", "..") for part in parts):
-            raise ValueError(f"extra file name must be a plain relative path: {name!r}")
+        try:
+            check_archive_path(name)
+        except ValueError as exc:
+            raise ValueError("extra file name must be a plain relative path within archive bounds") from exc
         if name in RESERVED_NAMES or name in seen:
             raise ValueError(f"extra file name collides with an existing archive entry: {name!r}")
-        if (mode & S_IFMT) != S_IFREG:
-            raise ValueError(f"extra file {name!r} must be a regular file mode, got {oct(mode)}")
+        if type(mode) is not int or (mode & ~0o777) != S_IFREG:
+            raise ValueError(f"extra file {name!r} must be a regular file mode with ordinary permissions")
         if not isinstance(data, bytes):
             raise ValueError(f"extra file {name!r} data must be bytes")
+        total += len(data)
+        if len(checked) >= MAX_ENTRIES or total > MAX_PAYLOAD_BYTES:
+            raise ValueError("extra files exceed archive resource bounds")
         seen.add(name)
         checked.append((name, mode, data))
+    nondirectories = seen | {"init", TRAILER_NAME, *(name for name, _, _ in DEFAULT_DEVICE_NODES)}
+    for name in seen:
+        parts = name.split("/")
+        if any("/".join(parts[:depth]) in nondirectories for depth in range(1, len(parts))):
+            raise ValueError("extra file parent is not a directory")
     return checked
 
 
 def verify_extra_files(archive_bytes: bytes, extra_files: Iterable[tuple[str, int, bytes]]) -> dict[str, Any]:
     """Parse the finished archive independently and confirm each extra file is present with the mode and bytes that
     were handed in. Returns name -> {mode, size, sha256} as read back from the archive."""
-    raw = gzip.decompress(archive_bytes) if archive_bytes[:2] == b"\x1f\x8b" else archive_bytes
-    by_name = {entry["name"]: entry for entry in parse_cpio_bytes(raw)}
+    entries = parse_cpio_bytes(decompress_archive(archive_bytes))
+    verify_archive_tree(entries)
+    by_name = {entry["name"]: entry for entry in entries}
     read_back: dict[str, Any] = {}
     for name, mode, data in extra_files:
         entry = by_name.get(name)
@@ -364,12 +492,94 @@ def verify_extra_files(archive_bytes: bytes, extra_files: Iterable[tuple[str, in
     return read_back
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field in payload manifest")
+        result[key] = value
+    return result
+
+
+def load_files_manifest(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    """Load pinned payload declarations; source paths are relative to this file.
+
+    The manifest is an input to composition, never embedded into the image.
+    Each file declares its complete destination, permissions and expected digest.
+    """
+    manifest_path = pathlib.Path(path)
+    try:
+        manifest = json.loads(read_regular_file(manifest_path, MAX_MANIFEST_BYTES),
+                              object_pairs_hook=_unique_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("invalid JSON payload manifest") from exc
+    if (not isinstance(manifest, dict) or set(manifest) != {"schema", "files"}
+            or manifest["schema"] != FILES_SCHEMA or not isinstance(manifest["files"], list)):
+        raise ValueError("invalid payload manifest schema or fields")
+    if len(manifest["files"]) > MAX_ENTRIES:
+        raise ValueError("too many payload manifest files")
+    files = []
+    for item in manifest["files"]:
+        if not isinstance(item, dict) or set(item) != {"source", "path", "mode", "sha256"}:
+            raise ValueError("payload file requires source, path, mode and sha256")
+        source, mode, digest = item["source"], item["mode"], item["sha256"]
+        if (not isinstance(source, str) or not source or len(source) > 4096
+                or any(ord(char) < 32 for char in source)):
+            raise ValueError("invalid payload source path")
+        check_archive_path(item["path"])
+        if not isinstance(mode, str) or re.fullmatch(r"0[0-7]{3}", mode) is None:
+            raise ValueError("payload mode must be four octal digits without special permission bits")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError("payload sha256 must be 64 lowercase hexadecimal digits")
+        files.append({"source": manifest_path.parent / source, "path": item["path"],
+                      "mode": S_IFREG | int(mode, 8), "sha256": digest})
+    check_extra_files((item["path"], item["mode"], b"") for item in files)
+    return files
+
+
+def read_manifest_payloads(files: list[dict[str, Any]]) -> list[tuple[str, int, bytes]]:
+    """Hash the exact bounded snapshots that will be encoded into the archive."""
+    extras = []
+    total = 0
+    for item in files:
+        data = read_regular_file(item["source"], MAX_PAYLOAD_BYTES - total)
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise ValueError("payload does not match its pinned sha256")
+        total += len(data)
+        extras.append((item["path"], item["mode"], data))
+    return extras
+
+
+def verify_manifest_payloads(archive_bytes: bytes, files: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify the complete archive tree from pins, without reopening source files."""
+    entries = parse_cpio_bytes(decompress_archive(archive_bytes))
+    verify_archive_tree(entries)
+    by_name = {entry["name"]: entry for entry in entries}
+    expected = set(RESERVED_NAMES)
+    result = {}
+    for item in files:
+        name = item["path"]
+        parts = name.split("/")
+        expected.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+        entry = by_name.get(name)
+        if entry is None or entry["mode"] != item["mode"] or entry["sha256"] != item["sha256"]:
+            raise ValueError("archive payload is missing or differs from manifest mode/hash")
+        result[name] = {"mode": oct(entry["mode"]), "size": entry["filesize"], "sha256": entry["sha256"]}
+    if set(by_name) != expected:
+        raise ValueError("archive tree differs from the complete payload manifest")
+    for name in expected - RESERVED_NAMES - {item["path"] for item in files}:
+        if by_name[name]["mode"] != S_IFDIR | 0o755:
+            raise ValueError("generated payload parent has an unexpected directory mode")
+    return result
+
+
 def build(
     init_path: str | os.PathLike[str],
     out_path: str | os.PathLike[str],
     extra_files: Iterable[tuple[str, int, bytes]] = (),
     *,
     exclusive: bool = False,
+    expected_init_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic `.cpio.gz` initramfs from `init_path` and verify it independently.
 
@@ -381,9 +591,13 @@ def build(
     out_p = pathlib.Path(out_path)
     if not init_p.is_file():
         raise FileNotFoundError(f"init binary does not exist: {init_p}")
+    if out_p.resolve() == init_p.resolve() or (out_p.exists() and os.path.samefile(init_p, out_p)):
+        raise ValueError("output would overwrite the init input")
     extras = check_extra_files(extra_files)
-    init_bytes = init_p.read_bytes()
+    init_bytes = read_regular_file(init_p, MAX_PAYLOAD_BYTES)
     init_sha256 = hashlib.sha256(init_bytes).hexdigest()
+    if expected_init_sha256 is not None and init_sha256 != expected_init_sha256:
+        raise ValueError("init input does not match its pinned sha256")
 
     raw_cpio = build_cpio_bytes(init_bytes, extra_entries=[(name, mode, data, None) for name, mode, data in extras])
     gz_bytes = compress_deterministic_gzip(raw_cpio)
@@ -393,7 +607,16 @@ def build(
         receipt["extra_files"] = verify_extra_files(gz_bytes, extras)
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    with out_p.open("xb" if exclusive else "wb") as output:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    if exclusive:
+        flags |= os.O_EXCL
+    descriptor = os.open(out_p, flags, 0o644)
+    with os.fdopen(descriptor, "wb") as output:
+        if not stat.S_ISREG(os.fstat(output.fileno()).st_mode):
+            raise ValueError("output must be an ordinary regular file")
+        if os.path.samefile(output.fileno(), init_p):
+            raise ValueError("output would overwrite the init input")
+        output.truncate(0)
         output.write(gz_bytes)
     receipt["init_path"] = str(init_p)
     receipt["out_path"] = str(out_p)
@@ -481,8 +704,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--require-legacy-random", action="store_true",
                         help="Require /dev/random when verifying a legacy-entropy archive")
     parser.add_argument("--expected-init-sha256", type=str, default=None, help="Expected SHA-256 of /init")
+    parser.add_argument("--files-manifest", help="Pinned JSON payload manifest for composition or verification")
+    parser.add_argument("--exclusive", action="store_true", help="Refuse to replace an existing output archive")
     parser.add_argument("--build-dir", type=str, default=None, help="Build root containing hello-init-target and initramfs/")
     args = parser.parse_args(argv)
+
+    if bool(args.init) != bool(args.out):
+        parser.error("--init and --out must be supplied together")
+    if sum((args.self_test, bool(args.verify), bool(args.init))) > 1:
+        parser.error("choose self-test, verify, or init/out composition")
+    if args.files_manifest and not (args.verify or args.init):
+        parser.error("--files-manifest requires --verify or --init/--out")
+    if args.exclusive and (args.verify or args.self_test):
+        parser.error("--exclusive only applies to archive composition")
 
     if args.self_test:
         res = self_test()
@@ -490,14 +724,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.verify:
-        data = pathlib.Path(args.verify).read_bytes()
+        data = read_regular_file(pathlib.Path(args.verify), MAX_ARCHIVE_BYTES)
         res = verify_initramfs_bytes(data, expected_init_sha256=args.expected_init_sha256,
                                     require_legacy_random=args.require_legacy_random)
+        if args.files_manifest:
+            res["extra_files"] = verify_manifest_payloads(data, load_files_manifest(args.files_manifest))
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
     if args.init and args.out:
-        res = build(args.init, args.out)
+        files = load_files_manifest(args.files_manifest) if args.files_manifest else []
+        output = pathlib.Path(args.out)
+        inputs = [item["source"] for item in files]
+        if args.files_manifest:
+            inputs.append(pathlib.Path(args.files_manifest))
+        for source in inputs:
+            if output.resolve() == source.resolve() or (output.exists() and os.path.samefile(output, source)):
+                raise ValueError("output would overwrite a payload input or manifest")
+        res = build(args.init, args.out, read_manifest_payloads(files), exclusive=args.exclusive,
+                    expected_init_sha256=args.expected_init_sha256)
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
@@ -513,11 +758,19 @@ def main(argv: list[str] | None = None) -> int:
     ):
         binary = target_root / triple / "release" / "ffw-hello-init"
         out_path = out_root / f"initramfs-{arch}.cpio.gz"
-        receipts[arch] = build(binary, out_path)
+        receipts[arch] = build(binary, out_path, exclusive=args.exclusive,
+                               expected_init_sha256=args.expected_init_sha256)
 
     print(json.dumps({"status": "PASS", "archives": receipts}, indent=2, sort_keys=True))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ValueError as exc:
+        print(f"error[archive]: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except (OSError, EOFError) as exc:
+        print(f"error[archive_io]: input/output operation failed ({type(exc).__name__})", file=sys.stderr)
+        sys.exit(2)
