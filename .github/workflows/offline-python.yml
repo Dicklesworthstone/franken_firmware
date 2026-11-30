@@ -1,4 +1,4 @@
-name: Offline Python packages and archives
+name: Offline Python firmware tools
 
 on:
   push:
@@ -17,6 +17,9 @@ on:
       - 'toolchain/tests/test_initramfs_*.py'
       - 'toolchain/tests/test_speaker_smoke.py'
       - 'tests/d02/**'
+      - 'inventory/**'
+      - 'tests/e01/**'
+      - 'docs/contracts/e01.md'
   workflow_dispatch:
 
 permissions:
@@ -48,7 +51,13 @@ jobs:
             toolchain/tests/test_initramfs_archive.py \
             toolchain/tests/test_initramfs_payloads.py \
             toolchain/tests/test_speaker_smoke.py \
-            tests/d02/test_softfloat_symbols.py
+            tests/d02/test_softfloat_symbols.py \
+            inventory/identity.py \
+            inventory/image_evidence.py \
+            inventory/test_identity.py \
+            inventory/test_image_evidence.py \
+            inventory/test_elf_*.py \
+            tests/e01/mutation_check.py
 
       - name: Verify signed packages and independent U02 compatibility
         run: /usr/bin/python3 -B -W error -m unittest discover -s tests/update -p 'test_*.py' -v
@@ -62,6 +71,13 @@ jobs:
       - name: Verify MIPS soft-float object inspection
         # Build-script cases use stub cargo/rustc commands; no Rust is compiled.
         run: /usr/bin/python3 -B -I tests/d02/test_softfloat_symbols.py -v
+
+      - name: Verify measured ELF architecture and floating-point ABI evidence
+        run: |
+          /usr/bin/python3 -B -I -W error -m unittest discover -s inventory -p 'test_identity.py' -v
+          /usr/bin/python3 -B -I -W error -m unittest discover -s inventory -p 'test_image_evidence.py' -v
+          /usr/bin/python3 -B -I -W error -m unittest discover -s inventory -p 'test_elf_*.py' -v
+          /usr/bin/python3 -B -I tests/e01/mutation_check.py --layer img
 
       - name: Verify existing U02 contract and signature vectors
         # This suite checks Python models and reads Rust source without compiling it.

@@ -960,8 +960,11 @@ def normalize_elf_header(header: Any, image: ImageRef, source: Source) -> Normal
     if cls == 2 and len(h) < 64:
         raise IdentityError(R_ELF_MALFORMED, "header", {"why": "short_elf64"})
     end = "<" if data == 1 else ">"
-    e_type, e_machine = struct.unpack_from(end + "HH", h, 16)
+    e_type, e_machine, e_version = struct.unpack_from(end + "HHI", h, 16)
     (e_flags,) = struct.unpack_from(end + "I", h, 36 if cls == 1 else 48)
+    (e_ehsize,) = struct.unpack_from(end + "H", h, 40 if cls == 1 else 52)
+    if e_version != 1 or e_ehsize != (52 if cls == 1 else 64):
+        raise IdentityError(R_ELF_MALFORMED, "header", {"why": "version_or_header_size"})
     if e_type not in (1, 2, 3):
         raise IdentityError(R_ELF_MALFORMED, "header", {"why": "e_type"})
     if (e_machine in _EM_REQUIRES_64 and cls != 2) or (e_machine in _EM_REQUIRES_32 and cls != 1):
@@ -981,22 +984,37 @@ def normalize_elf_header(header: Any, image: ImageRef, source: Source) -> Normal
         claims.append(make_claim(subject, "arch.isa", isa, source, origin=origin))
     abi = None
     if e_machine == 8:
-        if e_flags & 0x20:
+        # The ELF container class is not the processor's register width. In
+        # particular, o64 and both EABI64 variants use ELF32, just like n32.
+        # Only n64 uses ELF64. See binutils include/elf/mips.h and the maintainer
+        # explanation: https://ecos.sourceware.org/ml/binutils/2013-09/msg00098.html
+        explicit_abi = e_flags & 0xF000
+        named_abi = {0x1000: "o32", 0x2000: "o64", 0x3000: "eabi32", 0x4000: "eabi64"}.get(explicit_abi)
+        if e_flags & 0x20:  # EF_MIPS_ABI2: n32, not an override of another ABI.
+            if cls != 1 or explicit_abi:
+                raise IdentityError(R_ELF_INCONSISTENT, "header", {"why": "mips_n32_conflict"})
             abi = "n32"
-        elif (e_flags & 0xF000) == 0x1000:
-            abi = "o32"
-        elif (e_flags & 0xF000) == 0x2000:
-            abi = "o64"
-        elif cls == 2:
+        elif named_abi is not None:
+            if cls != 1:
+                raise IdentityError(R_ELF_INCONSISTENT, "header", {"why": "mips_abi_class_conflict"})
+            abi = named_abi
+        elif cls == 2 and explicit_abi == 0:
             abi = "n64"
+        # A future/unknown explicit ABI code must not become an n64 claim.
     elif e_machine == 40 and (e_flags & 0xFF000000) == 0x05000000:
         abi = "eabi"
     if abi is not None:
         claims.append(make_claim(subject, "arch.abi", abi, source, origin=origin))
-    if e_machine == 40 and (e_flags & 0xFF000000) == 0x05000000:
-        if e_flags & 0x400:
+    if e_machine == 40 and (e_flags & 0xFF000000) == 0x05000000 and e_type in (2, 3):
+        # AAELF32 assigns these procedure-call flags only to ET_EXEC/ET_DYN.
+        # Relocatable objects need separate attributes; these header bits alone
+        # do not establish their float ABI. Neither bit means no explicit claim.
+        floating = e_flags & 0x600
+        if floating == 0x600:
+            raise IdentityError(R_ELF_INCONSISTENT, "header", {"why": "arm_float_abi_conflict"})
+        if floating == 0x400:
             claims.append(make_claim(subject, "arch.float_abi", "hard", source, origin=origin))
-        elif e_flags & 0x200:
+        elif floating == 0x200:
             claims.append(make_claim(subject, "arch.float_abi", "soft", source, origin=origin))
     return Normalized(device=None, claims=claims, findings=findings, images=[image], source=source)
 

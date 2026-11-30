@@ -7,8 +7,9 @@
         [--expect-sha256 HEX] [--expect-isa powerpc] --out .local-real/ev.local.json
 
 What it measures, from the image bytes: the SHA-256, and ISA / endianness / word size (and the ABI
-only where the ELF header states it) through ``identity.normalize_elf_header``.  It never infers a
-SoC, a float ABI or a PowerPC ABI.
+only where the ELF header states it) through ``identity.normalize_elf_header``. Explicit ARM
+executable float flags and MIPS ABI-flags sections/segments supply the floating-point ABI.
+An absent or unspecified float ABI stays unknown. It never infers a SoC or a PowerPC ABI.
 
 What it will NOT do: decide which product an image belongs to.  The ``modelNumber`` join is an
 explicit operator assertion (``--join-model`` with ``--join-basis image-verified|owner-attested`` and
@@ -24,12 +25,20 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import stat
+import struct
 import sys
 from pathlib import Path
 
 MAX_IMAGE_BYTES = 512 * 1024 * 1024
 CHUNK = 1024 * 1024
+MAX_ELF_TABLE_ENTRIES = 65536
+MAX_MIPS_ABI_RECORDS = 16
+MIPS_ABIFLAGS_SIZE = 24
+SHT_MIPS_ABIFLAGS = 0x7000002A
+PT_MIPS_ABIFLAGS = 0x70000003
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}$")
 
 
@@ -50,11 +59,32 @@ def _reconcile():
     return mod
 
 
-def digest_and_header(path: Path):
-    """-> (sha256 hex, first 64 bytes).  Bounded streaming read."""
+def _file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_nlink)
+
+
+def _read_image(path: Path, inspect=None):
+    """Hash and inspect one open regular file, with bounded reads and change detection.
+
+    Nonblocking open makes a named pipe an immediate refusal, not an unbounded wait.
+    Parsing uses the same descriptor as hashing, so replacing the pathname cannot
+    splice one file's ABI into another file's digest.
+    """
     h, head, total = hashlib.sha256(), b"", 0
     try:
-        with open(path, "rb") as fh:
+        named = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(named.st_mode):
+            raise ToolError("image_not_regular", "image must be a regular file, not a symlink or special file")
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ToolError("image_not_regular", "image must be a regular file")
+            if _file_identity(named) != _file_identity(before):
+                raise ToolError("image_changed", "image changed while it was being opened")
+            if before.st_size > MAX_IMAGE_BYTES:
+                raise ToolError("image_too_large", f"image exceeds {MAX_IMAGE_BYTES} bytes")
             while True:
                 chunk = fh.read(CHUNK)
                 if not chunk:
@@ -65,27 +95,197 @@ def digest_and_header(path: Path):
                 if len(head) < 64:
                     head += chunk[: 64 - len(head)]
                 h.update(chunk)
+            if total != before.st_size:
+                raise ToolError("image_changed", "image changed while it was being measured")
+            measured = inspect(fh, head, total, h.hexdigest()) if inspect else None
+            try:
+                named_after = os.stat(path, follow_symlinks=False)
+            except OSError:
+                raise ToolError("image_changed", "image pathname changed while it was being measured") from None
+            if (_file_identity(before) != _file_identity(os.fstat(fh.fileno()))
+                    or _file_identity(before) != _file_identity(named_after)):
+                raise ToolError("image_changed", "image changed while it was being measured")
     except OSError as e:
         raise ToolError("image_unreadable", f"image cannot be read ({type(e).__name__})")
-    return h.hexdigest(), head
+    return h.hexdigest(), head, measured
+
+
+def digest_and_header(path: Path):
+    """-> (sha256 hex, first 64 bytes). Bounded streaming read of a regular file."""
+    digest, header, _ = _read_image(path)
+    return digest, header
+
+
+def _read_at(fh, size, offset, length):
+    if offset < 0 or length < 0 or offset > size or length > size - offset:
+        raise ToolError("elf_layout_rejected", "ELF metadata extends outside the image")
+    fh.seek(offset)
+    data = fh.read(length)
+    if len(data) != length:
+        raise ToolError("image_changed", "image changed while its ELF metadata was read")
+    return data
+
+
+def _read_table(fh, size, offset, count, entry_size, expected_size, header_size):
+    if count > MAX_ELF_TABLE_ENTRIES:
+        raise ToolError("elf_table_too_large", "ELF metadata table exceeds the entry limit")
+    if count == 0:
+        if offset != 0:
+            raise ToolError("elf_layout_rejected", "empty ELF metadata table has a nonzero offset")
+        return b""
+    if entry_size != expected_size or offset < header_size:
+        raise ToolError("elf_layout_rejected", "ELF metadata table has an invalid location or entry size")
+    return _read_at(fh, size, offset, count * entry_size)
+
+
+def _elf_tables(fh, header, size, end, fields):
+    """Read bounded metadata tables, including ELF's section-zero escapes."""
+    cls = header[4]
+    _, _, _, _, phoff, shoff, _, ehsize, phentsize, phnum, shentsize, shnum, shstrndx = fields
+    phfmt = end + ("IIIIIIII" if cls == 1 else "IIQQQQQQ")
+    shfmt = end + ("IIIIIIIIII" if cls == 1 else "IIQQQQIIQQ")
+    phsize, shsize = struct.calcsize(phfmt), struct.calcsize(shfmt)
+    if shnum >= 0xFF00 or 0xFF00 <= shstrndx < 0xFFFF:
+        raise ToolError("elf_layout_rejected", "ELF reserved section indices require extended encoding")
+    if shoff:
+        if shentsize != shsize or shoff < ehsize:
+            raise ToolError("elf_layout_rejected", "ELF section table has an invalid location or entry size")
+        first = struct.unpack(shfmt, _read_at(fh, size, shoff, shsize))
+        if first[1] != 0:
+            raise ToolError("elf_layout_rejected", "ELF section zero is not SHT_NULL")
+        if shnum == 0:
+            shnum = first[5]  # Extended section count lives in sh_size of section zero.
+        if shstrndx == 0xFFFF:
+            shstrndx = first[6]
+        if phnum == 0xFFFF:
+            phnum = first[7]
+        if shnum == 0 or shstrndx >= shnum:
+            raise ToolError("elf_layout_rejected", "ELF section count or string-table index is invalid")
+    elif shnum or shstrndx or phnum == 0xFFFF:
+        raise ToolError("elf_layout_rejected", "ELF extended metadata requires a section table")
+    sections = _read_table(fh, size, shoff, shnum, shentsize, shsize, ehsize)
+    programs = _read_table(fh, size, phoff, phnum, phentsize, phsize, ehsize)
+    if sections and programs and max(shoff, phoff) < min(shoff + len(sections), phoff + len(programs)):
+        raise ToolError("elf_layout_rejected", "ELF section and program tables overlap")
+    if shstrndx and struct.unpack_from(shfmt, sections, shstrndx * shsize)[1] != 3:
+        raise ToolError("elf_layout_rejected", "ELF section-name table does not have string-table type")
+    return sections, programs, shfmt, phfmt
+
+
+def _mips_float_abi(fh, header, size, end, fields, abi):
+    """Read v0 ABI flags by section/segment type, without trusting section names.
+
+    Layout and numeric tags: Linux arch/mips/include/asm/elf.h and LLVM
+    llvm/include/llvm/Object/ELFTypes.h (Elf_Mips_ABIFlags). The u8 fp_abi
+    follows the u16 version and five u8 fields: it is byte 7, not byte 8.
+    https://sourceware.org/binutils/docs/as/MIPS-FP-ABI-Variants.html
+    """
+    sections, programs, shfmt, phfmt = _elf_tables(fh, header, size, end, fields)
+    cls, flags, ehsize = header[4], fields[6], fields[7]
+    phoff, shoff = fields[4:6]
+    shsize, phsize = struct.calcsize(shfmt), struct.calcsize(phfmt)
+    records = []
+
+    def add_record(offset, length):
+        if len(records) >= MAX_MIPS_ABI_RECORDS:
+            raise ToolError("elf_abi_too_many", "too many MIPS ABI-flags records")
+        if length != MIPS_ABIFLAGS_SIZE:
+            raise ToolError("elf_abi_malformed", "MIPS ABI-flags v0 record must contain exactly 24 bytes")
+        if offset < ehsize or any(
+            table and max(offset, start) < min(offset + length, start + len(table))
+            for start, table in ((phoff, programs), (shoff, sections))
+        ):
+            raise ToolError("elf_abi_malformed", "MIPS ABI-flags record overlaps an ELF header or metadata table")
+        records.append(_read_at(fh, size, offset, length))
+
+    for off in range(shsize, len(sections), shsize):
+        sh = struct.unpack_from(shfmt, sections, off)
+        if sh[1] == SHT_MIPS_ABIFLAGS:
+            if sh[2] & 0x800 or sh[9] not in (0, MIPS_ABIFLAGS_SIZE):
+                raise ToolError("elf_abi_malformed", "MIPS ABI-flags section has unsupported encoding")
+            add_record(sh[4], sh[5])
+    for off in range(0, len(programs), phsize):
+        ph = struct.unpack_from(phfmt, programs, off)
+        if ph[0] == PT_MIPS_ABIFLAGS:
+            offset, length, memsize = (ph[1], ph[4], ph[5]) if cls == 1 else (ph[2], ph[5], ph[6])
+            if memsize < length:
+                raise ToolError("elf_abi_malformed", "MIPS ABI-flags segment is smaller in memory than in the file")
+            add_record(offset, length)
+    legacy_fp64 = bool(flags & 0x200)
+    # EF_MIPS_FP64 describes the deprecated O32 FP64 calling convention;
+    # newer FP64/FP64A attributes deliberately do not require this bit.
+    if legacy_fp64 and (cls != 1 or flags & 0x20 or flags & 0xF000 not in (0, 0x1000)):
+        raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags require a compatible O32 header")
+    header_float = "hard" if legacy_fp64 else None
+    if not records:
+        return header_float
+    if any(record != records[0] for record in records[1:]):
+        raise ToolError("elf_abi_conflict", "MIPS section and segment ABI-flags records disagree")
+    version, level, revision, gpr, cpr1, cpr2, fp, _, _, _, _ = struct.unpack(end + "H6B4I", records[0])
+    if version != 0 or fp > 7 or gpr > 2 or any(width > 3 for width in (cpr1, cpr2)):
+        raise ToolError("elf_abi_unsupported", "MIPS ABI-flags record has an unsupported version or value")
+    # e_flags represents revisions 3/5 with the revision-2 code. Keep the
+    # full distinction when cross-checking rather than rejecting valid objects.
+    arch = {0: (1, (0,)), 1: (2, (0,)), 2: (3, (0,)), 3: (4, (0,)), 4: (5, (0,)),
+            5: (32, (1,)), 6: (64, (1,)), 7: (32, (2, 3, 5)), 8: (64, (2, 3, 5)),
+            9: (32, (6,)), 10: (64, (6,))}.get(flags >> 28)
+    if arch is None:
+        raise ToolError("elf_abi_unsupported", "MIPS ELF ISA flags are unsupported")
+    if level != arch[0] or revision not in arch[1]:
+        raise ToolError("elf_abi_conflict", "MIPS ABI-flags ISA disagrees with the ELF header")
+    if gpr == 1 and abi in ("n32", "n64", "o64", "eabi64"):
+        raise ToolError("elf_abi_conflict", "MIPS register width disagrees with the ELF ABI")
+    if fp > 3 and (gpr == 2 or abi not in (None, "o32") or flags & 0xF000 not in (0, 0x1000)):
+        raise ToolError("elf_abi_conflict", "MIPS FP32/FPXX/FP64 variants require the O32 ABI")
+    if legacy_fp64 and gpr == 2:
+        raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags conflict with 64-bit general registers")
+    measured = None if fp == 0 else "soft" if fp == 3 else "hard"
+    if header_float is not None and measured == "soft":
+        raise ToolError("elf_abi_conflict", "MIPS float ABI disagrees with the ELF header")
+    return measured or header_float
+
+
+def measure_image(path: Path, idm, *, internal_model_id=None, software_build=None):
+    """Return (digest, header, claims) measured from one bounded regular file.
+
+    This extracts ABI metadata; it neither loads the image nor qualifies a board.
+    Missing MIPS attributes stay unknown, even when no FPU opcode is apparent.
+    """
+    def inspect(fh, header, size, digest):
+        try:
+            image = idm.ImageRef(sha256=digest, internal_model_id=internal_model_id, software_build=software_build)
+            norm = idm.normalize_elf_header(header, image, idm.Source("local:elf-header", "elf_header"))
+        except idm.IdentityError as e:
+            raise ToolError("elf_header_rejected", f"image header rejected by identity.py ({e.code})")
+        claims = {c.field: c.value for c in norm.claims}
+        cls = header[4]
+        end = "<" if header[5] == 1 else ">"
+        fmt = end + ("HHIIIIIHHHHHH" if cls == 1 else "HHIQQQIHHHHHH")
+        fields = struct.unpack_from(fmt, header, 16)
+        floating = claims.get("arch.float_abi")
+        if fields[1] == 8:
+            floating = _mips_float_abi(fh, header, size, end, fields, claims.get("arch.abi"))
+        claims["arch.float_abi"] = floating
+        return claims
+
+    return _read_image(path, inspect)
 
 
 def build_record(args, rc):
     idm = rc._sibling("identity")
-    digest, header = digest_and_header(Path(args.image))
+    digest, _, claims = measure_image(Path(args.image), idm, internal_model_id=args.internal_model_id,
+                                      software_build=args.build)
     if args.expect_sha256 and args.expect_sha256.lower() != digest:
         raise ToolError("digest_mismatch", "the image's SHA-256 differs from --expect-sha256")
-    try:
-        image = idm.ImageRef(sha256=digest, internal_model_id=args.internal_model_id, software_build=args.build)
-        norm = idm.normalize_elf_header(header, image, idm.Source("local:elf-header", "elf_header"))
-    except idm.IdentityError as e:
-        raise ToolError("elf_header_rejected", f"image header rejected by identity.py ({e.code})")
-    claims = {c.field: c.value for c in norm.claims}
     for needed in ("arch.isa", "arch.endianness", "arch.word_bits"):
         if needed not in claims:
             raise ToolError("elf_header_incomplete", f"header does not state {needed}")
     if args.expect_isa and args.expect_isa != claims["arch.isa"]:
         raise ToolError("isa_mismatch", "the header's ISA differs from --expect-isa")
+    for attr, field in (("expect_abi", "arch.abi"), ("expect_float_abi", "arch.float_abi")):
+        expected = getattr(args, attr, None)
+        if expected is not None and expected != claims.get(field):
+            raise ToolError("abi_mismatch", f"measured {field} is unknown or differs from --{attr.replace('_', '-')}")
     line = args.firmware_line or ".".join(idm_build_line(idm, args.build))
     if args.join_model:
         join = {"model_number": args.join_model, "join_basis": args.join_basis}
@@ -96,7 +296,7 @@ def build_record(args, rc):
         "join": join,
         "firmware_lines": [line],
         "claim": {"machine": claims["arch.isa"], "elf_class": claims["arch.word_bits"], "endianness": claims["arch.endianness"],
-                  "abi": claims.get("arch.abi"), "float_abi": None, "atomic_widths": None},
+                  "abi": claims.get("arch.abi"), "float_abi": claims.get("arch.float_abi"), "atomic_widths": None},
         "image": {"name": args.image_name, "digest": "sha256:" + digest},
         "provenance": {"source": args.provenance_source, "basis": args.provenance_basis},
     }
@@ -134,6 +334,8 @@ def _parser():
     p.add_argument("--firmware-line", help="default: derived from --build")
     p.add_argument("--expect-sha256", help="refuse unless the image has exactly this SHA-256")
     p.add_argument("--expect-isa", choices=("mips", "powerpc", "arm", "aarch64", "x86", "x86_64", "riscv"), help="refuse unless the header says this")
+    p.add_argument("--expect-abi", help="refuse unless the ELF header states this ABI (e.g. o32 or n32)")
+    p.add_argument("--expect-float-abi", choices=("hard", "soft", "softfp"), help="refuse unless ELF metadata states this float ABI")
     p.add_argument("--join-model", help="ASSERT that this image belongs to this modelNumber (explicit operator attestation)")
     p.add_argument("--join-basis", choices=("image-verified", "owner-attested"), help="required with --join-model")
     p.add_argument("--revision", action="append", default=[], help="hardwareVersion(s) the join covers; required with --join-model")
@@ -172,6 +374,7 @@ def main(argv=None, stdout=None, stderr=None) -> int:
             raise ToolError(e.code, e.message, 5)
         c = rec["claim"]
         stdout.write(f"wrote 1 record: isa={c['machine']} class={c['elf_class']} endianness={c['endianness']} abi={c['abi']} "
+                     f"float_abi={c['float_abi']} "
                      f"digest=sha256:{rec['image']['digest'][7:23]}... join={rec['join']['model_number'] or 'unmapped'}\n")
         return 0
     except ToolError as e:

@@ -599,6 +599,67 @@ class TestElf(Base):
         got, _ = self.run_elf(machine=8, data=2, cls=1, flags=0x70000000)
         self.assertNotIn("arch.abi", got)
 
+    def test_elf_mips_explicit_abis_preserve_the_container_class(self):
+        """o64/EABI64 use ELF32; the ABI label does not change the ELF class."""
+        for data in (1, 2):
+            for flags, expected in ((0x1000, "o32"), (0x2000, "o64"),
+                                    (0x3000, "eabi32"), (0x4000, "eabi64")):
+                with self.subTest(data=data, flags=flags):
+                    got, _ = self.run_elf(machine=8, cls=1, data=data, flags=flags)
+                    self.assertEqual((got["arch.abi"], got["arch.word_bits"]), (expected, 32))
+                    self.assertNotIn("arch.float_abi", got)
+
+    def test_elf_mips_conflicting_flags_do_not_choose_an_abi(self):
+        for data in (1, 2):
+            for cls, flags in ((2, 0x20), (2, 0x1000), (2, 0x2000),
+                               (2, 0x3000), (2, 0x4000),
+                               (1, 0x1020), (1, 0x2020), (1, 0x3020),
+                               (1, 0x4020), (1, 0xF020)):
+                with self.subTest(data=data, cls=cls, flags=flags):
+                    self.assertCode(I.R_ELF_INCONSISTENT, self.run_elf,
+                                    machine=8, cls=cls, data=data, flags=flags)
+
+    def test_elf_unknown_mips_abi_bits_never_fall_back_to_n64(self):
+        for cls in (1, 2):
+            for flags in (0x5000, 0xF000):
+                got, _ = self.run_elf(machine=8, cls=cls, flags=flags)
+                self.assertEqual(got["arch.isa"], "mips")
+                self.assertNotIn("arch.abi", got)
+                self.assertNotIn("arch.float_abi", got)
+        got, _ = self.run_elf(machine=8, cls=2, flags=0)
+        self.assertEqual(got["arch.abi"], "n64")
+
+    def test_elf_arm_float_flags_only_describe_executables(self):
+        for data in (1, 2):
+            for etype in (2, 3):
+                for floating, expected in ((0x200, "soft"), (0x400, "hard")):
+                    got, _ = self.run_elf(machine=40, data=data, etype=etype,
+                                          flags=0x05000000 | floating)
+                    self.assertEqual(got["arch.float_abi"], expected)
+                self.assertCode(I.R_ELF_INCONSISTENT, self.run_elf, machine=40,
+                                data=data, etype=etype, flags=0x05000600)
+            for floating in (0, 0x200, 0x400, 0x600):
+                got, _ = self.run_elf(machine=40, data=data, etype=1,
+                                      flags=0x05000000 | floating)
+                self.assertEqual(got["arch.abi"], "eabi")
+                self.assertNotIn("arch.float_abi", got)
+
+    def test_elf_body_version_and_header_size_are_validated(self):
+        image_ref = image("header-shape", bind=False)
+        source = I.Source("unit-test-only/header-shape", "elf_header")
+        for cls in (1, 2):
+            for data in (1, 2):
+                end = "<" if data == 1 else ">"
+                original = elf(machine=8, cls=cls, data=data)
+                for field, offset, value in (("I", 20, 0), ("I", 20, 2),
+                                             ("H", 40 if cls == 1 else 52, 0),
+                                             ("H", 40 if cls == 1 else 52, 64 if cls == 1 else 52)):
+                    with self.subTest(cls=cls, data=data, offset=offset, value=value):
+                        malformed = bytearray(original)
+                        struct.pack_into(end + field, malformed, offset, value)
+                        self.assertCode(I.R_ELF_MALFORMED, I.normalize_elf_header,
+                                        malformed, image_ref, source)
+
     def test_elf_05_never_emits_soc(self):
         """E01-ELF-05 across every known machine/class/endianness combo, no arch.soc claim is ever produced."""
         for machine, cls in ((3, 1), (8, 1), (8, 2), (20, 1), (21, 2), (40, 1), (62, 2), (183, 2), (243, 1)):
