@@ -191,6 +191,40 @@ For a recording that also includes a source-reference channel, the
 an output was quiet while the source was active. Both tools retain counts
 of intervals where the recording could not resolve the measurement.
 
+## Render a local file through a speaker group
+
+On a Linux host with Python 3.11+ and a built `franken-speaker`, start one to
+eight localhost members at a common presentation time. The coordinator admits
+the file, provisions the processes, waits for per-member delivery and playout,
+and writes a standard 48 kHz stereo WAV for each member. For example:
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input crates/franken-codec/tests/vectors/vorbis_48000.ogg \
+  --members 3 --output-dir build/local-song-001
+```
+
+For a lossless excerpt from a 48 kHz stereo PCM16 recording, specify offsets
+in stereo frames. This example sends exactly four seconds starting one minute
+into the file:
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input recording.wav --wav-start-frame 2880000 --wav-frames 192000 \
+  --members 2 --output-dir build/local-pcm-001
+```
+
+Use a fresh output directory each time. The complete group appears under
+`audio/` with a session summary, frame count and sample hashes. Vorbis and
+tagged gapless MPEG-1 Layer III use one Rust decoder and its rate bridge. For
+WAV, the host reads the selected range directly, sends the original samples
+in authenticated N01 packets, and compares every capture with the source.
+Both paths use the speaker receiver's N04 playout decisions. Each prepared
+receiver supports a finite JSONL capture of 4 MiB, roughly ten seconds of
+stereo audio. The coordinator checks the exact size before playback.
+Captured samples represent the localhost software playout timeline.
+Physical audio and service sessions require separate qualification.
+
 ## Finite-source host process path
 
 The normal `franken-speaker` executable includes opt-in
