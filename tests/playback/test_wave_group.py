@@ -28,10 +28,47 @@ def report(key, peer, stream, epoch, consumed):
     return body + hmac.digest(key, b"FFWR-v1-auth" + body, "sha256")[:16]
 
 
+def finish_protected(rows, output, profile, peer, frames):
+    """Script driver channels and stop custody. This is a protocol fixture, not DSP."""
+    sys.path.insert(0, str(ROOT / "tests/source_runtime"))
+    import test_protected_oracle
+    done = test_protected_oracle.ProtectedOracleTests.completion()
+    channels = {"play1": 2, "play5": 5}[profile]
+    assert frames == 257  # The shared successful stop fixture has two submissions.
+    # Keep a separately recognizable tail. A final-block truncation or zero fill
+    # by the WAV exporter must be distinguishable from this captured history.
+    with open(output, "x", encoding="ascii") as capture:
+        for row in rows:
+            data = bytearray()
+            pairs = list(struct.iter_unpack(">hh", bytes.fromhex(row["pcm_be16_hex"])))
+            for i in range(256):
+                if i < len(pairs):
+                    left, right = pairs[i]
+                else:
+                    left, right = 1000 + i, -2000 - i
+                driver = (right, left) if channels == 2 else (right, left, 313, -317, 523)
+                data.extend(struct.pack(">" + "h" * channels, *driver))
+            capture.write(json.dumps({**row, "frames": 256, "channels": channels,
+                                      "pcm_be16_hex": data.hex()}) + "\n")
+    done.update(peer_id=peer, finish_permitted=True)
+    done["render"].update(board=profile, hardware_channels=channels)
+    if peer == 3:
+        failure = os.environ.get("FFW_TEST_PROTECTED_FAILURE")
+        if failure == "unacknowledged":
+            done["render"]["stop_acknowledged"] = False
+        if failure == "refused":
+            done["render"]["ingress"]["refused"] = 1
+    print(json.dumps(done), flush=True)
+
+
 def receive(args):
     mode, *flags = args
-    assert mode == "--source-loopback-receive"
+    assert mode in ("--source-loopback-receive", "--source-loopback-render")
     options = dict(zip(flags[::2], flags[1::2]))
+    profile = options.get("--board")
+    protected = mode == "--source-loopback-render"
+    assert protected == (profile in {"play1", "play5"})
+    boundary = {"boundary": "host-process/synthetic-board/retained-HAL-model"} if protected else {}
     peer = int(options["--peer-id"])
     stream = int(options["--stream-id"])
     epoch = int(options["--epoch"])
@@ -45,38 +82,49 @@ def receive(args):
         media.settimeout(8)
         ctrl.bind(("127.0.0.1", 0))
         event("ready", peer_id=peer, media="127.0.0.1:%d" % media.getsockname()[1],
-              control="127.0.0.1:%d" % ctrl.getsockname()[1])
+              control="127.0.0.1:%d" % ctrl.getsockname()[1], **boundary)
         cmd, control_endpoint, text_anchor, text_frames = input().split()
         assert cmd == "START"
         host, port = control_endpoint.rsplit(":", 1)
         assert host == "127.0.0.1"
         sender_control = (host, int(port))
         anchor, frames = int(text_anchor), int(text_frames)
+        if protected:
+            boundary["hardware_channels"] = {"play1": 2, "play5": 5}[profile]
         event("started", expected_frames=frames, anchor_ns=anchor,
-              uncertainty_ns=1_000_000, host_ns=time.time_ns())
+              uncertainty_ns=1_000_000, host_ns=time.time_ns(), **boundary)
         position = sequence = 0
+        rows = []
+        while position < frames:
+            packet, address = media.recvfrom(1200)
+            assert address[0] == "127.0.0.1"
+            status, block = decode(packet, key)
+            assert status == "ACCEPT", status
+            assert (block["stream_id"], block["epoch"], block["seq"],
+                    block["kind"], block["start_frame"]) == (stream, epoch, sequence, "media", position)
+            presentation = anchor + position * 10**9 // 48000
+            assert block["presentation_time_ns"] == presentation
+            payload = block["payload"]
+            length = min(256, frames - position)
+            assert len(payload) == length * 4
+            if poisoned and not sequence:
+                # Both trusted test receivers corrupt the same first sample after MAC validation.
+                payload = bytes([payload[0] ^ 1]) + payload[1:]
+            row = {"start_frame": position, "presentation_ns": presentation,
+                   "frames": length, "pcm_be16_hex": payload.hex()}
+            rows.append(row)
+            position += length
+            sequence += 1
+            ctrl.sendto(report(key, peer, stream, epoch, sequence), sender_control)
+        if protected:
+            # Unlike a prepared receiver, the renderer emits no capture_state
+            # before END; export and the final stop event both follow it.
+            assert input() == f"END {frames}"
+            finish_protected(rows, options["--output"], profile, peer, frames)
+            return
         with open(options["--output"], "x", encoding="ascii") as capture:
-            while position < frames:
-                packet, address = media.recvfrom(1200)
-                assert address[0] == "127.0.0.1"
-                status, block = decode(packet, key)
-                assert status == "ACCEPT", status
-                assert (block["stream_id"], block["epoch"], block["seq"],
-                        block["kind"], block["start_frame"]) == (stream, epoch, sequence, "media", position)
-                presentation = anchor + position * 10**9 // 48000
-                assert block["presentation_time_ns"] == presentation
-                payload = block["payload"]
-                length = min(256, frames - position)
-                assert len(payload) == length * 4
-                if poisoned and not sequence:
-                    # Both trusted test receivers corrupt the same first sample after MAC validation.
-                    payload = bytes([payload[0] ^ 1]) + payload[1:]
-                row = {"start_frame": position, "presentation_ns": presentation,
-                       "frames": length, "pcm_be16_hex": payload.hex()}
+            for row in rows:
                 capture.write(json.dumps(row, separators=(",", ":")) + "\n")
-                position += length
-                sequence += 1
-                ctrl.sendto(report(key, peer, stream, epoch, sequence), sender_control)
         common = dict(expected_frames=frames, captured_frames=position, real_blocks=sequence,
                       muted_blocks=0, concealed_blocks=0)
         event("capture_state", decided_blocks=sequence, first_non_real=None, **common)
@@ -104,11 +152,12 @@ class WaveGroupTests(unittest.TestCase):
             writer.writeframes(pcm)
         return pcm
 
-    def run_group(self, out, count, *options, poisoned=False):
+    def run_group(self, out, count, *options, poisoned=False, protected_failure=""):
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(self.receiver),
              "--input", str(self.source), "--members", str(count), "--output-dir", str(out), *options],
-            env={**os.environ, "FFW_TEST_WAVE_CORRUPT_CAPTURE": str(int(poisoned))},
+            env={**os.environ, "FFW_TEST_WAVE_CORRUPT_CAPTURE": str(int(poisoned)),
+                 "FFW_TEST_PROTECTED_FAILURE": protected_failure},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
 
     def test_excerpt_crosses_credit_window_at_partial_final_block(self):
@@ -129,6 +178,56 @@ class WaveGroupTests(unittest.TestCase):
             with wave.open(str(out / "audio" / member["file"]), "rb") as rendered:
                 self.assertEqual(rendered.getparams()[:4], (2, 2, 48000, length))
                 self.assertEqual(rendered.readframes(length), expected)
+
+    def test_prepared_and_scripted_driver_outputs_share_one_program(self):
+        original = self.make_program(257)
+        out = self.directory / "mixed"
+        cmd = self.run_group(out, 3, "--profiles", "prepared,play1,play5")
+        self.assertEqual(cmd.returncode, 0, cmd.stderr)
+        result = json.loads(cmd.stdout)
+        self.assertEqual(json.loads((out / "audio/session.json").read_text()), result)
+        pairs = list(struct.iter_unpack("<hh", original))
+        for i, profile in enumerate(("prepared", "play1", "play5"), 1):
+            name = f"member-{i}"
+            row = result["members"][name]
+            self.assertEqual(row["profile"], profile)
+            events = json.loads((out / f"{name}.events.json").read_text())
+            if profile == "prepared":
+                nch, count, expected = 2, 257, original
+                self.assertIn("capture_state", [e["event"] for e in events])
+            else:
+                self.assertEqual([e["event"] for e in events], ["ready", "started", "done"])
+                self.assertIs(events[-1]["render"]["stop_acknowledged"], True)
+                nch, count = (2 if profile == "play1" else 5), 512
+                self.assertEqual((row["source_frames"], row["padding_frames"]), (257, 255))
+                expected = bytearray()
+                # The scripted fixture deliberately routes R before L on both
+                # boards and synthesizes three distinct additional Play:5 lanes.
+                for j in range(count):
+                    left, right = pairs[j] if j < 257 else (1000 + j - 256, -2000 - j + 256)
+                    expected.extend(struct.pack("<hh", right, left))
+                    if profile == "play5":
+                        expected.extend(struct.pack("<hhh", 313, -317, 523))
+            with wave.open(str(out / "audio" / row["file"]), "rb") as rendered:
+                self.assertEqual(rendered.getparams()[:4], (nch, 2, 48000, count))
+                self.assertEqual(rendered.readframes(count), expected)
+            self.assertEqual(row["pcm_sha256"], hashlib.sha256(expected).hexdigest())
+
+    def test_failed_driver_stop_or_refused_ingress_blocks_mixed_group_publication(self):
+        self.make_program(257)
+        for fault, message in (("unacknowledged", "acknowledged stop"),
+                               ("refused", "input was rejected")):
+            with self.subTest(fault=fault):
+                out = self.directory / fault
+                cmd = self.run_group(out, 3, "--profiles", "prepared,play1,play5",
+                                     protected_failure=fault)
+                self.assertNotEqual(cmd.returncode, 0)
+                self.assertIn(message, cmd.stderr)
+                self.assertFalse((out / "audio").exists())
+                # All peers received END; refusal concerns final renderer evidence.
+                for peer in range(1, 4):
+                    logs = json.loads((out / f"member-{peer}.events.json").read_text())
+                    self.assertIs(logs[-1]["finish_permitted"], True)
 
     def test_matching_corruption_on_all_receivers_fails_source_comparison(self):
         self.make_program(259)

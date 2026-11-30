@@ -21,7 +21,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tests/source_runtime"))
 from run_group import good_receiver, require_peer_drained, sender_views
 from run_loopback import Children, loopback_address
-from pcm import export_capture, validate_horizon
+import protected
+from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, read_wave
 
@@ -57,16 +58,28 @@ def endpoint(value):
     return host, int(port)
 
 
-def provision_receivers(children, binary, members, run, key, options):
+def validate_session(frames, anchor, profiles):
+    if "prepared" in profiles.values():
+        validate_horizon(frames, anchor)
+    total = (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES * BLOCK_FRAMES
+    if not 1 <= frames <= MAX_FRAMES or anchor + total * 10**9 // RATE > 1 << 62:
+        raise ValueError("group timeline is outside the receiver limits")
+
+
+def provision_receivers(children, binary, profiles, run, key, options):
     peers, receivers, endpoints = {}, {}, set()
-    for member in members:
+    for member, profile in profiles.items():
+        mode = (["--source-loopback-receive"] if profile == "prepared" else
+                ["--source-loopback-render", "--board", profile])
         receiver = children.spawn(f"member-{member}", [
-            str(binary), "--source-loopback-receive", "--output", str(run / f"member-{member}.jsonl"),
+            str(binary), *mode, "--output", str(run / f"member-{member}.jsonl"),
             "--peer-id", str(member), *options])
         children.command(receiver, f"KEY {key.hex()}\n")
         ready = children.event(receiver, "ready")
         if type(ready.get("peer_id")) is not int or ready["peer_id"] != member:
             raise ValueError("invalid receiver identity")
+        if profile != "prepared" and ready.get("boundary") != protected.BOUNDARY:
+            raise ValueError(f"member {member} did not select the protected render path")
         media, control = (endpoint(ready.get(field)) for field in ("media", "control"))
         if media == control or media in endpoints or control in endpoints:
             raise ValueError("receiver endpoints alias")
@@ -76,13 +89,17 @@ def provision_receivers(children, binary, members, run, key, options):
     return peers, receivers
 
 
-def start_timeline(children, receivers, control, frames):
+def start_timeline(children, receivers, control, frames, profiles):
     anchor = time.time_ns() + 2_000_000_000
-    validate_horizon(frames, anchor)
+    validate_session(frames, anchor, profiles)
     for receiver in receivers.values():
         children.command(receiver, f"START {control[0]}:{control[1]} {anchor} {frames}\n")
-    for receiver in receivers.values():
+    for member, receiver in receivers.items():
         started = children.event(receiver, "started")
+        profile = profiles[member]
+        if profile != "prepared" and (started.get("boundary") != protected.BOUNDARY or
+                                      started.get("hardware_channels") != protected.BOARD_CHANNELS[profile]):
+            raise ValueError(f"member {member} admitted the wrong render geometry")
         if (started.get("expected_frames") != frames or started.get("anchor_ns") != anchor
                 or type(started.get("host_ns")) is not int or not 0 < started["host_ns"] < anchor
                 or type(started.get("uncertainty_ns")) is not int
@@ -91,7 +108,7 @@ def start_timeline(children, receivers, control, frames):
     return anchor
 
 
-def send_container(children, binary, source, info, receivers, peers, key, options):
+def send_container(children, binary, source, info, receivers, peers, key, options, profiles):
     routes = [f"{member}@{media[0]}:{media[1]}@{control[0]}:{control[1]}"
               for member, (media, control) in peers.items()]
     sender = children.spawn("sender", [str(binary), "--source-loopback-send", "--input", str(source),
@@ -101,7 +118,7 @@ def send_container(children, binary, source, info, receivers, peers, key, option
     control = endpoint(ready.get("control"))
     if ready.get("peer_ids") != list(peers) or any(control in pair for pair in peers.values()):
         raise ValueError("sender did not admit the provisioned group")
-    anchor = start_timeline(children, receivers, control, info.frames)
+    anchor = start_timeline(children, receivers, control, info.frames, profiles)
     children.command(sender, f"GO {anchor}\n")
     sent = children.event(sender, "done")
     children.completed(sender)
@@ -111,9 +128,12 @@ def send_container(children, binary, source, info, receivers, peers, key, option
     return anchor
 
 
-def finish_receivers(children, receivers, frames):
+def finish_receivers(children, receivers, frames, profiles):
     blocks = (frames + 255) // 256
     for member, receiver in receivers.items():
+        if profiles[member] != "prepared":
+            # The protected renderer releases its final capture only after END and HAL stop.
+            continue
         captured = children.event(receiver, "capture_state")
         expected = {"expected_frames": frames, "decided_blocks": blocks, "captured_frames": frames,
                     "real_blocks": blocks, "muted_blocks": 0, "concealed_blocks": 0}
@@ -122,15 +142,24 @@ def finish_receivers(children, receivers, frames):
     for receiver in receivers.values():
         children.command(receiver, f"END {frames}\n")
     for member, receiver in receivers.items():
+        if profiles[member] != "prepared":
+            done = children.event(receiver, "done")
+            children.completed(receiver)
+            protected.validate_done(done, peer=member, board=profiles[member], frames=frames)
+            continue
         final = good_receiver(children, receiver, member, frames)
         if final.get("finish_permitted") is not True or final.get("muted_blocks") != 0:
             raise ValueError(f"member {member} did not acknowledge the complete program")
 
 
 def play(binary: Path, source: Path, members: int, directory: Path, *,
-         wav_start_frame=None, wav_frames=None) -> dict:
+         wav_start_frame=None, wav_frames=None, profiles=None) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
+    selected = tuple(profiles) if profiles is not None else ("prepared",) * members
+    if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
+        raise ValueError("select one profile per member from prepared, play1, play5")
+    by_member = dict(enumerate(selected, 1))
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
@@ -150,17 +179,17 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
         info = inspect_source(owned)
         frames = info.frames
         details = {"codec": info.codec, "source_sha256": info.sha256}
-    validate_horizon(frames, time.time_ns() + 2_000_000_000)
+    validate_session(frames, time.time_ns() + 2_000_000_000, by_member)
     ids = tuple(range(1, members + 1))
     stream = secrets.randbelow(2**64 - 1) + 1
     key = secrets.token_bytes(32)
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with Children(directory, CHILD_TIMEOUT_MS / 1000 + 5) as children:
-        peers, receivers = provision_receivers(children, binary, ids, directory, key, options)
+        peers, receivers = provision_receivers(children, binary, by_member, directory, key, options)
         if wave_input:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.bind(("127.0.0.1", 0))
-                anchor = start_timeline(children, receivers, sock.getsockname(), frames)
+                anchor = start_timeline(children, receivers, sock.getsockname(), frames, by_member)
                 try:
                     details["transport"] = publish(sock, clip, peers, key=key, stream=stream,
                                                    epoch=1, anchor_ns=anchor)
@@ -170,8 +199,8 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
                         report.write("\n")
                     raise
         else:
-            anchor = send_container(children, binary, owned, info, receivers, peers, key, options)
-        finish_receivers(children, receivers, frames)
+            anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member)
+        finish_receivers(children, receivers, frames, by_member)
     if not wave_input:
         with owned.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != info.sha256:
@@ -181,16 +210,19 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
     # diagnostics and partial staging data but never publish a completed group.
     staged = directory / "preparing"
     staged.mkdir(mode=0o700)
-    outputs = {}
-    for member in ids:
+    outputs, prepared_hashes = {}, set()
+    for member, profile in by_member.items():
         name = f"member-{member}"
-        output = export_capture(directory / f"{name}.jsonl", staged / f"{name}.wav",
-                                frames=frames, anchor_ns=anchor)
-        outputs[name] = {"file": f"{name}.wav", **output}
-    hashes = {row["pcm_sha256"] for row in outputs.values()}
-    if wave_input and hashes != {clip.sha256}:
+        capture, wav = directory / f"{name}.jsonl", staged / f"{name}.wav"
+        if profile == "prepared":
+            output = export_capture(capture, wav, frames=frames, anchor_ns=anchor)
+            prepared_hashes.add(output["pcm_sha256"])
+        else:
+            output = protected.export_capture(capture, wav, frames=frames, anchor_ns=anchor, board=profile)
+        outputs[name] = {"file": f"{name}.wav", "profile": profile, **output}
+    if wave_input and prepared_hashes and prepared_hashes != {clip.sha256}:
         raise ValueError("receiver samples differ from the source PCM")
-    if len(hashes) != 1:
+    if len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
     result = {"schema": "ffw.host-group.v1", **details, "frames": frames, "anchor_ns": anchor, "members": outputs}
     with (staged / "session.json").open("x", encoding="utf-8") as out:
@@ -204,13 +236,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--input", required=True, type=Path)
-    parser.add_argument("--members", default=2, type=int)
+    parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
+    parser.add_argument("--profiles", help="one comma-separated profile per member: prepared, play1, play5")
     parser.add_argument("--output-dir", required=True, type=Path, help="new private run directory")
     parser.add_argument("--wav-start-frame", type=int, help="first stereo frame of a PCM WAV excerpt")
     parser.add_argument("--wav-frames", type=int, help="number of stereo frames in the WAV excerpt")
     args = parser.parse_args(argv)
     try:
-        result = play(args.binary, args.input, args.members, args.output_dir,
+        profiles = args.profiles.split(",") if args.profiles is not None else None
+        members = args.members if args.members is not None else (len(profiles) if profiles is not None else 2)
+        result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
                       wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)

@@ -225,6 +225,24 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
+A `harness` build can render the same program through several synthetic board
+profiles in one group. List profiles in member order. For example:
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input crates/franken-codec/tests/vectors/vorbis_48000.ogg \
+  --profiles prepared,play1,play5 --output-dir build/mixed-render-001
+```
+
+Member 1 exports the prepared stereo source. Members 2 and 3 export the two
+and five interleaved driver channels produced by the respective protected
+renderers. Their WAVs retain the final hardware block, including padding.
+The session summary records source and submitted frame counts. The group
+publishes its outputs after every protected renderer accounts for the full
+source and acknowledges HAL stop with all buffers released. The prepared
+capture cap applies whenever a group includes a `prepared` member. A group
+made entirely of protected renderers admits up to one million source frames.
+
 ## Finite-source host process path
 
 The normal `franken-speaker` executable includes opt-in
