@@ -323,7 +323,10 @@ installed image and its written settings schema. Changed packages must match
 the member's board profile, hardware revision, ISA, kernel profile and
 calibration schema, increase version, preserve or raise security version,
 and read the current settings without a backup. Members may have different
-ISAs and run different versions. Up to 32 members can be supplied.
+ISAs and run different versions. For a group of two or more, the current and
+candidate packages of every member must declare `synchronized_groups`, including
+members held at their current version. A standalone upgrade has no peer capability
+requirement. Up to 32 members can be supplied.
 
 The planner checks both directions of communication across the whole starting
 and final group. For each pair, if one candidate cannot communicate with the

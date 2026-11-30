@@ -50,6 +50,11 @@ def upgrade_order(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> list[in
         raise RolloutError("invalid_member_count")
     graph: TopologicalSorter[int] = TopologicalSorter()
     for member, (old, new) in enumerate(pairs, start=1):
+        if len(pairs) > 1:
+            if "synchronized_groups" not in old["features"]:
+                raise RolloutError("current_group_feature_missing", member)
+            if "synchronized_groups" not in new["features"]:
+                raise RolloutError("candidate_group_feature_missing", member)
         if old["manifest_sha256"] != new["manifest_sha256"]:
             _check_upgrade(member, old, new)
             graph.add(member)

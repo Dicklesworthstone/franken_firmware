@@ -143,6 +143,29 @@ class SignedPlan(unittest.TestCase):
         self.assertEqual(json.loads(result.stderr)["members"], [1])
         self.assertFalse(result.stdout)
 
+    def test_group_capability_is_required_even_for_wire_compatible_packages(self):
+        old, _ = self.bundle("old", 1, (1, 1, 2))
+        new, _ = self.bundle("new", 2, (2, 1, 2))
+        config = dict(configuration(), features=["protected_render"], version=3)
+        self.files.config.write_text(json.dumps(config), encoding="utf-8")
+        solo = str(self.files.root / "standalone")
+        self.files.create(solo, strict=False)
+        for member, reason in (
+            ((old, solo), "candidate_group_feature_missing"),
+            ((solo, solo), "current_group_feature_missing"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.files.cli(
+                    "plan-rollout", "--member", old, new, "--member", *member,
+                    "--trust-store", self.files.store,
+                )
+                self.assertEqual(result.returncode, 2)
+                refusal = json.loads(result.stderr)
+                self.assertEqual((refusal["reason"], refusal["members"]), (reason, [2]))
+                self.assertFalse(result.stdout)
+        standalone = package.plan_rollout([(old, solo)], str(self.files.store))
+        self.assertEqual(standalone["upgrade_order"], [1])
+
     def test_each_snapshot_once_and_trust_replacement_fails(self):
         old, _ = self.bundle("old", 1, (1, 1, 1))
         with patch.object(package, "verify_bundle", wraps=package.verify_bundle) as verify:
