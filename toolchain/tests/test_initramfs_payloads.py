@@ -1,4 +1,5 @@
 """Offline payload composition, checked against independent newc byte fixtures."""
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -214,8 +215,19 @@ class PayloadTests(unittest.TestCase):
         os.mkfifo(fifo)
         with self.assertRaises(ValueError):
             M.read_regular_file(fifo, 100)
-        with self.assertRaises(ValueError):
+        # With no reader, nonblocking open rejects before the descriptor check.
+        with self.assertRaises(OSError) as caught:
             M.build(self.init, fifo)
+        self.assertEqual(caught.exception.errno, errno.ENXIO)
+        # With a reader, open succeeds but the ordinary-file check still refuses
+        # the FIFO before writing a single byte.
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            with self.assertRaisesRegex(ValueError, "ordinary regular file"):
+                M.build(self.init, fifo)
+            self.assertEqual(os.read(reader, 1), b"")
+        finally:
+            os.close(reader)
         with self.assertRaises(OSError):
             M.build(self.init, link)
         self.assertEqual(self.speaker.read_bytes(), b"synthetic speaker")
