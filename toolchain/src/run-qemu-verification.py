@@ -20,6 +20,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -1065,6 +1066,49 @@ def admit_before_build(arch: str, cmd: list[str], env: dict[str, str], cwd: path
         refresh_exit_codes)
 
 
+class ArchiveReplayError(ValueError):
+    """A diagnostic safe to include in the public run receipt."""
+
+
+def stage_replay(arch: str, path: str, digest: str, speaker: bool, legacy_random: bool,
+                 target: pathlib.Path, results: pathlib.Path) -> dict[str, Any]:
+    """Retain the pinned boot image verbatim. Copy only the fixed-name binaries for host inspection."""
+    try:
+        image = mkinitramfs.read_regular_file(pathlib.Path(path), mkinitramfs.MAX_ARCHIVE_BYTES)
+    except (OSError, ValueError) as exc:
+        raise ArchiveReplayError(f"{arch}: archive unreadable or exceeds its size limit") from exc
+    if hashlib.sha256(image).hexdigest() != digest:
+        raise ArchiveReplayError(f"{arch}: archive sha256 mismatch")
+    try:
+        receipt = mkinitramfs.verify_initramfs_bytes(image, require_legacy_random=legacy_random)
+        entries = mkinitramfs.parse_cpio_bytes(mkinitramfs.decompress_archive(image))
+    except (ValueError, OSError, EOFError) as exc:
+        raise ArchiveReplayError(f"{arch}: invalid initramfs") from exc
+    files = {entry["name"]: entry for entry in entries}
+    triple = "mips-unknown-linux-musl" if arch == "mips" else "powerpc-unknown-linux-musl"
+    bindir = target / triple / "release"
+    bindir.mkdir(parents=True)
+    names = [("init", "ffw-hello-init")]
+    if speaker:
+        entry = files.get(SPEAKER_CPIO_NAME)
+        if (entry is None or entry["mode"] & ~0o777 != mkinitramfs.S_IFREG
+                or not entry["mode"] & 0o111):
+            raise ArchiveReplayError(f"{arch}: expected executable /franken-speaker")
+        names.append((SPEAKER_CPIO_NAME, SPEAKER_CPIO_NAME))
+        receipt["extra_files"] = {SPEAKER_CPIO_NAME: {
+            "mode": oct(entry["mode"]), "size": entry["filesize"], "sha256": entry["sha256"]}}
+    for member, filename in names:
+        binary = bindir / filename
+        binary.write_bytes(files[member]["data"])
+        if inspect_static_elf(binary, arch)["problems"]:
+            raise ArchiveReplayError(f"{arch}: /{member} failed the static target ELF check")
+    suffix = ".cpio.gz" if receipt["compressed_bytes"] is not None else ".cpio"
+    receipt["snapshot"] = f"initramfs-{arch}{suffix}"
+    with (results / receipt["snapshot"]).open("xb") as output:
+        output.write(image)
+    return receipt
+
+
 def run_verification(args: argparse.Namespace, results_dir: pathlib.Path) -> int:
     build_dir = mkinitramfs.resolve_default_build_dir(REPO_ROOT)
 
@@ -1157,7 +1201,10 @@ def run_verification(args: argparse.Namespace, results_dir: pathlib.Path) -> int
         bin_path = target_dir / cfg["triple"] / "release" / "ffw-hello-init"
         initrd_path = results_dir / f"initramfs-{arch}.cpio.gz"
         speaker_bytes = speaker_bins[arch].read_bytes() if speaker_bins is not None else None
-        if speaker_bytes is not None:
+        if getattr(args, "replay_receipts", None) is not None:
+            archive_receipts[arch] = args.replay_receipts[arch]
+            initrd_path = results_dir / archive_receipts[arch]["snapshot"]
+        elif speaker_bytes is not None:
             archive_receipts[arch] = mkinitramfs.build(
                 bin_path, initrd_path, extra_files=[(SPEAKER_CPIO_NAME, SPEAKER_MODE, speaker_bytes)])
         else:
@@ -1246,6 +1293,11 @@ def run_verification(args: argparse.Namespace, results_dir: pathlib.Path) -> int
                 ),
             }
         )
+        if getattr(args, "replay_receipts", None) is not None:
+            verification["input_archive_sha256"] = args.replay_inputs[arch][1]
+            verification["input_archive_snapshot"] = initrd_path.name
+            if speaker_facts is not None:
+                speaker_facts["path"] = "/franken-speaker"
         if speaker_bins is not None and speaker_facts is not None:
             verification["speaker"]["binary"] = speaker_facts
             verification["speaker"]["qualification_boundary"] = SPEAKER_BOUNDARY
@@ -1397,6 +1449,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results-dir", type=pathlib.Path, help="New output directory; existing directories are refused")
     parser.add_argument("--jobs", type=int, default=None, metavar="N",
                         help="append -j N to each cargo build command (RCH admits against a worker's slot count)")
+    replay = parser.add_argument_group("replay preassembled guest images")
+    for arch in SPEAKER_ARCHES:
+        replay.add_argument(f"--archive-{arch}", nargs=2, metavar=("FILE", "SHA256"),
+                            help="boot these exact initramfs bytes against the bootstrap serial contract")
+    replay.add_argument("--archive-speaker", action="store_true",
+                        help="require and judge the catalog from /franken-speaker inside both archives")
     speaker = parser.add_argument_group(
         "franken-speaker smoke",
         "Run the linked franken-speaker as a userspace process in each guest (see the franken-speaker smoke "
@@ -1427,6 +1485,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="only judge FILE (a `franken-speaker --catalog` stdout) against the catalog the Rust "
                              "source defines, print the verdict and exit; runs no guest")
     args = parser.parse_args(argv)
+    args.replay_inputs = None
+    if args.archive_mips or args.archive_ppc:
+        if not (args.archive_mips and args.archive_ppc):
+            parser.error("--archive-mips and --archive-ppc must both be supplied")
+        args.replay_inputs = {"mips": args.archive_mips, "ppc": args.archive_ppc}
+        for arch, (_, digest) in args.replay_inputs.items():
+            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                parser.error(f"--archive-{arch} needs a lowercase SHA-256")
+        if args.target_dir or args.speaker_mips or args.speaker_ppc or args.check_catalog:
+            parser.error("preassembled images supply their own executables")
+        if args.speaker_controls:
+            parser.error("--speaker-controls rebuilds modified images and requires loose binaries")
+        args.skip_build = True
+    elif args.archive_speaker:
+        parser.error("--archive-speaker requires both preassembled images")
     if not 0 < args.timeout <= 3600:
         parser.error("timeout must be positive, finite and no greater than 3600 seconds")
     if args.jobs is not None and not 1 <= args.jobs <= 256:
@@ -1452,6 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
             problems = inspect_static_elf(path, arch)["problems"]
             if problems:
                 parser.error(f"--speaker-{arch}: not a static ELF32 big-endian {arch} executable: {','.join(problems)}")
+    if args.speaker_binaries is not None or args.archive_speaker:
         if args.speaker_host_catalog is not None:
             if not args.speaker_host_catalog.is_file():
                 parser.error(f"--speaker-host-catalog: not a file: {args.speaker_host_catalog.name}")
@@ -1487,9 +1561,25 @@ def main(argv: list[str] | None = None) -> int:
     args.receipt = receipt
     receipt_path.write_text(json.dumps(receipt, sort_keys=True) + "\n")
     try:
-        return run_verification(args, results_dir)
+        if args.replay_inputs is None:
+            return run_verification(args, results_dir)
+        with tempfile.TemporaryDirectory(prefix="ffw-image-inspection-") as scratch:
+            args.target_dir = pathlib.Path(scratch)
+            args.replay_receipts = {}
+            for arch, (path, digest) in args.replay_inputs.items():
+                args.replay_receipts[arch] = stage_replay(
+                    arch, path, digest, args.archive_speaker, args.entropy_provider is not None,
+                    args.target_dir, results_dir)
+            if args.archive_speaker:
+                args.speaker_binaries = {
+                    "mips": args.target_dir / "mips-unknown-linux-musl/release" / SPEAKER_CPIO_NAME,
+                    "ppc": args.target_dir / "powerpc-unknown-linux-musl/release" / SPEAKER_CPIO_NAME,
+                }
+            return run_verification(args, results_dir)
     except (Exception, KeyboardInterrupt) as exc:
         receipt.update(status="FAIL", error_type=type(exc).__name__)
+        if isinstance(exc, ArchiveReplayError):
+            receipt["error"] = str(exc)
         receipt_path.write_text(json.dumps(receipt, sort_keys=True) + "\n")
         print(json.dumps(receipt), file=sys.stderr)
         return 130 if isinstance(exc, KeyboardInterrupt) else 1

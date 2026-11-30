@@ -100,3 +100,36 @@ python3 -m unittest discover -s toolchain/tests -p 'test_initramfs*.py'
 python3 -B scripts/test/test_support/test_newc_case.py
 python3 -B toolchain/src/mkinitramfs.py --self-test
 ```
+
+## Boot the exact assembled archives in the verification guests
+
+For an image containing the E07 PID-1 probe, the QEMU verification runner can
+boot a previously composed archive directly. Supply the SHA-256 of each whole
+archive from its trusted composition or release record. Set `FFW_BUILD_DIR`
+to the build directory containing the two guest kernels from the
+[bootstrap instructions](BUILDING.md#qemu-bootstrap). The compressed and raw
+`newc` formats from the composer are both supported.
+
+```bash
+python3 toolchain/src/run-qemu-verification.py \\
+  --archive-mips build/mips.cpio.gz "$MIPS_ARCHIVE_SHA256" \\
+  --archive-ppc build/powerpc.cpio.gz "$PPC_ARCHIVE_SHA256" \\
+  --archive-speaker --results-dir build/replay-001 --timeout 60
+```
+
+Use `--archive-speaker` when both images contain the speaker-smoke build of the
+probe and the matching executable at **/franken-speaker**. To exercise the P02
+startup contract, include `--speaker-platform` for probes built with that step.
+For plain bootstrap probes omit both flags. All modes require the existing PID-1
+serial success markers. Probe-only images and speaker-smoke images have different
+serial contracts.
+
+The runner checks both archive digests, required nodes and ELF identities before
+starting either guest. It snapshots each archive in the new results directory
+and passes those exact bytes to QEMU, including extra configuration and original
+compression metadata. The original build directories and loose executables can
+be absent. Each guest receipt records the expected archive digest, the boot image
+digest, the retained snapshot filename and the embedded PID-1 digest. These are
+generic Malta and g3beige boot checks. They do not measure Sonos driver or board
+behavior. The separate `--speaker-controls` runs deliberately rebuild altered
+images and use the loose-binary workflow.

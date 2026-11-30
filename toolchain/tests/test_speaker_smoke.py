@@ -582,6 +582,83 @@ class RunnerSpeakerTests(unittest.TestCase):
             mutate(captures)
         return captures
 
+    def replay_pair(self, *, ppc_machine=20, speaker_mode=M.S_IFREG | 0o755,
+                    with_speaker=True):
+        argv = []
+        images = {}
+        for arch, machine in (("mips", 8), ("ppc", ppc_machine)):
+            extras = [("etc/speaker/profile.json", M.S_IFREG | 0o600, b'{"fixture":true}', None)]
+            if with_speaker:
+                extras.append(("franken-speaker", speaker_mode, base.elf32(machine) + b"speaker", None))
+            image = M.build_cpio_bytes(base.elf32(machine), extra_entries=extras)
+            if arch == "mips":
+                image = gzip.compress(image, mtime=1234)  # different envelope than the deterministic builder
+            path = self.root / (arch + ".image")
+            path.write_bytes(image)
+            images[arch] = image
+            argv.extend((f"--archive-{arch}", str(path), hashlib.sha256(image).hexdigest()))
+        return argv, images
+
+    def test_replay_boots_exact_images_and_judges_embedded_speakers(self):
+        argv, images = self.replay_pair(speaker_mode=M.S_IFREG | 0o750)
+        captures = iter(self.sequence(controls=False))
+        def capture(cmd, env, timeout):
+            arch = "mips" if cmd[0].endswith("boot-mips.sh") else "ppc"
+            self.assertEqual(Path(env["FFW_INITRAMFS"]).read_bytes(), images[arch])
+            return next(captures)
+
+        with patch.object(M, "build", side_effect=AssertionError("release image was repacked")), \
+             patch.object(VERIFIER, "admit_before_build", side_effect=AssertionError("unexpected build")):
+            status, receipt = self.run_main(capture, [*argv, "--archive-speaker"], explicit_target=False,
+                                            build=False)
+        self.assertEqual((status, receipt["status"]), (0, "PASS"))
+        for arch, image in images.items():
+            guest = receipt["guests"][arch]
+            self.assertEqual(guest["input_archive_sha256"], hashlib.sha256(image).hexdigest())
+            self.assertEqual(guest["input_archive_sha256"], guest["initramfs_sha256"])
+            self.assertEqual((self.output / guest["input_archive_snapshot"]).read_bytes(), image)
+            self.assertEqual(guest["speaker"]["binary"]["archive_entry"]["mode"], oct(M.S_IFREG | 0o750))
+            self.assertFalse(guest["build_manifest"]["sources_bound_to_binary"])
+            self.assertEqual(guest["binary_sha256"], guest["booted_init_sha256"])
+
+    def test_replay_probe_only_checks_both_without_speaker(self):
+        argv, _ = self.replay_pair(with_speaker=False)
+        captures = [self.capture(base.POSITIVE), self.capture(base.ppc_transcript(base.POSITIVE))]
+        status, receipt = self.run_main(captures, argv, explicit_target=False, build=True)
+        self.assertEqual((status, receipt["status"]), (0, "PASS"))
+        self.assertNotIn("build_admission", receipt)
+        self.assertNotIn("speaker_smoke", receipt)
+        for arch in ("mips", "ppc"):
+            self.assertEqual(receipt["guests"][arch]["build_manifest"]["command"], None)
+
+    def test_replay_refuses_bad_second_image_before_first_guest(self):
+        for fault, expected in (
+            ("digest", "sha256 mismatch"), ("init", "static target ELF check"),
+            ("mode", "expected executable"), ("missing", "expected executable"),
+            ("archive", "invalid initramfs"),
+        ):
+            with self.subTest(fault=fault):
+                argv, _ = self.replay_pair(ppc_machine=8 if fault == "init" else 20,
+                                           speaker_mode=M.S_IFREG | 0o755, with_speaker=True)
+                if fault in ("mode", "missing"):
+                    extras = [] if fault == "missing" else [
+                        ("franken-speaker", M.S_IFREG | 0o644, base.elf32(20), None)]
+                    data = M.build_cpio_bytes(base.elf32(20), extra_entries=extras)
+                elif fault == "archive":
+                    data = b"not an archive"
+                else:
+                    data = None
+                if data is not None:
+                    Path(argv[-2]).write_bytes(data)
+                    argv[-1] = hashlib.sha256(data).hexdigest()
+                elif fault == "digest":
+                    argv[-1] = "f" * 64
+                status, receipt = self.run_main([], [*argv, "--archive-speaker"], explicit_target=False)
+                self.assertEqual((status, receipt["status"]), (1, "FAIL"))
+                self.assertIn("ppc: ", receipt["error"])
+                self.assertIn(expected, receipt["error"])
+                self.assertNotIn("guests", receipt)
+
     # -- the run ----------------------------------------------------------------------------------------------------
 
     def test_a_clean_run_with_controls_passes_and_records_everything(self):
