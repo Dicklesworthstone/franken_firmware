@@ -8,8 +8,9 @@
 
 What it measures, from the image bytes: the SHA-256, and ISA / endianness / word size (and the ABI
 only where the ELF header states it) through ``identity.normalize_elf_header``. Explicit ARM
-executable float flags and MIPS ABI-flags sections/segments supply the floating-point ABI.
-An absent or unspecified float ABI stays unknown. It never infers a SoC or a PowerPC ABI.
+executable float flags, MIPS ABI-flags sections/segments and GNU file attributes for MIPS or
+PowerPC supply the floating-point ABI. An absent or unspecified float ABI stays unknown.
+It never infers a SoC or a PowerPC ABI.
 
 What it will NOT do: decide which product an image belongs to.  The ``modelNumber`` join is an
 explicit operator assertion (``--join-model`` with ``--join-basis image-verified|owner-attested`` and
@@ -39,6 +40,9 @@ MAX_MIPS_ABI_RECORDS = 16
 MIPS_ABIFLAGS_SIZE = 24
 SHT_MIPS_ABIFLAGS = 0x7000002A
 PT_MIPS_ABIFLAGS = 0x70000003
+SHT_GNU_ATTRIBUTES = 0x6FFFFFF5
+MAX_GNU_ATTRIBUTE_SECTIONS = 16
+MAX_GNU_ATTRIBUTE_BYTES = 64 * 1024
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}$")
 
 
@@ -172,15 +176,66 @@ def _elf_tables(fh, header, size, end, fields):
     return sections, programs, shfmt, phfmt
 
 
-def _mips_float_abi(fh, header, size, end, fields, abi):
-    """Read v0 ABI flags by section/segment type, without trusting section names.
+def _attribute_parser():
+    """Load the bounded object-attributes reader only when the image needs it."""
+    path = Path(__file__).resolve().with_name("elf_attributes.py")
+    if not path.is_file():
+        raise ToolError("shared_module_missing", "elf_attributes.py is required beside this tool")
+    spec = importlib.util.spec_from_file_location("ffw_image_elf_attributes", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["ffw_image_elf_attributes"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _gnu_float_abi(fh, header, size, end, fields, tables):
+    """Read typed GNU sections individually; one span cannot borrow from another."""
+    sections, programs, shfmt, _ = tables
+    shsize = struct.calcsize(shfmt)
+    phoff, shoff, ehsize = fields[4], fields[5], fields[7]
+    parser, floating, raw_tag = None, None, None
+    count = total = 0
+    for off in range(shsize, len(sections), shsize):
+        sh = struct.unpack_from(shfmt, sections, off)
+        if sh[1] != SHT_GNU_ATTRIBUTES:
+            continue
+        count += 1
+        offset, length = sh[4:6]
+        total += length
+        if count > MAX_GNU_ATTRIBUTE_SECTIONS or total > MAX_GNU_ATTRIBUTE_BYTES:
+            raise ToolError("elf_attribute_too_large", "GNU attribute sections exceed the metadata budget")
+        if sh[2] & 0x800 or sh[9] != 0:
+            raise ToolError("elf_attribute_unsupported", "GNU attribute section has unsupported encoding")
+        if offset < ehsize or any(
+            table and max(offset, start) < min(offset + length, start + len(table))
+            for start, table in ((phoff, programs), (shoff, sections))
+        ):
+            raise ToolError("elf_attribute_malformed", "GNU attributes overlap an ELF header or metadata table")
+        data = _read_at(fh, size, offset, length)
+        if parser is None:
+            parser = _attribute_parser()
+        try:
+            value, tag = parser.gnu_float_abi(data, "little" if end == "<" else "big", fields[1])
+        except parser.ElfAttributeError as error:
+            raise ToolError(error.code, error.message) from None
+        if tag is not None:
+            if raw_tag is not None and tag != raw_tag:
+                raise ToolError("elf_attribute_conflict", "GNU floating-point declarations disagree across sections")
+            floating, raw_tag = value, tag
+    return floating, raw_tag
+
+
+def _mips_float_abi(fh, header, size, end, fields, abi, gnu_fp=None, tables=None):
+    """Reconcile explicit GNU FP tags with typed MIPS v0 ABI-flags metadata.
 
     Layout and numeric tags: Linux arch/mips/include/asm/elf.h and LLVM
     llvm/include/llvm/Object/ELFTypes.h (Elf_Mips_ABIFlags). The u8 fp_abi
     follows the u16 version and five u8 fields: it is byte 7, not byte 8.
     https://sourceware.org/binutils/docs/as/MIPS-FP-ABI-Variants.html
     """
-    sections, programs, shfmt, phfmt = _elf_tables(fh, header, size, end, fields)
+    if tables is None:
+        tables = _elf_tables(fh, header, size, end, fields)
+    sections, programs, shfmt, phfmt = tables
     cls, flags, ehsize = header[4], fields[6], fields[7]
     phoff, shoff = fields[4:6]
     shsize, phsize = struct.calcsize(shfmt), struct.calcsize(phfmt)
@@ -217,26 +272,31 @@ def _mips_float_abi(fh, header, size, end, fields, abi):
     if legacy_fp64 and (cls != 1 or flags & 0x20 or flags & 0xF000 not in (0, 0x1000)):
         raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags require a compatible O32 header")
     header_float = "hard" if legacy_fp64 else None
-    if not records:
-        return header_float
-    if any(record != records[0] for record in records[1:]):
-        raise ToolError("elf_abi_conflict", "MIPS section and segment ABI-flags records disagree")
-    version, level, revision, gpr, cpr1, cpr2, fp, _, _, _, _ = struct.unpack(end + "H6B4I", records[0])
-    if version != 0 or fp > 7 or gpr > 2 or any(width > 3 for width in (cpr1, cpr2)):
-        raise ToolError("elf_abi_unsupported", "MIPS ABI-flags record has an unsupported version or value")
-    # e_flags represents revisions 3/5 with the revision-2 code. Keep the
-    # full distinction when cross-checking rather than rejecting valid objects.
-    arch = {0: (1, (0,)), 1: (2, (0,)), 2: (3, (0,)), 3: (4, (0,)), 4: (5, (0,)),
-            5: (32, (1,)), 6: (64, (1,)), 7: (32, (2, 3, 5)), 8: (64, (2, 3, 5)),
-            9: (32, (6,)), 10: (64, (6,))}.get(flags >> 28)
-    if arch is None:
-        raise ToolError("elf_abi_unsupported", "MIPS ELF ISA flags are unsupported")
-    if level != arch[0] or revision not in arch[1]:
-        raise ToolError("elf_abi_conflict", "MIPS ABI-flags ISA disagrees with the ELF header")
+    fp = gpr = 0
+    if records:
+        if any(record != records[0] for record in records[1:]):
+            raise ToolError("elf_abi_conflict", "MIPS section and segment ABI-flags records disagree")
+        version, level, revision, gpr, cpr1, cpr2, fp, _, _, _, _ = struct.unpack(end + "H6B4I", records[0])
+        if version != 0 or fp > 7 or gpr > 2 or any(width > 3 for width in (cpr1, cpr2)):
+            raise ToolError("elf_abi_unsupported", "MIPS ABI-flags record has an unsupported version or value")
+        # e_flags represents revisions 3/5 with the revision-2 code. Keep the
+        # full distinction when cross-checking rather than rejecting valid objects.
+        arch = {0: (1, (0,)), 1: (2, (0,)), 2: (3, (0,)), 3: (4, (0,)), 4: (5, (0,)),
+                5: (32, (1,)), 6: (64, (1,)), 7: (32, (2, 3, 5)), 8: (64, (2, 3, 5)),
+                9: (32, (6,)), 10: (64, (6,))}.get(flags >> 28)
+        if arch is None:
+            raise ToolError("elf_abi_unsupported", "MIPS ELF ISA flags are unsupported")
+        if level != arch[0] or revision not in arch[1]:
+            raise ToolError("elf_abi_conflict", "MIPS ABI-flags ISA disagrees with the ELF header")
+    if fp and gnu_fp and fp != gnu_fp:
+        # Different nonzero FP variants can both say "hard" but still use
+        # incompatible register conventions. Compare the explicit numeric tags.
+        raise ToolError("elf_abi_conflict", "GNU and MIPS ABI-flags floating-point declarations disagree")
+    fp = fp or gnu_fp or 0
     if gpr == 1 and abi in ("n32", "n64", "o64", "eabi64"):
         raise ToolError("elf_abi_conflict", "MIPS register width disagrees with the ELF ABI")
     if fp > 3 and (gpr == 2 or abi not in (None, "o32") or flags & 0xF000 not in (0, 0x1000)):
-        raise ToolError("elf_abi_conflict", "MIPS FP32/FPXX/FP64 variants require the O32 ABI")
+        raise ToolError("elf_abi_conflict", "MIPS extended float ABI variants require the O32 ABI")
     if legacy_fp64 and gpr == 2:
         raise ToolError("elf_abi_conflict", "legacy MIPS FP64 flags conflict with 64-bit general registers")
     measured = None if fp == 0 else "soft" if fp == 3 else "hard"
@@ -263,8 +323,14 @@ def measure_image(path: Path, idm, *, internal_model_id=None, software_build=Non
         fmt = end + ("HHIIIIIHHHHHH" if cls == 1 else "HHIQQQIHHHHHH")
         fields = struct.unpack_from(fmt, header, 16)
         floating = claims.get("arch.float_abi")
-        if fields[1] == 8:
-            floating = _mips_float_abi(fh, header, size, end, fields, claims.get("arch.abi"))
+        if fields[1] in (8, 20, 21):
+            tables = _elf_tables(fh, header, size, end, fields)
+            gnu_float, gnu_tag = _gnu_float_abi(fh, header, size, end, fields, tables)
+            if fields[1] == 8:
+                floating = _mips_float_abi(
+                    fh, header, size, end, fields, claims.get("arch.abi"), gnu_tag, tables)
+            else:
+                floating = gnu_float
         claims["arch.float_abi"] = floating
         return claims
 

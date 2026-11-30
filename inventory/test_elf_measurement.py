@@ -708,5 +708,271 @@ class RegistryIntegrationCases(FixtureCase):
         self.assertIsNone(claims["arch.float_abi"])
 
 
+# GNU Object Attributes use an independent OAv1 envelope. These fixtures do
+# not import the production attribute parser or its constants.
+SHT_GNU_ATTRIBUTES = 0x6FFFFFF5
+
+
+def unsigned_leb(value):
+    encoded = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        encoded.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(encoded)
+
+
+def gnu_attribute_section(fp=None, *, endian="big", vendor=b"gnu", scope=1, payload=None):
+    if payload is None:
+        payload = b"" if fp is None else unsigned_leb(4) + unsigned_leb(fp)
+    scope_tag = unsigned_leb(scope)
+    subsection = scope_tag + (len(scope_tag) + 4 + len(payload)).to_bytes(4, endian) + payload
+    span = 4 + len(vendor) + 1 + len(subsection)
+    return b"A" + span.to_bytes(4, endian) + vendor + b"\0" + subsection
+
+
+def padded_gnu_section(size, *, fp=3, endian="big"):
+    """Fill an exact bounded size using an opaque, unknown vendor span."""
+    section = gnu_attribute_section(fp, endian=endian)
+    name = b"opaque\0"
+    padding = size - len(section) - 4 - len(name)
+    if padding < 0:
+        raise ValueError("fixture size is too small")
+    return section + (4 + len(name) + padding).to_bytes(4, endian) + name + bytes(padding)
+
+
+class GNUAttributeCases(FixtureCase):
+    def test_gnu_only_mips_metadata_in_both_classes_and_byte_orders(self):
+        for bits in (32, 64):
+            for endian in ("big", "little"):
+                for fp, expected in ((1, "hard"), (3, "soft")):
+                    with self.subTest(bits=bits, endian=endian, fp=fp):
+                        raw, _ = elf_image(
+                            bits=bits, endian=endian, kind=3, names=True,
+                            sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(fp, endian=endian))],
+                        )
+                        claims = self.measure(raw)
+                        self.assertEqual(claims["arch.float_abi"], expected)
+                        self.assertEqual(claims["arch.word_bits"], bits)
+                        self.assertEqual(claims["arch.endianness"], endian)
+                        self.assertEqual(claims["arch.abi"], "o32" if bits == 32 else "n64")
+
+    def test_powerpc_float_field_is_separate_from_long_double_and_abi(self):
+        for machine, bits in ((20, 32), (21, 64)):
+            for endian in ("big", "little"):
+                for tag, expected in ((0, None), (2, "soft"), (13, "hard"), (12, None)):
+                    with self.subTest(machine=machine, endian=endian, tag=tag):
+                        raw, _ = elf_image(
+                            machine=machine, bits=bits, endian=endian,
+                            sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(tag, endian=endian))],
+                        )
+                        claims = self.measure(raw)
+                        self.assertEqual(claims["arch.isa"], "powerpc")
+                        self.assertEqual(claims["arch.float_abi"], expected)
+                        self.assertIsNone(claims.get("arch.abi"))
+                        self.assertNotIn("arch.soc", claims)
+
+    def test_unknown_vendors_and_nonfile_scopes_leave_float_unknown(self):
+        candidates = (
+            gnu_attribute_section(3, vendor=b"another-vendor"),
+            gnu_attribute_section(scope=2, payload=b"\x01\0\x04\x03"),
+            gnu_attribute_section(scope=3, payload=b"\x01\0\x04\x03"),
+            gnu_attribute_section(scope=99, payload=b"\xff"),
+            gnu_attribute_section(0),
+            gnu_attribute_section(),
+        )
+        for index, section in enumerate(candidates):
+            with self.subTest(case=index):
+                raw, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, section)])
+                self.assertIsNone(self.measure(raw)["arch.float_abi"])
+
+    def test_gnu_payload_is_used_by_section_type_not_by_byte_pattern_or_name(self):
+        payload = gnu_attribute_section(3)
+        # The existing fixture writer names both of these '.MIPS.abiflags';
+        # the GNU section must still be read, and the PROGBITS decoy ignored.
+        typed, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, payload)], names=True)
+        decoy, _ = elf_image(sections=[(1, payload)], names=True)
+        self.assertEqual(self.measure(typed)["arch.float_abi"], "soft")
+        self.assertIsNone(self.measure(decoy)["arch.float_abi"])
+
+    def test_gnu_and_mips_segment_information_agrees_or_fills_an_unspecified_tag(self):
+        for mips, gnu, expected in ((3, 3, "soft"), (0, 3, "soft"), (3, 0, "soft"),
+                                    (6, 6, "hard"), (0, 0, None)):
+            with self.subTest(mips=mips, gnu=gnu):
+                raw, _ = elf_image(
+                    sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(gnu))],
+                    segments=[(PT_MIPS_ABIFLAGS, abi_record(fp=mips))],
+                )
+                self.assertEqual(self.measure(raw)["arch.float_abi"], expected)
+
+    def test_different_hard_float_variants_are_still_source_conflicts(self):
+        for mips, gnu in ((1, 6), (6, 1), (1, 3), (3, 1)):
+            with self.subTest(mips=mips, gnu=gnu):
+                raw, _ = elf_image(sections=[
+                    (SHT_MIPS_ABIFLAGS, abi_record(fp=mips)),
+                    (SHT_GNU_ATTRIBUTES, gnu_attribute_section(gnu)),
+                ])
+                self.refuses("elf_abi_conflict", raw)
+
+    def test_gnu_only_mips_evidence_cannot_bypass_header_or_abi_constraints(self):
+        good, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(6))])
+        self.assertEqual(self.measure(good)["arch.float_abi"], "hard")
+        for bits, flags in ((32, 0x80000020), (64, 0x80000000), (32, 0x70003000)):
+            with self.subTest(bits=bits, flags=hex(flags)):
+                bad, _ = elf_image(
+                    bits=bits, flags=flags,
+                    sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(6))],
+                )
+                self.refuses("elf_abi_conflict", bad)
+        bad, _ = elf_image(
+            flags=MIPS32R2_O32 | 0x200,
+            sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(3))],
+        )
+        self.refuses("elf_abi_conflict", bad)
+        unspecified, _ = elf_image(
+            flags=MIPS32R2_O32 | 0x200,
+            sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(0))],
+        )
+        self.assertEqual(self.measure(unspecified)["arch.float_abi"], "hard")
+        # Historical EF_MIPS_FP64 is a coarse declaration, unlike the two
+        # explicit numeric tags, which must agree with each other.
+        legacy_hard, _ = elf_image(flags=MIPS32R2_O32 | 0x200, sections=[
+            (SHT_MIPS_ABIFLAGS, abi_record(fp=6)),
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(6)),
+        ])
+        self.assertEqual(self.measure(legacy_hard)["arch.float_abi"], "hard")
+        wrong_width, _ = elf_image(flags=0x80000020, sections=[
+            (SHT_MIPS_ABIFLAGS, abi_record(fp=0, isa=64, gpr=1)),
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(3)),
+        ])
+        self.refuses("elf_abi_conflict", wrong_width)
+
+    def test_separate_gnu_sections_must_agree_even_for_zero_or_equal_coarse_names(self):
+        matching, _ = elf_image(sections=[
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(3)),
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(3)),
+        ])
+        self.assertEqual(self.measure(matching)["arch.float_abi"], "soft")
+        for machine, first, second in ((8, 0, 3), (8, 1, 6), (20, 1, 13)):
+            with self.subTest(machine=machine, first=first, second=second):
+                raw, _ = elf_image(machine=machine, sections=[
+                    (SHT_GNU_ATTRIBUTES, gnu_attribute_section(first)),
+                    (SHT_GNU_ATTRIBUTES, gnu_attribute_section(second)),
+                ])
+                self.refuses("elf_attribute_conflict", raw)
+
+    def test_gnu_section_count_and_aggregate_byte_limits_have_positive_controls(self):
+        entry = (SHT_GNU_ATTRIBUTES, gnu_attribute_section(3))
+        self.assertEqual(self.measure(elf_image(sections=[entry] * 16)[0])["arch.float_abi"], "soft")
+        self.refuses("elf_attribute_too_large", elf_image(sections=[entry] * 17)[0])
+        permitted = [
+            (SHT_GNU_ATTRIBUTES, padded_gnu_section(32768)),
+            (SHT_GNU_ATTRIBUTES, padded_gnu_section(32768)),
+        ]
+        self.assertEqual(self.measure(elf_image(sections=permitted)[0])["arch.float_abi"], "soft")
+        excessive = [permitted[0], (SHT_GNU_ATTRIBUTES, padded_gnu_section(32769))]
+        self.refuses("elf_attribute_too_large", elf_image(sections=excessive)[0])
+
+    def test_gnu_metadata_extents_cannot_alias_headers_or_tables(self):
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                raw, layout = elf_image(
+                    bits=bits, sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(3))],
+                )
+                self.assertEqual(self.measure(raw)["arch.float_abi"], "soft")
+                sh = layout["section_headers"][1]
+                offset_at = sh + (16 if bits == 32 else 24)
+                for offset, code in ((0, "elf_attribute_malformed"),
+                                     (layout["shoff"], "elf_attribute_malformed"),
+                                     (len(raw) + 1, "elf_layout_rejected")):
+                    with self.subTest(offset=offset):
+                        self.refuses(code, replace_number(raw, layout, offset_at, offset, bits // 8))
+
+    def test_compressed_or_fixed_entry_gnu_sections_are_not_raw_attributes(self):
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                raw, layout = elf_image(
+                    bits=bits, sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(3))],
+                )
+                sh = layout["section_headers"][1]
+                compressed = replace_number(raw, layout, sh + 8, 0x800, bits // 8)
+                entries = replace_number(raw, layout, sh + (36 if bits == 32 else 56), 1, bits // 8)
+                self.refuses("elf_attribute_unsupported", compressed)
+                self.refuses("elf_attribute_unsupported", entries)
+
+    def test_truncated_attributes_cannot_borrow_from_the_next_section(self):
+        good = gnu_attribute_section(3)
+        valid, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, good), (1, b"\x03")])
+        self.assertEqual(self.measure(valid)["arch.float_abi"], "soft")
+        bad, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, good[:-1]), (1, b"\x03")])
+        self.refuses("elf_attribute_malformed", bad)
+        status, stdout, err, out = RegistryIntegrationCases.run_tool(self, bad)
+        self.assertEqual(status, 2, err)
+        self.assertEqual(stdout, "")
+        self.assertIn("error[elf_attribute_malformed]", err)
+        self.assertFalse(out.exists())
+
+    def test_gnu_only_mips_cli_export_binds_float_to_the_complete_image_digest(self):
+        raw, _ = elf_image(sections=[(SHT_GNU_ATTRIBUTES, gnu_attribute_section(3))])
+        status, _, err, out = RegistryIntegrationCases.run_tool(
+            self, raw, "--expect-abi", "o32", "--expect-float-abi", "soft",
+        )
+        self.assertEqual(status, 0, err)
+        record = json.loads(out.read_text(encoding="ascii"))["records"][0]
+        self.assertEqual(record["claim"]["float_abi"], "soft")
+        self.assertEqual(record["image"]["digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
+        self.assertIsNone(record["claim"]["atomic_widths"])
+
+    def test_powerpc_gnu_float_reaches_reconcile_without_a_fabricated_abi(self):
+        raw, _ = elf_image(machine=20, sections=[
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(2)),
+        ])
+        status, _, err, registry = RegistryIntegrationCases.run_tool(
+            self, raw, "--join-model", "S5", "--join-basis", "owner-attested",
+            "--revision", "1.2.3.4-5.6", "--expect-float-abi", "soft",
+        )
+        self.assertEqual(status, 0, err)
+        capture = self.directory / "ppc-capture.json"
+        capture.write_text(json.dumps({"devices": [{"fields": {
+            "serialNum": "00-00-5E-00-53-06:1", "modelNumber": "S5", "modelName": "Sonos Play:5",
+            "hardwareVersion": "1.2.3.4-5.6", "softwareVersion": "57.23-74170", "swGen": "1",
+            "memory": "32", "flash": "32", "seriesid": "P100", "variant": "0",
+        }}]}), encoding="ascii")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        status = rc.main(
+            ["--input", str(capture), "--evidence", str(registry), "--nominal-unit", "MB"],
+            stdout=stdout, stderr=stderr,
+        )
+        self.assertEqual(status, 3, stderr.getvalue())
+        profile = json.loads(stdout.getvalue())["profiles"][0]
+        self.assertEqual(profile["target"]["float_abi"], "soft")
+        self.assertIsNone(profile["target"]["abi"])
+        self.assertIsNone(profile["target"]["atomic_widths"])
+        self.assertEqual(profile["target"]["images"], [{
+            "name": "fixture", "digest": hashlib.sha256(raw).hexdigest(), "digest_algorithm": "sha256",
+        }])
+        codes = {reason["code"] for reason in profile["reason_codes"]}
+        self.assertIn("abi_not_recorded", codes)
+        self.assertNotIn("float_abi_not_recorded", codes)
+        self.assertFalse(profile["activation_eligible"])
+
+    def test_long_double_only_powerpc_attributes_do_not_imply_a_float_abi(self):
+        raw, _ = elf_image(machine=20, sections=[
+            (SHT_GNU_ATTRIBUTES, gnu_attribute_section(12)),
+        ])
+        status, _, err, out = RegistryIntegrationCases.run_tool(self, raw)
+        self.assertEqual(status, 0, err)
+        record = json.loads(out.read_text(encoding="ascii"))["records"][0]
+        self.assertIsNone(record["claim"]["float_abi"])
+        self.assertIsNone(record["claim"]["abi"])
+        status, _, err, out = RegistryIntegrationCases.run_tool(
+            self, raw, "--expect-float-abi", "soft",
+        )
+        self.assertEqual(status, 2, err)
+        self.assertIn("error[abi_mismatch]", err)
+        self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

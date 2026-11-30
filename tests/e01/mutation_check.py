@@ -26,7 +26,7 @@ SRC_IMG = (ROOT / "inventory" / "image_evidence.py").read_text()  # layer "img" 
 SRC_RUN = (ROOT / "tests" / "e01" / "run_cases.py").read_text()  # layer "run" mutates the e2e runner
 COPY = ("inventory/test_reconcile.py", "inventory/test_image_evidence.py", "inventory/image_evidence.py",
         "inventory/image-evidence.json", "inventory/hardware-profiles.json",
-        "inventory/identity.py", "inventory/enrich.py",  # reconcile.py loads these siblings; without them every mutant would "die" for the wrong reason
+        "inventory/identity.py", "inventory/enrich.py", "inventory/elf_attributes.py",  # reconcile.py loads these siblings; without them every mutant would "die" for the wrong reason
         "docs/contracts/e01.md", "tests/e01/run_cases.py", "tests/e01/cases.json")
 
 ORDER_DEP = [('devices.sort(key=lambda d: d["tokens"])', 'pass'),

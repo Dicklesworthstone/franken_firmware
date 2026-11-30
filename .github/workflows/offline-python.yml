@@ -54,6 +54,7 @@ jobs:
             tests/d02/test_softfloat_symbols.py \
             inventory/identity.py \
             inventory/image_evidence.py \
+            inventory/elf_attributes.py \
             inventory/test_identity.py \
             inventory/test_image_evidence.py \
             inventory/test_elf_*.py \
