@@ -221,6 +221,37 @@ class WaveSourceTests(unittest.TestCase):
         os.set_blocking(reader.fileno(), False)
         self.assertEqual(os.read(reader.fileno(), 12), b"next-segment")
 
+    def test_stream_beyond_packet_cache_preserves_healthy_member_and_order(self):
+        sender, media, control, stalled, stalled_control = [self.udp() for _ in range(5)]
+        reader, writer = self.pipe()
+        clip = source.WaveClip(signal(256 * 70 + 3), 0, 256 * 70 + 3)
+        peers = {1: (media.getsockname(), control.getsockname()),
+                 2: (stalled.getsockname(), stalled_control.getsockname())}
+        anchor = time.time_ns() + 450_000_000
+
+        def feed():
+            os.set_blocking(writer.fileno(), False)
+            offset = 0
+            end = time.monotonic() + 4
+            while offset < len(clip.pcm) and time.monotonic() < end:
+                written = writer.write(clip.pcm[offset:offset+1024])
+                if written:
+                    offset += written
+                else:
+                    time.sleep(0.001)
+            self.assertEqual(offset, len(clip.pcm))
+
+        with ThreadPoolExecutor(2) as pool:
+            producer = pool.submit(feed)
+            healthy = pool.submit(self.receiver, media, control, sender.getsockname(), 1, clip, anchor)
+            with self.assertRaises(source.WaveTransferError) as caught:
+                source.publish_stream(sender, reader, clip.frames, peers, key=KEY, stream=STREAM,
+                                      epoch=EPOCH, anchor_ns=anchor, timeout=3)
+            healthy.result()
+            producer.result()
+        self.assertEqual(caught.exception.peers[1]["consumed_next"], 71)
+        self.assertEqual(caught.exception.peers[2]["sent_packets"], 16)
+
     def test_short_pipe_fails_with_partial_frame_and_no_false_block(self):
         sender, media, control = [self.udp() for _ in range(3)]
         reader, writer = self.pipe()

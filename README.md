@@ -240,6 +240,13 @@ hashes the original samples. It consumes exactly the declared range. Early
 EOF and missed send deadlines fail the group. Each prepared output must
 match the input hash before the group becomes visible in `audio/`.
 
+If a member stalls, the sender continues serving healthy members. On a failed
+transfer the coordinator records per-peer delivery evidence in
+`transport-failure.json`. Only a member with verified final credit can
+receive permission to finish. Each such member must also pass its own
+playout or HAL-stop checks before its complete WAV is exposed under
+`partial/`. The command exits unsuccessfully and leaves `audio/` unpublished.
+
 A `harness` build can render the same program through several synthetic board
 profiles in one group. List profiles in member order. For example:
 

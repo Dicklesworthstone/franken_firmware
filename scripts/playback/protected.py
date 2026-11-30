@@ -10,7 +10,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/source_runtime"))
 from run_loopback import strict_json
-from run_protected import BLOCK, BOUNDARY, MAX_CAPTURE_BYTES, MAX_FRAMES, require_settled
+from run_protected import BLOCK, BOUNDARY, MAX_CAPTURE_BYTES, MAX_FRAMES, require_settled, require_stopped
 
 BOARD_CHANNELS = {"play1": 2, "play5": 5}
 RATE = 48000
@@ -47,6 +47,14 @@ def validate_done(event, *, peer, board, frames):
     # the entire finite stream must reach natural EOF and the HAL must release
     # every submitted buffer. Controller permission alone cannot settle it.
     require_settled(event, frames, board)
+
+
+def validate_stop(event, *, peer, board, frames):
+    """A cancellation is complete only after the renderer has returned its buffers."""
+    if (event.get("event") != "stopped" or type(event.get("peer_id")) is not int
+            or event["peer_id"] != peer or event.get("finish_permitted") is not False):
+        raise ValueError("protected receiver did not confirm cancellation")
+    require_stopped(event, frames, board)
 
 
 def _decode(line, start, channels, anchor_ns, remaining):

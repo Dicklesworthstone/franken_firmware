@@ -236,6 +236,12 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
         counts = _publish(sock, frames, source.block, peers, key=key, stream=stream, epoch=epoch,
                           anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd)
         return source.digest.hexdigest(), counts
+    except WaveTransferError as error:
+        # A healthy peer can complete even when a different peer stalls.
+        # Let the controller compare its capture with the complete source.
+        if source.next_seq == (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES and not source.partial:
+            error.source_pcm_sha256 = source.digest.hexdigest()
+        raise
     finally:
         os.set_blocking(source.fd, previous)
 

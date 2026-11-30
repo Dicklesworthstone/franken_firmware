@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import select
 from pathlib import Path
 import socket
 import struct
@@ -76,6 +77,7 @@ def receive(args):
     assert cmd == "KEY"
     key = bytes.fromhex(secret)
     poisoned = os.environ.get("FFW_TEST_WAVE_CORRUPT_CAPTURE") == "1"
+    stalled = os.environ.get("FFW_TEST_WAVE_STALL_PEER") == str(peer)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as media, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ctrl:
         media.bind(("127.0.0.1", 0))
@@ -96,6 +98,15 @@ def receive(args):
         position = sequence = 0
         rows = []
         while position < frames:
+            if not protected:  # The actual prepared receiver accepts STOP during ingress.
+                ready, _, _ = select.select([sys.stdin, media], [], [], 8)
+                assert ready, "no media or controller command"
+                if sys.stdin in ready:
+                    assert input() == "STOP"
+                    event("done", peer_id=peer, finish_permitted=False, expected_frames=frames,
+                          captured_frames=position, real_blocks=sequence,
+                          muted_blocks=0, concealed_blocks=0, playout_rejected=0)
+                    return
             packet, address = media.recvfrom(1200)
             assert address[0] == "127.0.0.1"
             status, block = decode(packet, key)
@@ -119,7 +130,10 @@ def receive(args):
             rows.append(row)
             position += length
             sequence += 1
-            ctrl.sendto(report(key, peer, stream, epoch, sequence), sender_control)
+            # The stalled receiver drains the 16-packet initial window but
+            # never replenishes it. Its next input must be the controller's STOP.
+            if not stalled:
+                ctrl.sendto(report(key, peer, stream, epoch, sequence), sender_control)
         if protected:
             # Unlike a prepared receiver, the renderer emits no capture_state
             # before END; export and the final stop event both follow it.
@@ -156,12 +170,13 @@ class WaveGroupTests(unittest.TestCase):
             writer.writeframes(pcm)
         return pcm
 
-    def run_group(self, out, count, *options, poisoned=False, protected_failure=""):
+    def run_group(self, out, count, *options, poisoned=False, protected_failure="", stall_peer=None):
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(self.receiver),
              "--input", str(self.source), "--members", str(count), "--output-dir", str(out), *options],
             env={**os.environ, "FFW_TEST_WAVE_CORRUPT_CAPTURE": str(int(poisoned)),
-                 "FFW_TEST_PROTECTED_FAILURE": protected_failure},
+                 "FFW_TEST_PROTECTED_FAILURE": protected_failure,
+                 "FFW_TEST_WAVE_STALL_PEER": str(stall_peer)},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
 
     def test_excerpt_crosses_credit_window_at_partial_final_block(self):
@@ -182,6 +197,36 @@ class WaveGroupTests(unittest.TestCase):
             with wave.open(str(out / "audio" / member["file"]), "rb") as rendered:
                 self.assertEqual(rendered.getparams()[:4], (2, 2, 48000, length))
                 self.assertEqual(rendered.readframes(length), expected)
+
+    def test_credit_stall_preserves_only_the_finally_acknowledged_room(self):
+        frames = 20 * 256 + 13
+        pcm = self.make_program(frames)
+        out = self.directory / "isolated-stall"
+        result = self.run_group(out, 2, stall_peer=2)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((out / "audio").exists())
+        observations = json.loads((out / "transport-failure.json").read_text())["peers"]
+        self.assertEqual(set(observations), {"1", "2"})
+        healthy, stalled = observations["1"], observations["2"]
+        self.assertEqual((healthy["sent_packets"], healthy["consumed_next"], healthy["sent_frames"]),
+                         (21, 21, frames))
+        self.assertGreater(healthy["accepted_reports"], 0)
+        self.assertIsNone(healthy["failure"])
+        self.assertEqual((stalled["sent_packets"], stalled["consumed_next"], stalled["accepted_reports"]),
+                         (16, 0, 0))
+        self.assertEqual(stalled["failure"], "send_deadline")
+        healthy_done = json.loads((out / "member-1.events.json").read_text())[-1]
+        self.assertEqual(healthy_done["event"], "done")
+        self.assertIs(healthy_done["finish_permitted"], True)
+        self.assertEqual(healthy_done["captured_frames"], frames)
+        stalled_done = json.loads((out / "member-2.events.json").read_text())[-1]
+        self.assertEqual(stalled_done["event"], "done")
+        self.assertIs(stalled_done["finish_permitted"], False)
+        self.assertEqual(stalled_done["captured_frames"], 16 * 256)
+        with wave.open(str(out / "partial/member-1.wav"), "rb") as wav:
+            self.assertEqual(wav.getparams()[:4], (2, 2, 48000, frames))
+            self.assertEqual(wav.readframes(frames), pcm)
+        self.assertFalse((out / "partial/member-2.wav").exists())
 
     def test_prepared_and_scripted_driver_outputs_share_one_program(self):
         original = self.make_program(257)

@@ -111,8 +111,13 @@ def start_timeline(children, receivers, control, frames, profiles):
 def send_container(children, binary, source, info, receivers, peers, key, options, profiles):
     routes = [f"{member}@{media[0]}:{media[1]}@{control[0]}:{control[1]}"
               for member, (media, control) in peers.items()]
+    # A stalled sender must reach its terminal summary while healthy receivers
+    # still have time to acknowledge END and release their captured output.
+    sender_options = options.copy()
+    sender_options[sender_options.index("--timeout-ms") + 1] = str(
+        min(CHILD_TIMEOUT_MS, (info.frames * 1000 + RATE - 1) // RATE + 10_000))
     sender = children.spawn("sender", [str(binary), "--source-loopback-send", "--input", str(source),
-                            "--codec", info.codec, "--peers", ",".join(routes), *options])
+                            "--codec", info.codec, "--peers", ",".join(routes), *sender_options])
     children.command(sender, f"KEY {key.hex()}\n")
     ready = children.event(sender, "ready")
     control = endpoint(ready.get("control"))
@@ -120,36 +125,143 @@ def send_container(children, binary, source, info, receivers, peers, key, option
         raise ValueError("sender did not admit the provisioned group")
     anchor = start_timeline(children, receivers, control, info.frames, profiles)
     children.command(sender, f"GO {anchor}\n")
-    sent = children.event(sender, "done")
+    while (status := children.status(sender)) is None or sender["open"]:
+        children.pump()
+    if status.si_code == os.CLD_EXITED and status.si_status == 2:
+        # The receiver can have authenticated earlier packets yet still be
+        # missing the tail. Both an EOF credit event and its terminal peer
+        # counters must account for all blocks before granting that member END.
+        summary = children.event(sender, "summary")
+        rows = summary.get("peers")
+        if (summary.get("anchor_ns") != anchor or type(summary.get("published_frames")) is not int
+                or not 0 <= summary["published_frames"] <= info.frames or not isinstance(rows, list)
+                or any(not isinstance(row, dict) or type(row.get("peer")) is not int for row in rows)
+                or sorted(row["peer"] for row in rows) != sorted(peers)):
+            raise ValueError("invalid incomplete-sender group summary")
+        views = {row["peer"]: row for row in rows}
+        eligible = set()
+        if summary["published_frames"] == info.frames:
+            for event in sender["events"]:
+                if event["event"] != "peer_drained" or event.get("peer_id") not in peers:
+                    continue
+                member = event["peer_id"]
+                try:
+                    require_peer_drained(event, member, info.frames, anchor)
+                    require_peer_drained({**event, "peer": views[member]}, member, info.frames, anchor)
+                except ValueError:
+                    continue
+                eligible.add(member)
+        settle_partial(children, receivers, profiles, info.frames, anchor, source.parent, eligible,
+                       {"reason": "compressed source group did not drain", "sender_exit": 2,
+                        "published_frames": summary["published_frames"], "peers": views})
+        raise ValueError("compressed source group did not drain")
     children.completed(sender)
+    sent = children.event(sender, "done")
     sender_views(sent, tuple(peers), info.frames, anchor)
     for member in peers:
         require_peer_drained(children.event(sender, "peer_drained", member), member, info.frames, anchor)
     return anchor
 
 
-def finish_receivers(children, receivers, frames, profiles):
-    blocks = (frames + 255) // 256
-    for member, receiver in receivers.items():
-        if profiles[member] != "prepared":
-            # The protected renderer releases its final capture only after END and HAL stop.
-            continue
-        captured = children.event(receiver, "capture_state")
-        expected = {"expected_frames": frames, "decided_blocks": blocks, "captured_frames": frames,
-                    "real_blocks": blocks, "muted_blocks": 0, "concealed_blocks": 0}
-        if any(type(captured.get(k)) is not int or captured[k] != v for k, v in expected.items()):
-            raise ValueError(f"member {member} did not prepare the complete source")
-    for receiver in receivers.values():
-        children.command(receiver, f"END {frames}\n")
-    for member, receiver in receivers.items():
-        if profiles[member] != "prepared":
-            done = children.event(receiver, "done")
-            children.completed(receiver)
-            protected.validate_done(done, peer=member, board=profiles[member], frames=frames)
-            continue
+def check_prepared(children, member, receiver, frames):
+    captured = children.event(receiver, "capture_state")
+    blocks = (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
+    expected = {"expected_frames": frames, "decided_blocks": blocks, "captured_frames": frames,
+                "real_blocks": blocks, "muted_blocks": 0, "concealed_blocks": 0}
+    if any(type(captured.get(k)) is not int or captured[k] != v for k, v in expected.items()):
+        raise ValueError(f"member {member} did not prepare the complete source")
+
+
+def check_completion(children, member, receiver, profile, frames):
+    if profile == "prepared":
         final = good_receiver(children, receiver, member, frames)
         if final.get("finish_permitted") is not True or final.get("muted_blocks") != 0:
             raise ValueError(f"member {member} did not acknowledge the complete program")
+    else:
+        done = children.event(receiver, "done")
+        children.completed(receiver)
+        protected.validate_done(done, peer=member, board=profile, frames=frames)
+
+
+def finish_receivers(children, receivers, frames, profiles):
+    for member, receiver in receivers.items():
+        if profiles[member] == "prepared":
+            check_prepared(children, member, receiver, frames)
+    for receiver in receivers.values():
+        children.command(receiver, f"END {frames}\n")
+    for member, receiver in receivers.items():
+        check_completion(children, member, receiver, profiles[member], frames)
+
+
+def export_member(directory, staged, member, profile, frames, anchor, source_pcm_sha256=None):
+    name = f"member-{member}"
+    capture, wav = directory / f"{name}.jsonl", staged / f"{name}.wav"
+    if profile == "prepared":
+        output = export_capture(capture, wav, frames=frames, anchor_ns=anchor)
+        if source_pcm_sha256 is not None and output["pcm_sha256"] != source_pcm_sha256:
+            raise ValueError("receiver samples differ from the source PCM")
+    else:
+        output = protected.export_capture(capture, wav, frames=frames, anchor_ns=anchor, board=profile)
+    return {"file": wav.name, "profile": profile, **output}
+
+
+def settle_partial(children, receivers, profiles, frames, anchor, directory, eligible,
+                   diagnostic, source_pcm_sha256=None):
+    """Settle only verified peers after a sender failure. The group still fails."""
+    settled, errors, stopped = {}, {}, []
+    # Issue each member's decision before waiting for any one process.
+    # Even an unresponsive member cannot withhold END from healthy siblings.
+    for member, receiver in receivers.items():
+        command = f"END {frames}\n" if member in eligible else "STOP\n"
+        try:
+            children.command(receiver, command)
+        except (ValueError, OSError):
+            errors[str(member)] = "control_request_failed"
+    children.deadline = min(children.deadline, time.monotonic() + 5.0)
+    if eligible:
+        staged, partial = directory / "partial-preparing", directory / "partial"
+        staged.mkdir(mode=0o700)
+        partial.mkdir(mode=0o700)
+        candidates = {}
+        for member in sorted(eligible):
+            if str(member) in errors:
+                continue
+            profile = profiles[member]
+            try:
+                if profile == "prepared":
+                    check_prepared(children, member, receivers[member], frames)
+                check_completion(children, member, receivers[member], profile, frames)
+                candidates[member] = export_member(directory, staged, member, profile, frames,
+                                                   anchor, source_pcm_sha256)
+            except (ValueError, OSError) as error:
+                errors[str(member)] = f"member completion failed: {error}"
+        hashes = {v["pcm_sha256"] for v in candidates.values() if v["profile"] == "prepared"}
+        for member, result in candidates.items():
+            if result["profile"] == "prepared" and len(hashes) > 1:
+                errors[str(member)] = "prepared_members_disagree"
+                continue
+            (staged / result["file"]).rename(partial / result["file"])
+            settled[str(member)] = result
+    for member, receiver in receivers.items():
+        if member not in eligible and str(member) not in errors:
+            try:
+                children.completed(receiver)
+                if profiles[member] == "prepared":
+                    done = children.event(receiver, "done")
+                    if (done.get("finish_permitted") is not False or
+                            type(done.get("peer_id")) is not int or done["peer_id"] != member):
+                        raise ValueError("prepared receiver did not confirm cancellation")
+                else:
+                    protected.validate_stop(children.event(receiver, "stopped"), peer=member,
+                                            board=profiles[member], frames=frames)
+                stopped.append(member)
+            except (ValueError, OSError):
+                errors[str(member)] = "receiver_stop_incomplete"
+    with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
+        json.dump({**diagnostic, "anchor_ns": anchor, "frames": frames,
+                   "source_pcm_sha256": source_pcm_sha256,
+                   "settled_members": settled, "stopped_members": stopped, "member_errors": errors}, report, sort_keys=True)
+        report.write("\n")
 
 
 def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details):
@@ -167,9 +279,16 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
                 digest, counts = publish_stream(sock, pipe, frames, peers, **timing)
                 details.update(source_pcm_sha256=digest, transport=counts)
         except WaveTransferError as error:
-            with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
-                json.dump({"reason": str(error), "peers": error.peers}, report, sort_keys=True)
-                report.write("\n")
+            blocks = (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
+            eligible = {member for member, counts in error.peers.items()
+                        if counts["failure"] is None and counts["sent_frames"] == frames and
+                        counts["sent_packets"] == counts["consumed_next"] == blocks and
+                        counts["accepted_reports"] > 0}
+            digest = clip.sha256 if clip is not None else getattr(error, "source_pcm_sha256", None)
+            # Without all original samples, raw captures cannot be verified.
+            settle_partial(children, receivers, profiles, frames, anchor, directory,
+                           eligible if digest is not None else set(),
+                           {"reason": str(error), "peers": error.peers}, digest)
             raise
     return anchor
 
@@ -234,18 +353,10 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
     # diagnostics and partial staging data but never publish a completed group.
     staged = directory / "preparing"
     staged.mkdir(mode=0o700)
-    outputs, prepared_hashes = {}, set()
-    for member, profile in by_member.items():
-        name = f"member-{member}"
-        capture, wav = directory / f"{name}.jsonl", staged / f"{name}.wav"
-        if profile == "prepared":
-            output = export_capture(capture, wav, frames=frames, anchor_ns=anchor)
-            prepared_hashes.add(output["pcm_sha256"])
-        else:
-            output = protected.export_capture(capture, wav, frames=frames, anchor_ns=anchor, board=profile)
-        outputs[name] = {"file": f"{name}.wav", "profile": profile, **output}
-    if "source_pcm_sha256" in details and prepared_hashes and prepared_hashes != {details["source_pcm_sha256"]}:
-        raise ValueError("receiver samples differ from the source PCM")
+    outputs = {f"member-{member}": export_member(directory, staged, member, profile, frames, anchor,
+                                                details.get("source_pcm_sha256"))
+               for member, profile in by_member.items()}
+    prepared_hashes = {row["pcm_sha256"] for row in outputs.values() if row["profile"] == "prepared"}
     if len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
     result = {"schema": "ffw.host-group.v1", **details, "frames": frames, "anchor_ns": anchor, "members": outputs}

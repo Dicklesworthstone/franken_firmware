@@ -98,6 +98,17 @@ class ProtectedGroupOutputTests(unittest.TestCase):
                 self.export(board, frames)
         self.assertFalse(self.wav.exists())
 
+    def test_cancelled_board_must_release_buffers_without_final_permission(self):
+        stopped = test_protected_oracle.ProtectedOracleTests.completion()
+        stopped.update(event="stopped", peer_id=2, finish_permitted=False)
+        stopped["render"]["natural_complete"] = False
+        protected.validate_stop(stopped, board="play5", peer=2, frames=257)
+        for key, value in (("stop_acknowledged", False), ("pending_buffers", 1), ("in_flight", 1)):
+            bad = copy.deepcopy(stopped)
+            bad["render"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                protected.validate_stop(bad, board="play5", peer=2, frames=257)
+
     def test_natural_end_requires_all_packets_exact_frames_and_release_of_driver_buffers(self):
         good = test_protected_oracle.ProtectedOracleTests.completion()
         good.update(peer_id=2, finish_permitted=True)

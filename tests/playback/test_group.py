@@ -47,6 +47,13 @@ def fixture_process(argv):
         anchor = int(text_anchor)
         (out.parent / f"test-{member}.identity").write_text(session + "-" + text_anchor)
         emit("started", anchor_ns=anchor, host_ns=time.time_ns(), uncertainty_ns=123456, expected_frames=FRAMES)
+        if fault in {"stalled", "stale_credit", "contradictory_summary"} and member == 2:
+            # Like a wrong-key receiver, this one never prepared any real PCM.
+            out.touch(exist_ok=False)
+            assert input() == "STOP"
+            (out.parent / f"test-{member}.stop").touch()
+            emit("done", peer_id=member, captured_frames=0, finish_permitted=False)
+            return
         with out.open("x") as dst:
             for start in range(0, FRAMES, 256):
                 length = min(256, FRAMES - start)
@@ -57,7 +64,12 @@ def fixture_process(argv):
         captured = dict(expected_frames=FRAMES, captured_frames=FRAMES, real_blocks=BLOCKS,
                         concealed_blocks=int(fault == "concealed" and member == 2), muted_blocks=0)
         emit("capture_state", decided_blocks=BLOCKS, **captured)
-        assert input() == f"END {FRAMES}"
+        permission = input()
+        if permission == "STOP":
+            (out.parent / f"test-{member}.stop").touch()
+            emit("done", peer_id=member, finish_permitted=False)
+            return
+        assert permission == f"END {FRAMES}"
         (out.parent / f"test-{member}.end").touch()
         emit("done", peer_id=member, playout_rejected=0, finish_permitted=True, **captured)
     else:
@@ -72,6 +84,15 @@ def fixture_process(argv):
         for member in ids:
             assert (path.parent / f"test-{member}.identity").read_text() == session + "-" + text_anchor
         views = [credit(peer) for peer in ids]
+        if fault in {"stalled", "stale_credit", "contradictory_summary"}:
+            views[1].update(in_flight=BLOCKS, reported_next=0)
+            views[1]["counters"]["reports_accepted"] = 0
+            emit("peer_drained", peer_id=1, peer=views[0],
+                 anchor_ns=int(text_anchor) - int(fault == "stale_credit"), published_frames=FRAMES)
+            if fault == "contradictory_summary":
+                views[0]["in_flight"] = 1
+            emit("summary", peers=views, anchor_ns=int(text_anchor), published_frames=FRAMES)
+            raise SystemExit(2)
         for view in reversed(views):
             if fault == "in_flight" and view["peer"] == 2:
                 view["in_flight"] = 1
@@ -127,6 +148,32 @@ class GroupCoordinatorTests(unittest.TestCase):
                 self.assertFalse((run / "audio").exists())
                 self.assertEqual(list(run.glob("test-*.end")), [])
                 self.assertTrue((run / "sender.events.json").exists())
+
+    def test_failed_sender_settles_only_independently_drained_member(self):
+        run = self.root / "stalled"
+        cmd = self.run_cli(run, 2, "stalled")
+        self.assertNotEqual(cmd.returncode, 0)
+        self.assertIn("compressed source group did not drain", cmd.stderr)
+        self.assertFalse((run / "audio").exists())
+        self.assertTrue((run / "test-1.end").exists())
+        self.assertTrue((run / "test-2.stop").exists())
+        self.assertFalse((run / "partial/member-2.wav").exists())
+        with wave.open(str(run / "partial/member-1.wav"), "rb") as src:
+            self.assertEqual(src.readframes(FRAMES), struct.pack("<hh", 11, -9) * FRAMES)
+        diagnostic = json.loads((run / "transport-failure.json").read_text())
+        self.assertEqual(diagnostic["sender_exit"], 2)
+        self.assertEqual(set(diagnostic["settled_members"]), {"1"})
+
+    def test_stale_credit_or_contradictory_terminal_view_cannot_grant_end(self):
+        for fault in ("stale_credit", "contradictory_summary"):
+            with self.subTest(fault=fault):
+                run = self.root / fault
+                cmd = self.run_cli(run, 2, fault)
+                self.assertNotEqual(cmd.returncode, 0)
+                self.assertFalse((run / "audio").exists())
+                self.assertEqual(list(run.glob("test-*.end")), [])
+                self.assertEqual(len(list(run.glob("test-*.stop"))), 2)
+                self.assertFalse((run / "partial/member-1.wav").exists())
 
     def test_complete_but_different_captures_cannot_publish_group(self):
         run = self.root / "mixed"
