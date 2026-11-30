@@ -181,6 +181,16 @@ in `toolchain/results/RESULTS.md`: MIPS o32 syscall numbers are 4000-based
 these targets needs `asm_experimental_arch` with explicit `$N` register
 bindings.
 
+## Measure group timing and interruptions
+
+Given a simultaneous multichannel recording, the [output-skew analyzer](docs/contracts/q03.md)
+measures how far apart each pair of rooms plays the same audio. It can use
+either an indexed marker track or excerpts of the program being played.
+For a recording that also includes a source-reference channel, the
+[dropout analyzer](docs/contracts/q03-dropouts.md) reports the intervals when
+an output was quiet while the source was active. Both tools retain counts
+of intervals where the recording could not resolve the measurement.
+
 ## Finite-source host process path
 
 The normal `franken-speaker` executable includes opt-in
