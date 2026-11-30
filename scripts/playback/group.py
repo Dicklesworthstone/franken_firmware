@@ -29,6 +29,7 @@ from cancellation import Cancellation, PlaybackCancelled, stop_group
 from decoder import DecodedSource, DecoderError
 from mix import read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
+from rooms import read_group
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, publish_stream, read_wave
 
@@ -62,6 +63,7 @@ class _RunControl:
     def __init__(self, cancellation):
         self.cancellation = cancellation
         self.directory = None
+        self.group = None
         self.phase = "preparing"
         self.frames = self.anchor_ns = None
         self.receivers, self.profiles = {}, {}
@@ -147,6 +149,8 @@ class _RunControl:
         if getattr(error, "cleanup_failed", False) or (self.directory / "cleanup-errors.json").exists():
             report["cleanup_failed"] = True
             report["stop_confirmed"] = False
+        if self.group is not None:
+            report["group"] = self.group.metadata()
         error.failure_report = report
         with (self.directory / "failure-stop.json").open("x", encoding="utf-8") as output:
             json.dump(report, output, sort_keys=True)
@@ -174,6 +178,8 @@ class _RunControl:
         if getattr(error, "cleanup_failed", False) or (self.directory / "cleanup-errors.json").exists():
             report["cleanup_failed"] = True
             report["stop_confirmed"] = False
+        if self.group is not None:
+            report["group"] = self.group.metadata()
         with (self.directory / "cancellation.json").open("x", encoding="utf-8") as output:
             json.dump(report, output, sort_keys=True)
             output.write("\n")
@@ -521,6 +527,8 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
                 continue
             (staged / result["file"]).rename(partial / result["file"])
             settled[str(member)] = result
+    if session is not None and session.group is not None:
+        diagnostic = {**diagnostic, "group": session.group.metadata()}
     with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
         json.dump({**diagnostic, "anchor_ns": anchor, "frames": frames,
                    "source_pcm_sha256": source_pcm_sha256,
@@ -593,7 +601,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
     return anchor
 
 
-def play(binary: Path, source: Path | None, members: int, directory: Path, *,
+def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
          cancellation=None, **options) -> dict:
     """Publish a complete finite group, or retain an acknowledged cancellation."""
     session = _RunControl(cancellation)
@@ -609,16 +617,26 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         raise
 
 
-def _play(binary: Path, source: Path | None, members: int, directory: Path, *, session,
+def _play(binary: Path, source: Path | None, members: int | None, directory: Path, *, session,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
-         playlist_path=None, mix_path=None) -> dict:
-    if not 1 <= members <= 8:
-        raise ValueError("member count must be between 1 and 8")
-    selected = tuple(profiles) if profiles is not None else ("prepared",) * members
-    if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
-        raise ValueError("select one profile per member from prepared, play1, play5")
-    by_member = dict(enumerate(selected, 1))
+         playlist_path=None, mix_path=None, room_catalog=None, group_id=None) -> dict:
+    group = None
+    if room_catalog is not None or group_id is not None:
+        if room_catalog is None or group_id is None or members is not None or profiles is not None:
+            raise ValueError("--room-catalog and --group go together and supply the members and profiles")
+        group = read_group(room_catalog, group_id)
+        by_member = {room.id: room.profile for room in group.rooms}
+    else:
+        if members is None:
+            members = len(profiles) if profiles is not None else 2
+        if type(members) is not int or not 1 <= members <= 8:
+            raise ValueError("member count must be between 1 and 8")
+        selected = tuple(profiles) if profiles is not None else ("prepared",) * members
+        if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
+            raise ValueError("select one profile per member from prepared, play1, play5")
+        by_member = dict(enumerate(selected, 1))
+    session.group = group
     session.profiles = by_member
     session.check()
     if sum(value is not None for value in (source, pcm_input, playlist_path)) != 1:
@@ -647,7 +665,7 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
         raise ValueError("--decode-start-frame requires --decode-frames; --decoder-binary requires decoding or a playlist")
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("PCM delivery requires one or two copies")
-    if pcm_copies == 2 and any(profile != "prepared" for profile in selected):
+    if pcm_copies == 2 and any(profile != "prepared" for profile in by_member.values()):
         # Protected render summaries currently combine benign replay refusals
         # with other ingress failures. Preserve their strict acceptance gate.
         raise ValueError("--pcm-copies 2 requires prepared receivers")
@@ -704,14 +722,16 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
     validate_session(frames, time.time_ns() + 2_000_000_000, by_member)
     session.frames = frames
     session.check()
-    ids = tuple(range(1, members + 1))
+    if group is not None:
+        details["group"] = group.metadata()
+    ids = tuple(by_member)
     plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
     if plan is not None:
         details.update(mix=plan.metadata(), authentication="per-member")
     stream = secrets.randbelow(2**64 - 1) + 1
     key = (secrets.token_bytes(32) if plan is None else
            {member: secrets.token_bytes(32) for member in ids})
-    if plan is not None and len(set(key.values())) != members:
+    if plan is not None and len(set(key.values())) != len(ids):
         raise ValueError("distinct room authentication keys could not be provisioned")
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with session.children(directory) as children:
@@ -782,6 +802,8 @@ def main(argv=None):
                         help="one PCM packet or two identical copies spaced 10 ms apart")
     parser.add_argument("--mix", type=Path,
                         help="bounded JSON plan for sample-timed master/room gain, mute and channel routing")
+    parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
+    parser.add_argument("--group", help="group ID to select from --room-catalog")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
     parser.add_argument("--profiles", help="one comma-separated profile per member: prepared, play1, play5")
     parser.add_argument("--output-dir", required=True, type=Path, help="new private run directory")
@@ -790,9 +812,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         profiles = args.profiles.split(",") if args.profiles is not None else None
-        members = args.members if args.members is not None else (len(profiles) if profiles is not None else 2)
         with Cancellation() as cancellation:
-            result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
+            result = play(args.binary, args.input, args.members, args.output_dir, profiles=profiles,
+                          room_catalog=args.room_catalog, group_id=args.group,
                           wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
                           pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
                           pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,

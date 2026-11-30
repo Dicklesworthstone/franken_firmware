@@ -225,6 +225,39 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
+### Play a saved group by ID
+
+For recurring groups, save a local room catalog and select a group by its ID.
+The example uses synthetic room labels and stable numeric peer IDs.
+
+```json
+{
+  "schema": "ffw.room-catalog.v1",
+  "rooms": [
+    {"id": 19, "label": "Room A", "profile": "prepared"},
+    {"id": 701, "label": "Room B", "profile": "prepared"}
+  ],
+  "groups": [
+    {"id": "downstairs", "label": "Downstairs", "rooms": [19, 701]}
+  ]
+}
+```
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --input program.wav --wav-frames 96000 --room-catalog rooms.json \
+  --group downstairs --output-dir build/downstairs-001
+```
+
+Keep room IDs stable across renames and membership edits. They identify the
+receiver in transport, mix controls, capture filenames and recovery diagnostics.
+For example, a mix targeting member `701` continues to target that room when
+`19` leaves the group. An absent member in a mix is an admission error.
+Display labels may repeat. Group selection uses the group ID. Catalogs admit
+up to 64 rooms and 64 groups, with one to eight distinct rooms per group.
+Use IDs from 1 through 16,777,215. Room profiles are `prepared`, `play1`, or
+`play5`. Each run snapshots its selection and starts fresh localhost processes.
+
 ### Set room gain, mute and channel routing
 
 Pass `--mix mix.json` to apply group master gain, independent room gain/mute,
