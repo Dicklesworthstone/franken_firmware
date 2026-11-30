@@ -1,0 +1,217 @@
+# Offline signed userspace packages
+
+`ffw-package` creates and verifies ordinary-file packages for the existing
+[U02 update engine](../../docs/contracts/u02.md). It supplies the signed input
+that `Engine::begin_stage` consumes; it does not activate software or contact a
+speaker. No Rust compilation is needed to use this host tool.
+
+## Prerequisites
+
+Use a POSIX host with Python 3.11 or later, the `cryptography` Python package
+with Ed25519 support, and the system libsodium library. Debian/Ubuntu packages
+are `python3-cryptography` and `libsodium23`; use the interpreter into which the
+Python package is installed. Missing native dependencies cause a named refusal,
+never a fallback to the test-only Python signature implementation.
+
+OpenSSL through `cryptography` imports and signs with the private key.
+Libsodium supplies public-point validation. The wrapper also uses the upstream
+[explicit subgroup check](https://doc.libsodium.org/advanced/point-arithmetic#point-validation)
+to cover older libsodium versions, and enforces U02's strict signature rules.
+
+Supply an Ed25519 PKCS#8 PEM private key from your signing process and a
+separately provisioned Ed25519 SubjectPublicKeyInfo PEM public key for
+verification. The private key file must be an ordinary file with no group or
+other permission bits, normally mode `0600` or `0400`. The tool does not
+generate, rotate, export, or copy private keys into packages.
+
+## Create a package
+
+Every configuration field below is required. This example describes an
+**offline fixture**, not an attested board or a production firmware image:
+
+```json
+{
+  "schema": "ffw.u02.package-config.v1",
+  "profile_id": "offline-test-board",
+  "hw_rev": "R1",
+  "kernel_profile": "offline-kernel-profile",
+  "isa": "ppc32-be",
+  "version": 100,
+  "security_version": 5,
+  "settings_schema": 3,
+  "settings_read_min": 2,
+  "calibration_schema": 1,
+  "wire_schema": 2,
+  "wire_read_min": 1,
+  "wire_read_max": 2,
+  "features": ["protected_render", "synchronized_groups"],
+  "evidence_digest": null,
+  "ssh": null
+}
+```
+
+Save your configuration as `.local-real/release.json`. Keep private signing
+material and real artifacts out of Git. Use an already-built userspace payload:
+
+```bash
+mkdir -p build
+scripts/update/ffw-package create \
+  --config .local-real/release.json \
+  --artifact build/userspace-payload \
+  --private-key .local-real/release-key.pem \
+  --output-dir build/release-package-001
+```
+
+The output directory must not exist. Existing directories, files and symlinks
+are refused. Creation copies the actual input bytes into an independent
+snapshot; a later change to the source file does not alter the package.
+The directory is private (`0700`) and its completed files are read-only (`0400`):
+
+| File | Purpose |
+|---|---|
+| `artifact.bin` | Exact copied payload; size and SHA-256 are signed. |
+| `manifest.ffwm` | The binary U02 FFWM v1 manifest, at most 512 bytes. |
+| `bundle.json` | A bounded completion descriptor binding the two files; it is not a trust source. |
+
+No private key, passphrase, original input path, timestamp or unsigned
+configuration copy is included. With identical configuration, payload and
+signing key, all three output files are byte-for-byte reproducible.
+
+For an encrypted private key, provide its passphrase through an already-open
+regular-file or pipe descriptor using `--passphrase-fd N`. For example, when
+your signing process already supplies a protected passphrase file:
+
+```bash
+scripts/update/ffw-package create \
+  --config .local-real/release.json \
+  --artifact build/userspace-payload \
+  --private-key .local-real/encrypted-release-key.pem \
+  --output-dir build/release-package-002 \
+  --passphrase-fd 3 3< .local-real/release-key.passphrase
+```
+
+A pipe must reach EOF within five seconds. Passphrases are at most 4,096 bytes;
+one terminal LF or CRLF is stripped, and embedded line breaks are refused.
+The caller retains ownership of the descriptor. FIFO reads temporarily become
+nonblocking and restore their prior mode on success or failure. The signing
+process should be the only reader of its passphrase stream. There is no argv
+passphrase option, environment-variable password lookup or interactive prompt.
+
+## Verify with independent trust
+
+```bash
+scripts/update/ffw-package verify \
+  --bundle build/release-package-001 \
+  --trusted-key .local-real/release-public.pem
+```
+
+The public key must come from your own trust provisioning, not from the
+untrusted package being checked. The package contains no public key to trust
+automatically. Verification checks strict key admission, the domain-separated
+Ed25519 signature, release declarations, the exact payload size and SHA-256,
+and agreement with the completion descriptor. Filenames are fixed; descriptor
+values can never redirect a read. Missing, extra, aliased or nonregular entries
+are refused. Manifest and descriptor handles stay open through payload hashing
+so mutation or replacement during verification prevents success.
+
+Success prints one bounded JSON object with `status` equal to `created` or
+`verified`, signed identifiers and digests, `signature: "verified"`,
+`payload: "verified"`, and `device_admission: "not_evaluated"`.
+Refusals exit with code 2 and print a stable reason code on stderr; paths,
+rejected argument values and passphrases are omitted. An interruption exits 130.
+
+## Configuration and admission boundaries
+
+Only `ppc32-be` and `mips32r2-be` are representable by this manifest format.
+Use the actual board's profile and kernel capability identity; an ISA name is
+not evidence that a particular speaker has that ISA. Labels and schema bounds
+follow U02 exactly. Version/security version are unsigned 32-bit integers;
+schema fields are nonzero unsigned 16-bit integers with valid read windows.
+Duplicate JSON keys, unknown fields, numeric booleans and invalid feature names
+are refused before the output directory is created.
+
+Feature names are `airplay2`, `alexa_bridge`, `protected_render`,
+`spotify_connect`, `synchronized_groups`, and `tailnet_native`. List only the
+features actually declared by your selected artifact. The package tool neither
+proves implementation of a feature nor changes the consumer's required-feature
+policy. A missing required feature remains an admission refusal in U02.
+
+`evidence_digest` is 64 lowercase hexadecimal characters or explicit `null`
+for absent evidence. Absence remains all-zero evidence on the wire and cannot
+qualify production admission. A signed package does not establish an attested
+board, an adequate staging capacity, an anti-rollback floor, calibration
+compatibility, compatible group members, vendor acceptance or a healthy boot.
+
+`ssh` must be explicitly `null` when the release declares no SSH daemon. That
+declaration is not inferred from filenames and does not scan an opaque payload.
+If the image adds or retains SSH, supply every field below:
+
+```json
+{
+  "source_digest": "<64 lowercase hexadecimal characters>",
+  "build_digest": "<64 lowercase hexadecimal characters>",
+  "libc": "musl-1.2.5",
+  "major": 10,
+  "minor": 6,
+  "portable": 2,
+  "fix": "upstream",
+  "fix_evidence": null,
+  "auth": ["public_key_only", "include_match_resolved"],
+  "qualification": "<64 lowercase hexadecimal characters>"
+}
+```
+
+The angle-bracket strings are explanatory placeholders, not valid digests.
+Source, build and qualification digests must be nonzero. `fix: "upstream"`
+must meet U02's fixed-release threshold; `fix: "reviewed"` requires a nonzero
+review digest in `fix_evidence`. The producer requires public-key-only resolved
+authentication and the qualification digest. These are signed declarations:
+the separately authorized daemon/guest qualification remains external.
+
+The producer always encodes the **userspace** stage and zero vendor/bypass/A/B
+claim flags. It cannot manufacture factory trust or two-slot capacity.
+
+## Handoff, failures and bounds
+
+Feed `manifest.ffwm` to the real engine's `begin_stage`, then stream
+`artifact.bin` through `write_chunk` and finish with `finish_stage`. The engine
+must apply its current trust store, revocations, board evidence, installed
+state, feature requirements, capacity and rollback policy.
+**Do not open the package directory with `FileStaging::open_existing`.**
+The consumer owns its own fresh staging store and journal; the package tool
+never fabricates `staging.meta`, trial reservations or installation records.
+
+Payload copying and hashing use 64 KiB chunks. U02 bounds a nonempty artifact
+to `2^32 - 1` bytes; configuration and PEM inputs are each capped at 16 KiB,
+the manifest at 512 bytes and the descriptor at 4 KiB. Metadata is checked
+before allocation. Symlinks, extra hard links and special files are rejected,
+and source identity/size/timestamps are checked for concurrent changes.
+
+Files are read back and synchronized before the completion descriptor is
+written; the directory and parent are synchronized before success returns.
+Failures retain the new directory and all partial files for inspection.
+A failure during or after the final descriptor synchronization can leave a
+partial or complete descriptor. Creation still reports failure. A later
+verification establishes current signature and byte integrity, not whether a
+failed synchronization made the package durable. Always retry creation into a
+new directory. No failure path deletes or reformats an existing path.
+
+Input files and containing directories belong to the cooperating release owner.
+These checks do not turn an attacker-controlled directory into a sandbox,
+zero private-key material from Python memory, or qualify target flash durability.
+
+## Checks
+
+```bash
+python3 -B -W error -m unittest discover -s tests/update -p 'test_*.py'
+```
+
+The independent interoperability tests replay the committed U02 key, signature
+and parser vectors, reproduce a committed manifest byte-for-byte, and feed
+generated packages for both ISAs through the independent staging/restart/boot
+model. The file/CLI tests exercise real ordinary-file output, short writes,
+destination corruption, source and metadata races, synchronization failures,
+passphrase deadlines, partial packages, tampering and external-key refusals.
+They require both native crypto dependencies and do not silently skip them.
+No test or successful package verification qualifies physical playback,
+device activation, a retained kernel or provider compatibility.

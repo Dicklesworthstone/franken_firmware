@@ -73,6 +73,13 @@ shows how to package an existing executable and hash-pinned configuration
 files, generate their parent directories, and verify the complete archive
 without needing the original payload files.
 
+For offline releases, the [signed update package guide](scripts/update/README.md)
+shows how to create a U02 package from an existing userspace artifact and an
+explicit release configuration, then verify the signature and complete payload
+against a separately provisioned public key. The package uses the same bounded
+FFWM manifest consumed by `franken-update`; board admission and activation remain
+with that engine and the U03 handoff.
+
 ## Why
 
 Sonos hardware lasts for years; the software around it does not keep up. The
