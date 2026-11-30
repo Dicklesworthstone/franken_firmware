@@ -297,6 +297,48 @@ the separately authorized daemon/guest qualification remains external.
 The producer always encodes the **userspace** stage and zero vendor/bypass/A/B
 claim flags. It cannot manufacture factory trust or two-slot capacity.
 
+## Plan a rolling group update
+
+Use `plan-rollout` to find an order in which a group can take signed updates
+one speaker at a time while every member can still read every peer's wire
+schema. Pass a current and candidate package directory for **each member**.
+Supply its current package twice to keep a member on its present version.
+
+```bash
+scripts/update/ffw-package plan-rollout --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-candidate \
+  --member build/mips-current build/mips-candidate \
+  --member build/held-current build/held-current
+```
+
+The tool checks complete packages, including unchanged ones, against one
+external trust-store snapshot. The result binds one-based input positions to
+the verified current and candidate manifest hashes. For example, an
+`upgrade_order` of `[2, 1]` means update the second speaker, then the first;
+the third stays on its current package. Identical manifest hashes require no
+step. Input paths are omitted.
+
+This forward-upgrade preflight assumes each current package describes the
+installed image and its written settings schema. Changed packages must match
+the member's board profile, hardware revision, ISA, kernel profile and
+calibration schema, increase version, preserve or raise security version,
+and read the current settings without a backup. Members may have different
+ISAs and run different versions. Up to 32 members can be supplied.
+
+The planner checks both directions of communication across the whole starting
+and final group. For each pair, if one candidate cannot communicate with the
+other speaker's current image, that other speaker must change first. The result
+orders these dependencies or reports the members in a dependency cycle. In
+the latter case neither a different input order nor updating a compatible
+unrelated speaker will allow a serial rollout with those packages. Compatibility
+refusals include input positions on stderr and emit no partial plan.
+
+This checks signed declarations offline. Include disconnected members using
+their known current packages. When a member's state is unknown, the caller
+cannot establish the complete group input. The result records
+`device_admission: "not_evaluated"`. Each device's current trust, floors,
+settings, capacity, staging and trial-boot decisions still apply.
+
 ## Handoff, failures and bounds
 
 Feed `manifest.ffwm` to the real engine's `begin_stage`, then stream

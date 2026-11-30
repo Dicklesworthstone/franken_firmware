@@ -32,6 +32,7 @@ from ffw_manifest import (
     release_claims, strict_json, validate_config,
 )
 
+from ffw_rollout import MAX_MEMBERS, RolloutError, upgrade_order
 from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
 CHUNK_BYTES = 64 * 1024
@@ -281,6 +282,10 @@ def _summary(
         "isa": next(name for name, code in ISAS.items() if code == manifest["isa"]),
         "version": manifest["version"],
         "security_version": manifest["security_version"],
+        **{field: manifest[field] for field in (
+            "settings_schema", "settings_read_min", "calibration_schema",
+            "wire_schema", "wire_read_min", "wire_read_max",
+        )},
         "features": [
             name for bit, name in enumerate(FEATURES)
             if manifest["features"] & (1 << bit)
@@ -516,6 +521,43 @@ def _verify_bundle(
         ), **image}
 
 
+def plan_rollout(
+    members: list[tuple[str, str]], trust_store: str,
+) -> dict[str, Any]:
+    """Plan against verified bytes under a single independently pinned trust snapshot."""
+    if not 1 <= len(members) <= MAX_MEMBERS:
+        raise RolloutError("invalid_member_count")
+    verified: dict[str, dict[str, Any]] = {}
+    try:
+        with _regular(trust_store, MAX_TRUST_STORE) as (fd, info):
+            digest = hashlib.sha256(_read_exact(fd, info.st_size)).hexdigest()
+            pairs = []
+            for member, (before, after) in enumerate(members, 1):
+                for path in (before, after):
+                    if path not in verified:
+                        try:
+                            receipt = verify_bundle(path, trust_store_path=trust_store)
+                        except PackageError as error:
+                            raise RolloutError(error.code, member) from None
+                        if receipt["trust_store_sha256"] != digest:
+                            raise PackageError("input_changed")
+                        verified[path] = receipt
+                pairs.append((verified[before], verified[after]))
+            order = upgrade_order(pairs)
+    except OSError:
+        raise PackageError("file_io") from None
+    return {
+        "schema": "ffw.u02.rollout.v1", "status": "planned",
+        "trust_store_sha256": digest, "upgrade_order": order,
+        "members": [
+            {"member": i, "current_manifest_sha256": old["manifest_sha256"],
+             "candidate_manifest_sha256": new["manifest_sha256"]}
+            for i, (old, new) in enumerate(pairs, 1)
+        ],
+        "device_admission": "not_evaluated",
+    }
+
+
 def read_passphrase_fd(fd: int, timeout: float = 5.0) -> bytes:
     """Read a bounded passphrase from a regular file or EOF-terminated pipe.
 
@@ -603,11 +645,20 @@ def main(argv: list[str] | None = None) -> int:
         "--require-static-elf", action="store_true",
         help="Require a bounded static ELF executable matching the signed ISA.",
     )
+    rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
+    rollout.add_argument("--trust-store", required=True)
+    rollout.add_argument(
+        "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "CANDIDATE"),
+        help="Package pair in member order. Repeat the current path to hold a member.",
+    )
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
     try:
         args = parser.parse_args(argv)
+        if args.command == "plan-rollout":
+            print(_json_bytes(plan_rollout(args.member, args.trust_store)).decode("ascii"), end="")
+            return 0
         initramfs = None
         if args.initramfs_files is not None or args.expected_init_sha256 is not None:
             if args.require_static_elf:
@@ -635,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
     except PackageError as error:
         print(json.dumps({
             "schema": RESULT_SCHEMA, "status": "refused", "reason": error.code,
+            **({"members": error.members} if isinstance(error, RolloutError) else {}),
         }, sort_keys=True), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
