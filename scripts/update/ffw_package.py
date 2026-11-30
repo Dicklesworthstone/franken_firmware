@@ -19,7 +19,10 @@ import stat
 import sys
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ffw_initramfs import InitramfsPolicy
 
 from ffw_crypto import Crypto
 from ffw_errors import PackageError
@@ -116,7 +119,7 @@ def _directory(
 
 
 def _read_exact(fd: int, size: int) -> bytes:
-    # Used only for bounded metadata/key files. Payloads use streaming hashing.
+    # Callers bound size before reading. Opaque payloads use streaming hashing.
     result = bytearray()
     while len(result) < size:
         chunk = os.read(fd, min(CHUNK_BYTES, size - len(result)))
@@ -262,6 +265,7 @@ def create_bundle(
     private_key_path: str | os.PathLike[str],
     output_dir: str | os.PathLike[str],
     password: bytes | None = None,
+    *, initramfs: InitramfsPolicy | None = None,
 ) -> dict[str, Any]:
     """Create a new signed package; retain partial output on every failure.
 
@@ -271,7 +275,7 @@ def create_bundle(
     """
     try:
         return _create_bundle(
-            config_path, artifact_path, private_key_path, output_dir, password,
+            config_path, artifact_path, private_key_path, output_dir, password, initramfs,
         )
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
@@ -283,6 +287,7 @@ def _create_bundle(
     private_key_path: str | os.PathLike[str],
     output_dir: str | os.PathLike[str],
     password: bytes | None,
+    initramfs: InitramfsPolicy | None,
 ) -> dict[str, Any]:
     _require_posix()
     if password is not None and (
@@ -296,7 +301,7 @@ def _create_bundle(
     key = crypto.load_private_key(pem, password)
     public = crypto.public_bytes(key.public_key())
 
-    with _regular(artifact_path, MAX_ARTIFACT) as (source, artifact_info):
+    with _regular(artifact_path, initramfs.max_size if initramfs else MAX_ARTIFACT) as (source, artifact_info):
         if artifact_info.st_size == 0:
             raise PackageError("artifact_size_out_of_range")
         if _identity(artifact_info) in (_identity(key_info), _identity(config_info)):
@@ -313,6 +318,10 @@ def _create_bundle(
             with _directory(name, parent) as directory:
                 digest = _snapshot(source, artifact_info.st_size, directory)
                 _check_stable(source, artifact_info, artifact_path)
+                image = {}
+                if initramfs is not None:
+                    with _regular("artifact.bin", initramfs.max_size, directory=directory) as (fd, info):
+                        image = _inspect_initramfs(initramfs, fd, info.st_size, digest, fields["isa"])
                 body = encode_body(fields, public, artifact_info.st_size, digest)
                 raw_manifest = body + crypto.sign(key, DOMAIN + body)
                 manifest = parse_manifest(raw_manifest)
@@ -327,12 +336,24 @@ def _create_bundle(
                 os.fsync(directory)
                 os.fsync(parent)
                 _entries(directory)
-                return _summary(manifest, "created")
+                return {**_summary(manifest, "created"), **image}
+
+
+def _inspect_initramfs(
+    policy: InitramfsPolicy, fd: int, size: int, expected_digest: bytes, isa: int,
+) -> dict[str, Any]:
+    # Parse exactly the bytes covered by the manifest, before signing on
+    # creation and after verifying the signature on the consumer side.
+    data = _read_exact(fd, size)
+    if not hmac.compare_digest(hashlib.sha256(data).digest(), expected_digest):
+        raise PackageError("artifact_digest_mismatch")
+    return {"initramfs": policy.inspect(data, isa)}
 
 
 def verify_bundle(
     bundle_dir: str | os.PathLike[str],
     trusted_key_path: str | os.PathLike[str],
+    *, initramfs: InitramfsPolicy | None = None,
 ) -> dict[str, Any]:
     """Verify a package with an independently provisioned public PEM key.
 
@@ -341,7 +362,7 @@ def verify_bundle(
     The unsigned descriptor never supplies filenames or trusted manifest facts.
     """
     try:
-        return _verify_bundle(bundle_dir, trusted_key_path)
+        return _verify_bundle(bundle_dir, trusted_key_path, initramfs)
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
 
@@ -349,6 +370,7 @@ def verify_bundle(
 def _verify_bundle(
     bundle_dir: str | os.PathLike[str],
     trusted_key_path: str | os.PathLike[str],
+    initramfs: InitramfsPolicy | None,
 ) -> dict[str, Any]:
     _require_posix()
     crypto = Crypto()
@@ -382,16 +404,20 @@ def _verify_bundle(
             or descriptor != _descriptor(manifest)
         ):
             raise PackageError("bundle_descriptor_mismatch")
+        image = {}
         with _regular(
-            "artifact.bin", MAX_ARTIFACT, directory=directory,
+            "artifact.bin", initramfs.max_size if initramfs else MAX_ARTIFACT, directory=directory,
         ) as (fd, info):
             if info.st_size != manifest["artifact_size"]:
                 raise PackageError("artifact_size_mismatch")
-            digest = _hash_exact(fd, info.st_size)
-        if not hmac.compare_digest(digest, manifest["artifact_sha256"]):
-            raise PackageError("artifact_digest_mismatch")
+            if initramfs is not None:
+                image = _inspect_initramfs(
+                    initramfs, fd, info.st_size, manifest["artifact_sha256"], manifest["isa"],
+                )
+            elif not hmac.compare_digest(_hash_exact(fd, info.st_size), manifest["artifact_sha256"]):
+                raise PackageError("artifact_digest_mismatch")
         _entries(directory)
-        return _summary(manifest, "verified")
+        return {**_summary(manifest, "verified"), **image}
 
 
 def read_passphrase_fd(fd: int, timeout: float = 5.0) -> bytes:
@@ -467,17 +493,25 @@ def main(argv: list[str] | None = None) -> int:
     verify = commands.add_parser("verify", allow_abbrev=False)
     verify.add_argument("--bundle", required=True)
     verify.add_argument("--trusted-key", required=True)
+    for command in (create, verify):
+        command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
+        command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
     try:
         args = parser.parse_args(argv)
+        initramfs = None
+        if args.initramfs_files is not None or args.expected_init_sha256 is not None:
+            from ffw_initramfs import InitramfsPolicy
+
+            initramfs = InitramfsPolicy.from_options(args.initramfs_files, args.expected_init_sha256)
         if args.command == "create":
             password = None
             if args.passphrase_fd is not None:
                 password = read_passphrase_fd(args.passphrase_fd)
             result = create_bundle(
-                args.config, args.artifact, args.private_key, args.output_dir, password,
+                args.config, args.artifact, args.private_key, args.output_dir, password, initramfs=initramfs,
             )
         else:
-            result = verify_bundle(args.bundle, args.trusted_key)
+            result = verify_bundle(args.bundle, args.trusted_key, initramfs=initramfs)
         print(_json_bytes(result).decode("ascii"), end="")
         return 0
     except PackageError as error:

@@ -120,6 +120,43 @@ Success prints one bounded JSON object with `status` equal to `created` or
 Refusals exit with code 2 and print a stable reason code on stderr; paths,
 rejected argument values and passphrases are omitted. An interruption exits 130.
 
+## Sign and verify a pinned speaker initramfs
+
+When the payload is an initramfs built with `toolchain/src/mkinitramfs.py`, supply
+the same trusted payload manifest and a separately obtained digest for PID 1.
+Both options work on creation and verification. For example, with the manifest
+from the [composition guide](../../docs/INITRAMFS_PAYLOADS.md) and the expected
+digest in the shell variable `INIT_SHA256`:
+
+```bash
+scripts/update/ffw-package create \
+  --artifact build/speaker.cpio.gz --config .local-real/release.json \
+  --private-key .local-real/release-key.pem --output-dir build/speaker-release \
+  --initramfs-files build/payloads.json --expected-init-sha256 "$INIT_SHA256"
+
+scripts/update/ffw-package verify \
+  --bundle build/speaker-release --trusted-key .local-real/release-public.pem \
+  --initramfs-files build/payloads.json --expected-init-sha256 "$INIT_SHA256"
+```
+
+Before signing, creation checks the copied archive against the `/init` digest,
+all declared paths, modes and file digests, and the canonical devices including
+`dev/random`. It checks the ELF class, endianness, machine, program headers,
+load-segment bounds and executable entry point for PID 1 and either supported
+speaker path (`/franken-speaker` or `/usr/bin/franken-speaker`) when present.
+This profile requires static ELF32 big-endian executables. For MIPS it requires
+the MIPS32r2 architecture flag and rejects n32 and conflicting ABI fields.
+The complete tree must be root-owned. The consumer repeats these checks on
+the artifact bytes bound by the authenticated manifest using its own pins.
+Only archive contents are read, so the original binaries can be offline.
+The `initramfs` result reports the inspected PID-1 digest, target, entry count,
+number of pinned files, and number of inspected speaker executables.
+
+The archive is bounded to 128 MiB compressed and expanded and 64 MiB of total
+payload. Without the two image options, opaque-package hashing and the existing
+FFWM wire format work as before. Image checks do not run the code or qualify its
+float ABI, instruction use, retained kernel, driver contract or physical board.
+
 ## Configuration and admission boundaries
 
 Only `ppc32-be` and `mips32r2-be` are representable by this manifest format.

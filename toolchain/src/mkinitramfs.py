@@ -369,6 +369,27 @@ def verify_initramfs_bytes(
     raw = decompress_archive(archive_bytes)
 
     entries = parse_cpio_bytes(raw)
+    by_name = verify_boot_entries(entries, expected_init_sha256, require_legacy_random)
+    return {
+        "uncompressed_bytes": len(raw),
+        "compressed_bytes": len(archive_bytes) if archive_bytes[:2] == b"\x1f\x8b" else None,
+        "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+        "raw_cpio_sha256": hashlib.sha256(raw).hexdigest(),
+        "init_sha256": by_name["init"]["sha256"],
+        "init_size": by_name["init"]["filesize"],
+        "entry_count": len(entries),
+        "devices": {
+            dev_name: {"mode": oct(by_name[dev_name]["mode"]), "rdev": list(by_name[dev_name]["rdev"])}
+            for dev_name, _, _ in DEFAULT_DEVICE_NODES
+            if dev_name in by_name
+        },
+    }
+
+
+def verify_boot_entries(
+    entries: list[dict[str, Any]], expected_init_sha256: str | None, require_legacy_random: bool,
+) -> dict[str, dict[str, Any]]:
+    """Verify boot entries and return their name index for other image consumers."""
     verify_archive_tree(entries)
     by_name = {e["name"]: e for e in entries}
 
@@ -406,20 +427,7 @@ def verify_initramfs_bytes(
             f"init sha256 mismatch: archive has {init_ent['sha256']}, expected {expected_init_sha256}"
         )
 
-    return {
-        "uncompressed_bytes": len(raw),
-        "compressed_bytes": len(archive_bytes) if archive_bytes[:2] == b"\x1f\x8b" else None,
-        "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
-        "raw_cpio_sha256": hashlib.sha256(raw).hexdigest(),
-        "init_sha256": init_ent["sha256"],
-        "init_size": init_ent["filesize"],
-        "entry_count": len(entries),
-        "devices": {
-            dev_name: {"mode": oct(by_name[dev_name]["mode"]), "rdev": list(by_name[dev_name]["rdev"])}
-            for dev_name, _, _ in DEFAULT_DEVICE_NODES
-            if dev_name in by_name
-        },
-    }
+    return by_name
 
 
 RESERVED_NAMES = frozenset({"init", TRAILER_NAME, *DEFAULT_DIRS, *(name for name, _, _ in DEFAULT_DEVICE_NODES)})
@@ -555,6 +563,13 @@ def verify_manifest_payloads(archive_bytes: bytes, files: list[dict[str, Any]]) 
     entries = parse_cpio_bytes(decompress_archive(archive_bytes))
     verify_archive_tree(entries)
     by_name = {entry["name"]: entry for entry in entries}
+    return verify_manifest_entries(by_name, files)
+
+
+def verify_manifest_entries(
+    by_name: dict[str, dict[str, Any]], files: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Check the complete payload manifest against a parsed, tree-verified index."""
     expected = set(RESERVED_NAMES)
     result = {}
     for item in files:

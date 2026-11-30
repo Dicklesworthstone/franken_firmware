@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -561,6 +562,79 @@ class PackageFilesAndCLI(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertEqual(refused.stdout, "")
         self.assertEqual(json.loads(refused.stderr)["reason"], "unknown_signing_key")
+
+    @staticmethod
+    def _elf(machine: int, flags: int = 0, entry: int = 0x10054) -> bytes:
+        # One four-byte instruction slot in an executable load segment.
+        ident = b"\x7fELF\x01\x02\x01" + bytes(9)
+        header = struct.pack(">HHIIIII6H", 2, machine, 1, entry, 52, 0, flags, 52, 32, 1, 0, 0, 0)
+        segment = struct.pack(">8I", 1, 84, 0x10054, 0, 4, 4, 5, 4)
+        return ident + header + segment + bytes(4)
+
+    def _image(self, init: bytes, speaker: bytes) -> list[str]:
+        from ffw_initramfs import mkinitramfs
+
+        name = "franken-speaker"
+        raw = mkinitramfs.build_cpio_bytes(init, [(name, 0o100755, speaker, None)])
+        self.artifact.write_bytes(mkinitramfs.compress_deterministic_gzip(raw))
+        files = self.root / "pins.json"
+        files.write_text(json.dumps({"schema": mkinitramfs.FILES_SCHEMA, "files": [{
+            "source": "unavailable-build-input", "path": name, "mode": "0755",
+            "sha256": hashlib.sha256(speaker).hexdigest(),
+        }]}))
+        return ["--initramfs-files", str(files), "--expected-init-sha256", hashlib.sha256(init).hexdigest()]
+
+    def test_cli_creates_and_verifies_pinned_target_images_for_both_isas(self) -> None:
+        for isa, machine, flags in (("ppc32-be", 20, 0), ("mips32r2-be", 8, 0x70001000)):
+            with self.subTest(isa=isa):
+                self.config.write_text(json.dumps(dict(configuration(), isa=isa)))
+                elf = self._elf(machine, flags)
+                opts = self._image(elf, elf)
+                bundle = self.root / isa
+                created = self.cli(*self.create_arguments(bundle), *opts)
+                self.assertEqual(created.returncode, 0, created.stderr)
+                verified = self.cli("verify", "--bundle", bundle, "--trusted-key", self.public, *opts)
+                self.assertEqual(verified.returncode, 0, verified.stderr)
+                expected = json.loads(created.stdout)["initramfs"]
+                self.assertEqual(json.loads(verified.stdout)["initramfs"], expected)
+                self.assertEqual(expected["init_elf_target"], isa)
+                self.assertEqual(expected["init_sha256"], opts[-1])
+                self.assertEqual((expected["speaker_executables"], expected["pinned_files"]), (1, 1))
+                self.assertEqual((bundle / "artifact.bin").read_bytes(), self.artifact.read_bytes())
+
+    def test_signed_opaque_package_still_requires_consumer_image_policy(self) -> None:
+        opts = self._image(self._elf(20), self._elf(8, 0x70001000))
+        self.create()
+        verify = ["verify", "--bundle", self.output, "--trusted-key", self.public]
+        for suffix, code in ((opts, "initramfs_elf_target"),
+                             (opts[:2], "invalid_initramfs_options"),
+                             (opts[:-1] + ["0" * 64], "initramfs_tree_mismatch")):
+            with self.subTest(code=code):
+                result = self.cli(*verify, *suffix)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(json.loads(result.stderr)["reason"], code)
+        Path(opts[1]).write_text(json.dumps({"schema": "ffw.initramfs.files.v1", "files": []}))
+        result = self.cli(*verify, *opts)
+        self.assertEqual(json.loads(result.stderr)["reason"], "initramfs_tree_mismatch")
+
+    def test_image_mismatch_prevents_signature_and_descriptor_publication(self) -> None:
+        from ffw_initramfs import InitramfsPolicy
+        for isa, executable, code in (
+            ("ppc32-be", self._elf(20, entry=0x10058), "initramfs_elf_entry"),
+            ("ppc32-be", self._elf(20)[:-1], "initramfs_elf_format"),
+            ("mips32r2-be", self._elf(8, 0x50001000), "initramfs_elf_target"),
+            ("mips32r2-be", self._elf(8, 0x70000020), "initramfs_elf_target"),
+        ):
+            with self.subTest(isa=isa, code=code):
+                self.config.write_text(json.dumps(dict(configuration(), isa=isa)))
+                opts = self._image(executable, executable)
+                policy = InitramfsPolicy.from_options(opts[1], opts[3])
+                bundle = self.root / hashlib.sha256(executable).hexdigest()
+                with mock.patch.object(ffw_crypto.Crypto, "sign", side_effect=AssertionError("signed invalid image")):
+                    self.refused(code, package.create_bundle, self.config, self.artifact,
+                                 self.private, bundle, initramfs=policy)
+                self.assertFalse((bundle / "manifest.ffwm").exists())
+                self.assertFalse((bundle / "bundle.json").exists())
 
     def test_cli_errors_never_echo_argument_values_or_paths(self) -> None:
         marker = "DO-NOT-ECHO-THIS-SECRET"
