@@ -1045,5 +1045,96 @@ class GNUAttributeCases(FixtureCase):
         self.assertFalse(out.exists())
 
 
+class ModuleKernelCases(FixtureCase):
+    def module(self, payload, **options):
+        sections = options.pop("sections", [(1, payload)])
+        defaults = {"machine": 20, "kind": 1, "sections": sections, "names": True}
+        raw, layout = elf_image(**(defaults | options))
+        old = b".MIPS.abiflags\0"
+        return raw.replace(old, b".modinfo\0".ljust(len(old), b"\0")), layout
+
+    def run_report(self, path, *extra, out=None):
+        out = out or self.directory / f"kernel-{self.sequence}.local.json"
+        stderr = io.StringIO()
+        code = ie.main(["module-kernel", "--module", str(path), "--out", str(out), *extra],
+                       stdout=io.StringIO(), stderr=stderr)
+        return code, stderr.getvalue(), out
+
+    def test_legacy_and_vermagic_in_both_target_families(self):
+        release = "2.6.14-rev1"
+        for bits, endian, machine, isa, tags in (
+            (32, "big", 20, "powerpc", ["kernel_version"]),
+            (32, "big", 8, "mips", ["vermagic"]),
+            (64, "little", 62, "x86_64", ["kernel_version", "vermagic"]),
+        ):
+            payload = b"author=PRIVATE-MARKER\0\0" + b"".join(
+                (key + "=" + release + (" SMP mod_unload " if key == "vermagic" else "")).encode() + b"\0"
+                for key in tags)
+            raw, layout = self.module(payload, bits=bits, endian=endian, machine=machine, extended_names=True)
+            path = self.image(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            code, err, out = self.run_report(path, "--expect-sha256", digest, "--expect-release", release)
+            self.assertEqual(code, 0, err)
+            report = json.loads(out.read_text())
+            self.assertEqual((report["isa"], report["word_bits"], report["endianness"]), (isa, bits, endian))
+            self.assertEqual((report["module_target_release"], report["sha256"]), (release, digest))
+            self.assertEqual(report["source"], {"section": ".modinfo", "tags": tags,
+                                                "file_offset": layout["section_data"][0], "size": len(payload)})
+            self.assertNotIn("PRIVATE-MARKER", out.read_text())
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+
+    def test_missing_conflicting_and_malformed_metadata(self):
+        for payload, expected in (
+            (b"license=vermagic=2.6.14\0", "target_absent"),
+            (b"vermagic=2.6.14-rc1 SMP\0kernel_version=2.6.14\0", "target_conflict"),
+            (b"kernel_version=2.6.14\0vermagic=2.6.14-malformed", "module_layout_rejected"),
+            (b"kernel_version=2.4.20 /PRIVATE-MARKER\0", "target_malformed"),
+            (b"vermagic= SMP\0", "target_malformed"),
+            (b"vermagic=2.6.14" + b"x" * 65 + b"\0", "target_malformed"),
+            (b"x" * (256 * 1024) + b"\0", "module_layout_rejected"),
+        ):
+            with self.subTest(expected=expected, length=len(payload)):
+                path = self.image(self.module(payload)[0])
+                code, err, out = self.run_report(path)
+                self.assertEqual(code, 2)
+                self.assertIn(f"error[{expected}]", err)
+                self.assertNotIn("PRIVATE-MARKER", err)
+                self.assertFalse(out.exists())
+
+    def test_only_unique_explicit_relocatable_modinfo_can_declare_a_target(self):
+        payload = b"vermagic=2.6.35\0"
+        raw, layout = self.module(payload)
+        decoy = raw.replace(b".modinfo\0", b".comment\0")
+        # Mutate only section offsets or flags; retain the release bytes for every case.
+        overlapping = replace_number(raw, layout, layout["section_headers"][1] + 16, layout["shoff"])
+        compressed = replace_number(raw, layout, layout["section_headers"][1] + 8, 0x800)
+        for candidate, expected in (
+            (self.module(payload, kind=2)[0], "not_module"),
+            (decoy, "target_absent"),
+            (self.module(payload, sections=[(1, payload), (1, payload)])[0], "module_layout_rejected"),
+            (self.module(payload, sections=[(8, payload)])[0], "module_layout_rejected"),
+            (overlapping, "module_layout_rejected"), (compressed, "module_layout_rejected"),
+        ):
+            code, err, out = self.run_report(self.image(candidate))
+            self.assertEqual(code, 2, err)
+            self.assertIn(f"error[{expected}]", err)
+            self.assertFalse(out.exists())
+
+    def test_output_and_digest_guards_preserve_previous_report(self):
+        path = self.image(self.module(b"vermagic=2.6.14-suffix SMP\0")[0])
+        code, _, out = self.run_report(path)
+        self.assertEqual(code, 0)
+        original = out.read_bytes()
+        for flag, value, error in (("--expect-release", "2.6.14", "target_mismatch"),
+                                   ("--expect-sha256", "0" * 64, "digest_mismatch")):
+            code, err, _ = self.run_report(path, "--overwrite", flag, value, out=out)
+            self.assertEqual(code, 2, err)
+            self.assertIn(error, err)
+            self.assertEqual(out.read_bytes(), original)
+        self.assertEqual(self.run_report(path, out=out)[0], 5)
+        self.assertEqual(self.run_report(path, out=self.directory / "public.json")[0], 5)
+        self.assertEqual(self.run_report(path, out=path)[0], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

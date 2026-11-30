@@ -73,3 +73,18 @@ prints a sanitized board-profile manifest (counts and model-level classes, no
 per-device identifiers) and rejects any output that would contain a value seen
 in the private input. Contract, reason codes and tests: `docs/contracts/e01.md`.
 Keep real captures out of git.
+
+## Identifying a retained module's target kernel
+
+A retained audio or radio module can narrow the guest kernel needed for E03 and E04.
+Read its `.modinfo` declaration from the already-extracted ELF and save the result privately.
+
+    python3 inventory/image_evidence.py module-kernel \
+        --module .local-real/audiodev.o --out .local-real/audio-kernel.json
+
+The report includes the exact target release, ELF architecture, artifact SHA-256 and
+the file offset of the declaration's section. It recognizes Linux 2.4 `kernel_version`
+and the release prefix of `vermagic`. Use `--expect-release` and `--expect-sha256` to
+check a candidate release and pin the artifact. Missing or conflicting declarations
+fail the check. An observed boot and capability probes remain necessary to establish
+the running kernel and driver compatibility.

@@ -392,7 +392,8 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parser():
-    p = _Parser(prog="image_evidence.py", allow_abbrev=False, description=__doc__.split("\n\n")[0])
+    p = _Parser(prog="image_evidence.py", allow_abbrev=False, description=__doc__.split("\n\n")[0],
+                             epilog="For Linux module target evidence use: image_evidence.py module-kernel --help")
     p.add_argument("--image", required=True, metavar="PATH", help="extracted image to measure (only read)")
     p.add_argument("--internal-model-id", required=True, type=int)
     p.add_argument("--build", required=True, help="<major>.<minor>-<build>, e.g. 57.23-74170")
@@ -413,10 +414,122 @@ def _parser():
     return p
 
 
+def _inspect_module(fh, head, size, digest, idm):
+    try:
+        image = idm.ImageRef(sha256=digest)
+        norm = idm.normalize_elf_header(head, image, idm.Source("local:elf-header", "elf_header"))
+    except idm.IdentityError:
+        raise ToolError("elf_header_rejected", "invalid ELF header") from None
+    claims = {c.field: c.value for c in norm.claims}
+    end = "<" if head[5] == 1 else ">"
+    fmt = end + ("HHIIIIIHHHHHH" if head[4] == 1 else "HHIQQQIHHHHHH")
+    fields = struct.unpack_from(fmt, head, 16)
+    if fields[0] != 1 or "arch.isa" not in claims:
+        raise ToolError("not_module", "expected a relocatable ELF for a recognized ISA")
+    sections, programs, shfmt, _ = _elf_tables(fh, head, size, end, fields)
+    headers = list(struct.iter_unpack(shfmt, sections))
+    index = fields[12]
+    if index == 0xffff:
+        index = headers[0][6]
+    if not index:
+        raise ToolError("target_absent", "no section names to locate .modinfo")
+
+    def section_bytes(sh, bound):
+        offset, length = sh[4:6]
+        if length > bound or sh[2] & 0x800 or sh[9]:  # SHF_COMPRESSED or fixed-size elements
+            raise ToolError("module_layout_rejected", "unsupported or oversized module metadata")
+        if offset < fields[7] or any(
+            table and max(offset, start) < min(offset + length, start + len(table))
+            for start, table in ((fields[4], programs), (fields[5], sections))
+        ):
+            raise ToolError("module_layout_rejected", "module metadata overlaps ELF headers")
+        for other in headers[1:]:
+            if other is not sh and other[1] not in (0, 8):  # NULL and NOBITS have no file payload
+                if max(offset, other[4]) < min(offset + length, other[4] + other[5]):
+                    raise ToolError("module_layout_rejected", "module metadata overlaps another section")
+        return _read_at(fh, size, offset, length)
+
+    names = section_bytes(headers[index], 1024 * 1024)
+    if not names.startswith(b"\0") or not names.endswith(b"\0"):
+        raise ToolError("module_layout_rejected", "invalid section-name table")
+    modinfo = None
+    for sh in headers[1:]:
+        if sh[0] >= len(names):
+            raise ToolError("module_layout_rejected", "section name outside the string table")
+        if names.startswith(b".modinfo\0", sh[0]):
+            if modinfo is not None or sh[1] != 1:  # SHT_PROGBITS
+                raise ToolError("module_layout_rejected", "ambiguous or unsupported .modinfo section")
+            modinfo = sh
+    if modinfo is None:
+        raise ToolError("target_absent", "no .modinfo section")
+    raw = section_bytes(modinfo, 256 * 1024)
+    if raw and not raw.endswith(b"\0"):
+        raise ToolError("module_layout_rejected", "unterminated module metadata")
+    release = None
+    tags = set()
+    for row in raw.split(b"\0"):
+        key, sep, value = row.partition(b"=")
+        if key not in (b"vermagic", b"kernel_version"):
+            continue
+        # The Linux 2.4 module.h kernel_version record is just UTS_RELEASE.
+        # In vermagic.h it precedes a space and configuration/architecture data.
+        token = value.partition(b" ")[0] if key == b"vermagic" else value
+        if not sep or len(token) > 64 or not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._+~-]*", token):
+            raise ToolError("target_malformed", "invalid module kernel release declaration")
+        if release is not None and release != token:
+            raise ToolError("target_conflict", "module kernel release declarations disagree")
+        release = token
+        tags.add(key.decode("ascii"))
+    if release is None:
+        raise ToolError("target_absent", "no kernel release declaration in .modinfo")
+    return {
+        "schema": "ffw.module-kernel-target.v1",
+        "sha256": digest,
+        "isa": claims["arch.isa"],
+        "endianness": claims["arch.endianness"],
+        "word_bits": claims["arch.word_bits"],
+        "module_target_release": release.decode("ascii"),
+        "source": {"section": ".modinfo", "file_offset": modinfo[4], "size": modinfo[5], "tags": sorted(tags)},
+    }
+
+
+def _module_kernel_command(argv, rc):
+    parser = _Parser(prog="image_evidence.py module-kernel", allow_abbrev=False,
+                     description="Measure the target kernel declared by an offline relocatable Linux module.")
+    parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="private report under .local-real/ or *.local.*")
+    parser.add_argument("--expect-sha256", help="require this exact module digest")
+    parser.add_argument("--expect-release", help="require this exact release, including its suffix")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args(argv)
+    out = args.out.resolve()
+    if not rc._is_private_location(out) or out == args.module.resolve():
+        raise ToolError("invalid_output", "use a separate private report path", 5)
+    if not out.parent.is_dir():
+        raise ToolError("invalid_output", "output parent directory does not exist", 5)
+    idm = rc._sibling("identity")
+    digest, _, report = _read_image(args.module, lambda *args: _inspect_module(*args, idm))
+    if args.expect_sha256 is not None and digest != args.expect_sha256.lower():
+        raise ToolError("digest_mismatch", "module digest differs from expected SHA-256")
+    if args.expect_release is not None and report["module_target_release"] != args.expect_release:
+        raise ToolError("target_mismatch", "module release differs from expected release")
+    data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("ascii")
+    try:
+        rc.write_atomic(out, data, args.overwrite, 0o600)
+    except rc.E01Error as exc:
+        raise ToolError(exc.code, exc.message, 5) from None
+    except OSError:
+        raise ToolError("output_unwritable", "could not write private module report", 5) from None
+    return 0
+
+
 def main(argv=None, stdout=None, stderr=None) -> int:
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
     try:
         try:
+            argv = sys.argv[1:] if argv is None else argv
+            if argv[:1] == ["module-kernel"]:
+                return _module_kernel_command(argv[1:], _reconcile())
             args = _parser().parse_args(argv)
         except SystemExit as e:
             return e.code if isinstance(e.code, int) else 2
