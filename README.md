@@ -357,6 +357,14 @@ cancellation publishes no complete or partial WAV output; private staging and
 diagnostics remain available. The final publication is the completion boundary:
 a signal arriving after a result is published does not retract that result.
 
+Ordinary playback failures also request and independently observe `STOP` before
+retiring owned processes. This covers failed admission, uncertain `START` writes,
+source or subprocess errors, and rejected completion checks. The original error
+remains the command's failure reason. After cleanup, `failure-stop.json` records
+the phase, a bounded error category, and each member's confirmed stop or remaining
+uncertainty. An unresponsive or malformed member cannot hide a healthy sibling's
+response, and forced process cleanup never counts as an acknowledged output stop.
+
 A `harness` build can render the same program through several synthetic board
 profiles in one group. List profiles in member order. For example:
 

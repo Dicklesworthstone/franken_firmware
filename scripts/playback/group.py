@@ -56,7 +56,7 @@ class _CancellableChildren(Children):
 
 
 class _RunControl:
-    """Track the exact child protocol stage needed to acknowledge cancellation."""
+    """Track the child protocol stage needed to stop failed or cancelled playback."""
 
     def __init__(self, cancellation):
         self.cancellation = cancellation
@@ -82,16 +82,74 @@ class _RunControl:
         supervisor = (Children(directory, CHILD_TIMEOUT_MS / 1000 + 5)
                       if self.cancellation is None else
                       _CancellableChildren(directory, CHILD_TIMEOUT_MS / 1000 + 5, self.check))
-        with supervisor as children:
-            try:
-                self.check()
-                yield children
-            except PlaybackCancelled:
-                self.suspend()
-                self.stopped = stop_group(children, self.receivers, self.profiles,
-                                          self.frames, self.anchor_ns, self.started_members,
-                                          self.end_permitted, sender=self.sender)
-                raise
+        failure = None
+        try:
+            with supervisor as children:
+                try:
+                    self.check()
+                    yield children
+                except PlaybackCancelled:
+                    self.suspend()
+                    self.stopped = stop_group(children, self.receivers, self.profiles,
+                                              self.frames, self.anchor_ns, self.started_members,
+                                              self.end_permitted, sender=self.sender)
+                    raise
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    failure = error
+                    # An ordinary source/protocol failure owns the terminal
+                    # result. Later signals must not interrupt its bounded STOP
+                    # observations or turn process retirement into output proof.
+                    self.suspend()
+                    self.stop_after_failure(children)
+                    raise
+        finally:
+            if failure is not None:
+                # Children has now retired its owned process groups and retained
+                # any cleanup failures. Keep those separate from STOP evidence.
+                try:
+                    self.record_failure(failure)
+                except OSError:
+                    failure.failure_report = None
+
+    def stop_after_failure(self, children):
+        try:
+            self.stopped = stop_group(children, self.receivers, self.profiles,
+                                      self.frames, self.anchor_ns, self.started_members,
+                                      self.end_permitted, sender=self.sender)
+        except Exception:
+            # A broken observer must neither replace the original failure nor
+            # grant success based on the cleanup that follows this handler.
+            self.stopped = {
+                "started_members": sorted(self.started_members), "stopped_members": [],
+                "completed_members": [],
+                "unstarted_members": sorted(set(self.receivers) - self.started_members),
+                "member_errors": {str(member): "stop_observation_failed"
+                                  for member in self.started_members},
+                "sender": {"state": "not_started" if self.sender is None else "incomplete",
+                           "stop_requested": False},
+                "stop_confirmed": False, "stop_observation_failed": True,
+            }
+
+    def record_failure(self, error):
+        if self.directory is None:
+            return
+        # Retain stable categories, never a free-form exception containing source
+        # paths, subprocess argv, credentials, or unbounded child diagnostics.
+        kind = ("decoder_failed" if isinstance(error, DecoderError) else
+                "transport_failed" if isinstance(error, WaveTransferError) else
+                "io_failed" if isinstance(error, OSError) else
+                "process_failed" if isinstance(error, subprocess.SubprocessError) else
+                "validation_failed")
+        report = {"schema": "ffw.host-group-failure-stop.v1", "failure_kind": kind,
+                  "phase": self.phase, "frames": self.frames, "anchor_ns": self.anchor_ns,
+                  **self.stopped}
+        if getattr(error, "cleanup_failed", False) or (self.directory / "cleanup-errors.json").exists():
+            report["cleanup_failed"] = True
+            report["stop_confirmed"] = False
+        error.failure_report = report
+        with (self.directory / "failure-stop.json").open("x", encoding="utf-8") as output:
+            json.dump(report, output, sort_keys=True)
+            output.write("\n")
 
     def record_cancellation(self, error):
         self.suspend()
