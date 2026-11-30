@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import lru_cache
 import hashlib
 import hmac
+import io
 import math
 import os
 import select
@@ -107,9 +107,8 @@ def read_wave(path, *, start_frame=0, frame_count=None) -> WaveClip:
     return WaveClip(data, start_frame, total)
 
 
-def _packet(pcm, seq, stream, epoch, anchor, key):
+def _packet(little, seq, stream, epoch, anchor, key):
     start = seq * BLOCK_FRAMES
-    little = pcm[start * FRAME_BYTES:(start + BLOCK_FRAMES) * FRAME_BYTES]
     big = bytearray(len(little))
     big[::2], big[1::2] = little[1::2], little[::2]
     stamp = anchor + start * 1_000_000_000 // RATE
@@ -129,6 +128,7 @@ class _Peer:
     accepted_reports: int = 0
     rejected_reports: int = 0
     failure: str | None = None
+    waiting_input: bool = False
 
     def credit(self, report, key, stream, epoch):
         if (len(report) == 48 and report[:5] == b"FFWR\x01"
@@ -173,16 +173,90 @@ class WaveTransferError(ValueError):
         self.peers = {state.number: state.counts() for state in states}
 
 
-def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
-    """Publish through the supplied socket; return only after final addressed N01 credit.
+class _PipeSource:
+    """Nonblocking reads of exactly one N01 payload at a time from a binary pipe."""
+    def __init__(self, fileobj):
+        self.fd = fileobj.fileno()
+        if isinstance(fileobj, io.TextIOBase) or not stat.S_ISFIFO(os.fstat(self.fd).st_mode):
+            raise ValueError("expected a binary pipe for raw PCM")
+        # BufferedReader.read1 never requests more than n bytes from the underlying
+        # pipe. It also preserves bytes already buffered by a caller before entry.
+        self.read = getattr(fileobj, "read1", fileobj.read)
+        self.poll = select.poll()
+        self.poll.register(self.fd, select.POLLIN)
+        self.partial = bytearray()
+        self.digest = hashlib.sha256()
+        self.next_seq = 0
 
-    The receiver capture separately proves N04 actually prepared each block. Time
-    and allocation bounds apply even when a member never reports or sends noise.
+    def block(self, seq, size):
+        if seq != self.next_seq:
+            raise ValueError("streaming source was asked for a nonsequential block")
+        interruptions = 0
+        while len(self.partial) < size:
+            try:
+                data = self.read(size - len(self.partial))
+            except InterruptedError:
+                interruptions += 1
+                if interruptions > 16:
+                    raise OSError("repeated interruptions reading PCM pipe")
+                continue
+            except BlockingIOError:
+                return None
+            if data is None:
+                return None
+            if not isinstance(data, bytes):
+                raise ValueError("expected binary PCM pipe data")
+            if not data:
+                # BufferedReader.read1 may return b"" on EAGAIN. A hung-up pipe
+                # can still contain the producer's final bytes; drain those first.
+                events = self.poll.poll(0)
+                if not events:
+                    return None
+                if events[0][1] & select.POLLIN:
+                    continue
+                raise EOFError("PCM pipe ended before the declared frame count")
+            self.partial.extend(data)
+        block = bytes(self.partial)
+        self.partial.clear()
+        self.digest.update(block)
+        self.next_seq += 1
+        return block
+
+
+def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
+    """Read exactly frames of raw stereo 48 kHz signed LE16 PCM while publishing.
+
+    The caller retains the pipe, its blocking mode, and any data after the
+    declared horizon. Return the source PCM SHA-256 and per-peer credit counters.
     """
+    source = _PipeSource(fileobj)
+    previous = os.get_blocking(source.fd)
+    os.set_blocking(source.fd, False)
+    try:
+        counts = _publish(sock, frames, source.block, peers, key=key, stream=stream, epoch=epoch,
+                          anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd)
+        return source.digest.hexdigest(), counts
+    finally:
+        os.set_blocking(source.fd, previous)
+
+
+def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
+    """Publish cached PCM through the supplied socket and await final N01 credit."""
     if not isinstance(clip.pcm, bytes) or len(clip.pcm) % FRAME_BYTES:
         raise ValueError("invalid PCM sample geometry")
-    if (not 1 <= clip.frames <= MAX_FRAMES or type(anchor_ns) is not int or anchor_ns < MARGIN_NS
-            or anchor_ns + (clip.frames - 1) * 1_000_000_000 // RATE > 1 << 62):
+
+    def block(seq, size):
+        start = seq * BLOCK_FRAMES * FRAME_BYTES
+        return clip.pcm[start:start + size]
+
+    return _publish(sock, clip.frames, block, peers, key=key, stream=stream, epoch=epoch,
+                    anchor_ns=anchor_ns, timeout=timeout, input_fd=None)
+
+
+def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, timeout, input_fd):
+    # The receiver capture separately proves N04 actually prepared each block.
+    if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES or type(anchor_ns) is not int or anchor_ns < MARGIN_NS
+            or anchor_ns + (frames - 1) * 1_000_000_000 // RATE > 1 << 62):
         raise ValueError("frame count or presentation timeline outside the finite transport limits")
     if (not isinstance(key, bytes) or len(key) != 32 or type(stream) is not int
             or not 1 <= stream < 1 << 64 or type(epoch) is not int or not 0 <= epoch < 1 << 64
@@ -199,10 +273,25 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
         raise ValueError("cannot map presentation clock")
     anchor = (after + before) // 2 + anchor_ns - wall
     end = after + int(timeout * 1_000_000_000)
-    blocks = (clip.frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
-    @lru_cache(maxsize=WINDOW)
-    def packet(seq):
-        return _packet(clip.pcm, seq, stream, epoch, anchor_ns, key)
+    blocks = (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
+    # A peer can be at most (250 - 50) ms behind another and still meet its
+    # send cutoff: fewer than 38 blocks. Keep 64 sealed datagrams regardless
+    # of stream duration. Stalled members cannot delay a healthy peer's source.
+    packets = {}
+    next_seq = 0
+
+    def next_packet(seq):
+        nonlocal next_seq
+        if seq not in packets:
+            count = min(BLOCK_FRAMES, frames - seq * BLOCK_FRAMES)
+            little = read_block(seq, count * FRAME_BYTES)
+            if little is None:
+                return None
+            packets[seq] = _packet(little, seq, stream, epoch, anchor_ns, key)
+            next_seq += 1
+            if len(packets) > 64:
+                del packets[seq - 64]
+        return packets[seq]
 
     previous = sock.gettimeout()
     sock.setblocking(False)
@@ -227,6 +316,7 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
                 return {s.number: s.counts() for s in states}
             wake = end
             progress = False
+            waiting_for_pipe = False
             for state in states:
                 seq = state.sent_packets
                 if seq == blocks or state.failure is not None:
@@ -235,7 +325,7 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
                 now = time.monotonic_ns()
                 cutoff = stamp - MARGIN_NS
                 if now >= cutoff:
-                    state.failure = "send_deadline"
+                    state.failure = "source_starved" if state.waiting_input else "send_deadline"
                     progress = True
                     continue
                 if seq - state.consumed_next >= WINDOW:
@@ -245,7 +335,28 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
                 if now < due:
                     wake = min(wake, due)
                     continue
-                wire = packet(seq)
+                if seq < next_seq - 64:
+                    state.failure = "source_window_expired"
+                    progress = True
+                    continue
+                try:
+                    wire = next_packet(seq)
+                except EOFError as error:
+                    for member in states:
+                        if member.failure is None and member.sent_packets < blocks:
+                            member.failure = "source_eof"
+                    raise WaveTransferError(str(error), states) from error
+                state.waiting_input = wire is None
+                if wire is None:
+                    waiting_for_pipe = True
+                    wake = min(wake, cutoff)
+                    continue
+                # Time may have elapsed while ingesting fragmented PCM and sealing
+                # the datagram. Recheck admission at the actual send boundary.
+                if time.monotonic_ns() >= min(end, cutoff):
+                    state.failure = "send_deadline"
+                    progress = True
+                    continue
                 try:
                     wrote = sock.sendto(wire, state.media)
                 except BlockingIOError:
@@ -260,9 +371,16 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0):
                     progress = True
                     continue
                 state.sent_packets += 1
-                state.sent_frames += min(BLOCK_FRAMES, clip.frames - seq * BLOCK_FRAMES)
+                state.sent_frames += min(BLOCK_FRAMES, frames - seq * BLOCK_FRAMES)
                 progress = True
             if not progress:
-                select.select([sock], [], [], max(0, wake - time.monotonic_ns()) / 1_000_000_000)
+                poll = select.poll()
+                poll.register(sock, select.POLLIN)
+                if waiting_for_pipe:
+                    poll.register(input_fd, select.POLLIN)
+                try:
+                    poll.poll(max(0, wake - time.monotonic_ns() + 999_999) // 1_000_000)
+                except InterruptedError:
+                    continue
     finally:
         sock.settimeout(previous)

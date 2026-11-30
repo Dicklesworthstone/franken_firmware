@@ -24,7 +24,7 @@ from run_loopback import Children, loopback_address
 import protected
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
-from wave_source import WaveTransferError, publish, read_wave
+from wave_source import WaveTransferError, publish, publish_stream, read_wave
 
 CHILD_TIMEOUT_MS = 60_000
 
@@ -152,22 +152,55 @@ def finish_receivers(children, receivers, frames, profiles):
             raise ValueError(f"member {member} did not acknowledge the complete program")
 
 
-def play(binary: Path, source: Path, members: int, directory: Path, *,
-         wav_start_frame=None, wav_frames=None, profiles=None) -> dict:
+def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles)
+        # Includes the future anchor and final feedback, also for a full 1M-frame
+        # protected run that lasts longer than the publisher's short-run default.
+        timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
+                  "timeout": frames / RATE + 6.0}
+        try:
+            if pipe is None:
+                details["transport"] = publish(sock, clip, peers, **timing)
+            else:
+                digest, counts = publish_stream(sock, pipe, frames, peers, **timing)
+                details.update(source_pcm_sha256=digest, transport=counts)
+        except WaveTransferError as error:
+            with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
+                json.dump({"reason": str(error), "peers": error.peers}, report, sort_keys=True)
+                report.write("\n")
+            raise
+    return anchor
+
+
+def play(binary: Path, source: Path | None, members: int, directory: Path, *,
+         wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
     selected = tuple(profiles) if profiles is not None else ("prepared",) * members
     if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
         raise ValueError("select one profile per member from prepared, play1, play5")
     by_member = dict(enumerate(selected, 1))
+    if (source is None) == (pcm_input is None):
+        raise ValueError("choose a source file or a PCM pipe")
+    if pcm_input is not None and (type(pcm_frames) is not int or
+                                  wav_frames is not None or wav_start_frame is not None):
+        raise ValueError("a PCM pipe requires --pcm-frames and accepts no WAV range")
+    if pcm_input is None and pcm_frames is not None:
+        raise ValueError("--pcm-frames requires --pcm-stdin")
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
     directory = directory.absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    wave_input = (source.suffix.lower() in {".wav", ".wave"} or
+    wave_input = source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
-    if wave_input:
+    clip = None
+    if pcm_input is not None:
+        frames = pcm_frames
+        details = {"codec": "pcm-s16le", "input": "stdin"}
+    elif wave_input:
         clip = read_wave(source, start_frame=0 if wav_start_frame is None else wav_start_frame,
                          frame_count=wav_frames)
         frames = clip.frames
@@ -186,22 +219,13 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with Children(directory, CHILD_TIMEOUT_MS / 1000 + 5) as children:
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options)
-        if wave_input:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.bind(("127.0.0.1", 0))
-                anchor = start_timeline(children, receivers, sock.getsockname(), frames, by_member)
-                try:
-                    details["transport"] = publish(sock, clip, peers, key=key, stream=stream,
-                                                   epoch=1, anchor_ns=anchor)
-                except WaveTransferError as error:
-                    with (directory / "transport-failure.json").open("x", encoding="utf-8") as report:
-                        json.dump({"reason": str(error), "peers": error.peers}, report, sort_keys=True)
-                        report.write("\n")
-                    raise
+        if pcm_input is not None or clip is not None:
+            anchor = send_pcm(children, clip, pcm_input, frames, peers, receivers, by_member,
+                              key, stream, directory, details)
         else:
             anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member)
         finish_receivers(children, receivers, frames, by_member)
-    if not wave_input:
+    if "source_sha256" in details:
         with owned.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != info.sha256:
                 raise ValueError("owned input changed during playback")
@@ -220,7 +244,7 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
         else:
             output = protected.export_capture(capture, wav, frames=frames, anchor_ns=anchor, board=profile)
         outputs[name] = {"file": f"{name}.wav", "profile": profile, **output}
-    if wave_input and prepared_hashes and prepared_hashes != {clip.sha256}:
+    if "source_pcm_sha256" in details and prepared_hashes and prepared_hashes != {details["source_pcm_sha256"]}:
         raise ValueError("receiver samples differ from the source PCM")
     if len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
@@ -235,7 +259,10 @@ def play(binary: Path, source: Path, members: int, directory: Path, *,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--input", required=True, type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--input", type=Path, help="finite MP3, Ogg Vorbis, or PCM WAV")
+    inputs.add_argument("--pcm-stdin", action="store_true", help="stream headerless 48 kHz stereo S16LE from a pipe")
+    parser.add_argument("--pcm-frames", type=int, help="exact finite frame horizon for --pcm-stdin")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
     parser.add_argument("--profiles", help="one comma-separated profile per member: prepared, play1, play5")
     parser.add_argument("--output-dir", required=True, type=Path, help="new private run directory")
@@ -246,7 +273,8 @@ def main(argv=None):
         profiles = args.profiles.split(",") if args.profiles is not None else None
         members = args.members if args.members is not None else (len(profiles) if profiles is not None else 2)
         result = play(args.binary, args.input, members, args.output_dir, profiles=profiles,
-                      wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames)
+                      wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
+                      pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)
         return 1

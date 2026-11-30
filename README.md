@@ -225,6 +225,21 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
+For an external decoder, pipe interleaved signed 16-bit little-endian PCM at
+48 kHz, stereo, directly into the coordinator. Declare the exact frame horizon.
+This example sends four seconds from a local audio file through two receivers:
+
+```bash
+ffmpeg -v error -i program.flac -t 4 -f s16le -ac 2 -ar 48000 pipe:1 | \
+  python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+    --pcm-stdin --pcm-frames 192000 --members 2 --output-dir build/pipe-group-001
+```
+
+The coordinator sends blocks as they arrive, applies per-member credit, and
+hashes the original samples. It consumes exactly the declared range. Early
+EOF and missed send deadlines fail the group. Each prepared output must
+match the input hash before the group becomes visible in `audio/`.
+
 A `harness` build can render the same program through several synthetic board
 profiles in one group. List profiles in member order. For example:
 

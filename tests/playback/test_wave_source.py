@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -176,6 +177,104 @@ class WaveSourceTests(unittest.TestCase):
         peer = caught.exception.peers[9]
         self.assertEqual((peer["sent_frames"], peer["consumed_next"], peer["accepted_reports"],
                           peer["rejected_reports"], peer["failure"]), (1, 0, 0, 2, "transfer_timeout"))
+
+    def pipe(self, buffering=0):
+        r, w = os.pipe()
+        reader = os.fdopen(r, "rb", buffering=buffering)
+        writer = os.fdopen(w, "wb", buffering=0)
+        self.addCleanup(reader.close)
+        self.addCleanup(writer.close)
+        return reader, writer
+
+    def test_live_pipe_sends_first_block_before_producer_releases_tail(self):
+        sender, media, control = [self.udp() for _ in range(3)]
+        reader, writer = self.pipe(buffering=4096)
+        frames = 518
+        data = signal(frames)
+        anchor = time.time_ns() + 450_000_000
+        # The producer intentionally cannot finish until an actual receiver gets
+        # the first datagram. Leave the writer open even after the declared tail.
+        writer.write(data[:1024])
+        def receiver_producer():
+            received = bytearray()
+            for seq in range(3):
+                wire, remote = media.recvfrom(2048)
+                status, fields = reference.decode(wire)
+                self.assertEqual((status, fields["seq"], remote), ("ACCEPT", seq, sender.getsockname()))
+                received.extend(b"".join(struct.pack("<h", x) for x, in struct.iter_unpack(">h", fields["payload"])))
+                control.sendto(feedback(3, seq + 1), remote)
+                if seq == 0:
+                    writer.write(data[1024:1027])
+                    time.sleep(0.005)
+                    writer.write(data[1027:] + b"next-segment")
+            self.assertEqual(bytes(received), data)
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(receiver_producer)
+            digest, counts = source.publish_stream(sender, reader, frames, {3:(media.getsockname(), control.getsockname())},
+                                                    key=KEY, stream=STREAM, epoch=EPOCH, anchor_ns=anchor, timeout=3)
+            worker.result()
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        self.assertEqual((counts[3]["sent_frames"], counts[3]["consumed_next"]), (frames, 3))
+        self.assertTrue(os.get_blocking(reader.fileno()))
+        # Reading from the raw descriptor proves that the buffered input did
+        # not prefetch even one byte of the next logical source.
+        os.set_blocking(reader.fileno(), False)
+        self.assertEqual(os.read(reader.fileno(), 12), b"next-segment")
+
+    def test_short_pipe_fails_with_partial_frame_and_no_false_block(self):
+        sender, media, control = [self.udp() for _ in range(3)]
+        reader, writer = self.pipe()
+        writer.write(signal(256) + b"odd")
+        writer.close()
+        with self.assertRaises(source.WaveTransferError) as raised:
+            source.publish_stream(sender, reader, 257, {1:(media.getsockname(), control.getsockname())},
+                                  key=KEY, stream=STREAM, epoch=EPOCH, anchor_ns=time.time_ns()+350_000_000)
+        state = raised.exception.peers[1]
+        self.assertEqual((state["sent_frames"], state["sent_packets"], state["failure"]), (256, 1, "source_eof"))
+        self.assertTrue(os.get_blocking(reader.fileno()))
+
+    def test_live_stalled_producer_expires_at_send_deadline(self):
+        sender, media, control = [self.udp() for _ in range(3)]
+        reader, writer = self.pipe(buffering=4096)
+        writer.write(b"partial")
+        with self.assertRaises(source.WaveTransferError) as raised:
+            source.publish_stream(sender, reader, 256, {1:(media.getsockname(), control.getsockname())},
+                                  key=KEY, stream=STREAM, epoch=EPOCH, anchor_ns=time.time_ns()+300_000_000,
+                                  timeout=3)
+        state = raised.exception.peers[1]
+        self.assertEqual((state["sent_frames"], state["failure"]), (0, "source_starved"))
+        self.assertTrue(os.get_blocking(reader.fileno()))
+
+    def test_prebuffered_pipe_restores_nonblocking_mode_and_handles_interrupt(self):
+        sender, media, control = [self.udp() for _ in range(3)]
+        reader, writer = self.pipe(buffering=4096)
+        data = signal(2)
+        writer.write(data + b"tail")
+        self.assertTrue(reader.peek(1).startswith(data))
+        os.set_blocking(reader.fileno(), False)
+        class InterruptOnce:
+            def __init__(self):
+                self.interrupted = False
+
+            def fileno(self):
+                return reader.fileno()
+
+            def read(self, n):
+                if not self.interrupted:
+                    self.interrupted = True
+                    raise InterruptedError()
+                return reader.read1(n)
+
+        source_input = InterruptOnce()
+        anchor = time.time_ns() + 350_000_000
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(self.receiver, media, control, sender.getsockname(), 1, source.WaveClip(data, 0, 2), anchor)
+            digest, _ = source.publish_stream(sender, source_input, 2, {1:(media.getsockname(), control.getsockname())},
+                                              key=KEY, stream=STREAM, epoch=EPOCH, anchor_ns=anchor)
+            worker.result()
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        self.assertFalse(os.get_blocking(reader.fileno()))
+        self.assertEqual(reader.read1(4), b"tail")
 
     def test_refuses_external_aliased_or_unbound_endpoints(self):
         sender, member = self.udp(), self.udp()

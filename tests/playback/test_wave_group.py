@@ -107,6 +107,10 @@ def receive(args):
             payload = block["payload"]
             length = min(256, frames - position)
             assert len(payload) == length * 4
+            if (peer == 1 and sequence == 0
+                    and os.environ.get("FFW_TEST_WAVE_SIGNAL_FIRST") == "1"):
+                marker = Path(options["--output"]).parent / "first-datagram.sha256"
+                marker.write_text(hashlib.sha256(payload).hexdigest(), encoding="ascii")
             if poisoned and not sequence:
                 # Both trusted test receivers corrupt the same first sample after MAC validation.
                 payload = bytes([payload[0] ^ 1]) + payload[1:]
@@ -228,6 +232,73 @@ class WaveGroupTests(unittest.TestCase):
                 for peer in range(1, 4):
                     logs = json.loads((out / f"member-{peer}.events.json").read_text())
                     self.assertIs(logs[-1]["finish_permitted"], True)
+
+    def pipe_command(self, out, frames):
+        return [sys.executable, str(ROOT / "scripts/playback/group.py"),
+                "--binary", str(self.receiver), "--pcm-stdin", "--pcm-frames", str(frames),
+                "--members", "2", "--output-dir", str(out)]
+
+    def test_pipe_publishes_before_last_input_and_finishes_without_eof(self):
+        frames = 6 * 256 + 19
+        pcm = self.make_program(frames)
+        prefix = 2 * 256 * 4
+        out = self.directory / "streamed"
+        marker = out / "first-datagram.sha256"
+        with subprocess.Popen(self.pipe_command(out, frames), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={**os.environ, "FFW_TEST_WAVE_SIGNAL_FIRST": "1"}) as proc:
+            try:
+                proc.stdin.write(pcm[:prefix])
+                proc.stdin.flush()
+                deadline = time.monotonic() + 9
+                while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                if proc.poll() is not None:
+                    self.fail(proc.stderr.read().decode())
+                self.assertTrue(marker.exists(), "first authenticated datagram waited for later input")
+                # Only now can any process receive the rest of the declared program.
+                proc.stdin.write(pcm[prefix:])
+                proc.stdin.flush()
+                proc.wait(timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr.read().decode())
+                result = json.loads(proc.stdout.read())
+            finally:
+                # On failure, deliver EOF so the coordinator can retire its own
+                # children. The success path has already returned with stdin open.
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+        first_be = b"".join(struct.pack(">hh", *pair) for pair in struct.iter_unpack("<hh", pcm[:256 * 4]))
+        self.assertEqual(marker.read_text(), hashlib.sha256(first_be).hexdigest())
+        self.assertEqual(result, json.loads((out / "audio/session.json").read_text()))
+        self.assertEqual(result["frames"], frames)
+        self.assertEqual(result["source_pcm_sha256"], hashlib.sha256(pcm).hexdigest())
+        self.assertEqual(set(result["members"]), {"member-1", "member-2"})
+        for item in result["members"].values():
+            with wave.open(str(out / "audio" / item["file"]), "rb") as wav:
+                self.assertEqual(wav.getparams()[:4], (2, 2, 48000, frames))
+                self.assertEqual(wav.readframes(frames), pcm)
+
+    def test_short_pcm_pipe_cannot_publish_a_partial_group(self):
+        out = self.directory / "short-pipe"
+        # Only the final sample of the second stereo frame block is missing.
+        pcm = self.make_program(257)[:-2]
+        cmd = subprocess.run(self.pipe_command(out, 257), input=pcm, capture_output=True,
+                             env={**os.environ, "FFW_TEST_WAVE_SIGNAL_FIRST": "1"}, timeout=15)
+        self.assertNotEqual(cmd.returncode, 0)
+        self.assertIn(b"ended before the declared frame count", cmd.stderr)
+        failure = json.loads((out / "transport-failure.json").read_text())
+        self.assertEqual(set(failure["peers"]), {"1", "2"})
+        self.assertTrue(all(peer["failure"] == "source_eof" for peer in failure["peers"].values()))
+        self.assertFalse((out / "audio").exists())
+        self.assertFalse((out / "preparing").exists())
 
     def test_matching_corruption_on_all_receivers_fails_source_comparison(self):
         self.make_program(259)
