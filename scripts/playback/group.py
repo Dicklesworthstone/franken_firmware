@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one finite local source through the speaker's localhost group transport."""
+"""Run a finite local source or gapless playlist through localhost group transport."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE.parents[1] / "tests/source_runtime"))
 from run_group import good_receiver, require_peer_drained, sender_views
 from run_loopback import Children, loopback_address
 import protected
+import playlist
 from decoder import DecodedSource, DecoderError
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
@@ -297,6 +298,8 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
                         counts["accepted_reports"] > 0}
             digest = clip.sha256 if clip is not None else getattr(error, "source_pcm_sha256", None)
             diagnostic = {"reason": str(error), "peers": error.peers}
+            if "playlist" in details:
+                diagnostic["playlist"] = details["playlist"]
             if complete_source is not None:
                 try:
                     diagnostic["decoder"] = complete_source()
@@ -322,15 +325,19 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 def play(binary: Path, source: Path | None, members: int, directory: Path, *,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
-         pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None) -> dict:
+         pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
+         playlist_path=None) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
     selected = tuple(profiles) if profiles is not None else ("prepared",) * members
     if len(selected) != members or any(p not in {"prepared", *protected.BOARD_CHANNELS} for p in selected):
         raise ValueError("select one profile per member from prepared, play1, play5")
     by_member = dict(enumerate(selected, 1))
-    if (source is None) == (pcm_input is None):
-        raise ValueError("choose a source file or a PCM pipe")
+    if sum(value is not None for value in (source, pcm_input, playlist_path)) != 1:
+        raise ValueError("choose a source file, PCM pipe or playlist")
+    if playlist_path is not None and any(value is not None for value in (
+            wav_start_frame, wav_frames, pcm_frames, decode_frames, decode_start_frame)):
+        raise ValueError("a playlist declares its own track ranges; no WAV, PCM or decode range flags")
     if pcm_input is not None and (type(pcm_frames) is not int or
                                   wav_frames is not None or wav_start_frame is not None):
         raise ValueError("a PCM pipe requires --pcm-frames and accepts no WAV range")
@@ -348,8 +355,8 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         if (type(decode_start_frame) is not int or decode_start_frame < 0
                 or decode_start_frame > (1 << 63) - 1 - decode_frames):
             raise ValueError("decoded source start outside supported range")
-    elif decode_start_frame is not None or decoder_binary is not None:
-        raise ValueError("--decode-start-frame and --decoder-binary require --decode-frames")
+    elif decode_start_frame is not None or (decoder_binary is not None and playlist_path is None):
+        raise ValueError("--decode-start-frame requires --decode-frames; --decoder-binary requires decoding or a playlist")
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("PCM delivery requires one or two copies")
     if pcm_copies == 2 and any(profile != "prepared" for profile in selected):
@@ -358,15 +365,27 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
         raise ValueError("--pcm-copies 2 requires prepared receivers")
     wave_input = not decoded and source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
-    if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded:
-        raise ValueError("--pcm-copies requires a WAV source, --decode-frames or --pcm-stdin")
+    if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded and playlist_path is None:
+        raise ValueError("--pcm-copies requires a WAV source, --decode-frames, --pcm-stdin or --playlist")
+    if playlist_path is not None:
+        specification = playlist.read_manifest(playlist_path)
+        # Reject a playlist that cannot fit every selected receiver before any
+        # decoder is launched or private run directory is created.
+        validate_session(specification.frames, time.time_ns() + 2_000_000_000, by_member)
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
     directory = directory.absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     clip = None
-    if pcm_input is not None:
+    if playlist_path is not None:
+        prepared = playlist.prepare(specification, directory,
+                                    executable="ffmpeg" if decoder_binary is None else decoder_binary)
+        clip = prepared.clip
+        frames = clip.frames
+        details = {"codec": "pcm-s16le", "input": "playlist", "source_pcm_sha256": clip.sha256,
+                   "playlist": prepared.metadata()}
+    elif pcm_input is not None:
         frames = pcm_frames
         details = {"codec": "pcm-s16le", "input": "stdin"}
     elif decoded:
@@ -436,6 +455,7 @@ def main(argv=None):
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input", type=Path, help="finite MP3, Ogg Vorbis, or PCM WAV")
     inputs.add_argument("--pcm-stdin", action="store_true", help="stream headerless 48 kHz stereo S16LE from a pipe")
+    inputs.add_argument("--playlist", type=Path, help="local JSON playlist of exact excerpts on one gapless timeline")
     parser.add_argument("--pcm-frames", type=int, help="exact finite frame horizon for --pcm-stdin")
     parser.add_argument("--decode-frames", type=int,
                         help="decode this exact number of 48 kHz stereo frames from a local file with FFmpeg")
@@ -457,7 +477,8 @@ def main(argv=None):
                       wav_start_frame=args.wav_start_frame, wav_frames=args.wav_frames,
                       pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
                       pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
-                      decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary)
+                      decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
+                      playlist_path=args.playlist)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"group playback failed: {error}", file=sys.stderr)
         return 1

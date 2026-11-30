@@ -248,6 +248,51 @@ records the input hash, canonical range, output hash and verified decoder status
 This is a host decoding option; it does not admit another native firmware codec
 or a provider session. The existing finite receiver limits still apply.
 
+### Play exact track transitions on one timeline
+
+Use `--playlist` to concatenate local excerpts into one gapless group program.
+Create a JSON manifest such as `playlist.json`; relative source paths are
+relative to that manifest, and every range uses canonical 48 kHz stereo frames:
+
+```json
+{
+  "schema": "ffw.playlist.v1",
+  "tracks": [
+    {"path": "first.wav", "start_frame": 37, "frames": 96001},
+    {"path": "second.flac", "start_frame": 101, "frames": 95999}
+  ]
+}
+```
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --playlist playlist.json --members 2 --output-dir build/playlist-group-001
+```
+
+The coordinator snapshots every input, then uses one supervised FFmpeg decoder
+at a time to prepare and verify every excerpt before starting any receiver.
+It joins the exact samples before transport packetization: a track can end
+inside a packet without silence, repeated frames, a new presentation anchor or
+a receiver restart. The complete playlist uses one stream and epoch. A later
+track that is short, corrupt, fails decoding or exceeds the preparation deadline
+prevents the playlist from starting. `--decoder-binary` selects the decoder;
+the per-track manifest ranges replace the single-file range flags.
+
+`audio/session.json` records each track's canonical source range, contiguous
+output-frame offsets, source and sample hashes, and verified decoder completion.
+It includes no source paths. Prepared member samples must match the assembled
+program hash. If transport fails, a verified healthy member can still publish
+its complete program under `partial/`, with the track map retained in
+`transport-failure.json`.
+
+Playlists admit at most 32 entries, a 64 KiB manifest, 32 MiB per input and
+64 MiB of aggregate source snapshots. Preparation has one 60-second deadline.
+The assembled sample payload is bounded to 1,000,000 frames (4,000,000 bytes);
+assembly buffers and the host decoder add memory overhead. The existing
+per-receiver capture limit can impose a smaller total. This provides finite
+host-assisted track transitions; interactive pause, seek, queue edits and
+arbitrary-length streaming still require the runtime control path.
+
 For a caller-managed external decoder, pipe interleaved signed 16-bit little-endian PCM at
 48 kHz, stereo, directly into the coordinator. Declare the exact frame horizon.
 This example sends four seconds from a local audio file through two receivers:
@@ -265,7 +310,7 @@ match the input hash before the group becomes visible in `audio/`.
 This pipe interface does not own or verify the upstream producer's exit status;
 use the managed file option above when that check is required.
 
-WAV, managed decoded files and raw PCM inputs with `prepared` receivers also
+WAV, playlists, managed decoded files and raw PCM inputs with `prepared` receivers also
 accept `--pcm-copies 2`. The host sends each sealed packet twice, with a 10 ms
 spacing, to tolerate losing one copy. Both copies
 carry the same sequence, samples and authentication tag; the receiver admits
