@@ -225,6 +225,21 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
+### Set room gain, mute and channel routing
+
+Pass `--mix mix.json` to apply group master gain, independent room gain/mute,
+and stereo, left, right or mono routing. The [room control guide](docs/PLAYBACK_MIX.md)
+includes a complete example and the bounded JSON format. It can also schedule
+smooth changes at exact frame positions on the common program timeline,
+including transitions inside a transport packet.
+
+Each room receives its own authenticated samples from the same source read or
+decoder. Prepared captures must match that room's expected sample hash; the
+original source hash remains separate. WAV, managed decoding, playlists and
+raw PCM pipes support mixing, including the existing protected receiver path.
+This is a finite host processing option; interactive native controls remain
+part of the runtime work.
+
 To decode a local FLAC, WAV, MP3 or Ogg file through an owned FFmpeg process,
 use `--decode-frames`. The coordinator converts mono/stereo audio and other
 supported input rates to 48 kHz stereo PCM16, then selects the requested range.

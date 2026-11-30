@@ -27,6 +27,7 @@ import protected
 import playlist
 from cancellation import Cancellation, PlaybackCancelled, stop_group
 from decoder import DecodedSource, DecoderError
+from mix import read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, publish_stream, read_wave
@@ -229,7 +230,8 @@ def provision_receivers(children, binary, profiles, run, key, options, *, sessio
             str(binary), *mode, "--output", str(run / f"member-{member}.jsonl"),
             "--peer-id", str(member), *options])
         receivers[member] = receiver
-        children.command(receiver, f"KEY {key.hex()}\n")
+        member_key = key if isinstance(key, bytes) else key[member]
+        children.command(receiver, f"KEY {member_key.hex()}\n")
         ready = children.event(receiver, "ready")
         if type(ready.get("peer_id")) is not int or ready["peer_id"] != member:
             raise ValueError("invalid receiver identity")
@@ -385,8 +387,20 @@ def export_member(directory, staged, member, profile, frames, anchor, source_pcm
     return {"file": wav.name, "profile": profile, **output}
 
 
+def _member_pcm_hashes(counts, frames):
+    """Admit only complete transformed-input expectations, never delivery alone."""
+    result = {}
+    for member, row in counts.items():
+        digest = row.get("expected_pcm_sha256")
+        if (type(row.get("mixed_frames")) is int and row["mixed_frames"] == frames
+                and isinstance(digest, str) and len(digest) == 64
+                and all(char in "0123456789abcdef" for char in digest)):
+            result[member] = digest
+    return result
+
+
 def settle_partial(children, receivers, profiles, frames, anchor, directory, eligible,
-                   diagnostic, source_pcm_sha256=None, *, session=None):
+                   diagnostic, source_pcm_sha256=None, *, session=None, member_pcm_sha256=None):
     """Settle only verified peers after a sender failure. The group still fails."""
     settled, errors, stopped = {}, {}, []
     # Issue each member's decision before waiting for any one process.
@@ -415,8 +429,15 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
                 if profile == "prepared":
                     check_prepared(children, member, receivers[member], frames)
                 check_completion(children, member, receivers[member], profile, frames)
+                expected = source_pcm_sha256
+                if member_pcm_sha256 is not None:
+                    expected = member_pcm_sha256.get(member)
+                    if expected is None:
+                        raise ValueError("missing complete member PCM expectation")
                 candidates[member] = export_member(directory, staged, member, profile, frames,
-                                                   anchor, source_pcm_sha256)
+                                                   anchor, expected)
+                if member_pcm_sha256 is not None:
+                    candidates[member]["expected_pcm_sha256"] = expected
             except (ValueError, OSError) as error:
                 errors[str(member)] = f"member completion failed: {error}"
     for member, receiver in receivers.items():
@@ -442,7 +463,7 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
     if eligible:
         hashes = {v["pcm_sha256"] for v in candidates.values() if v["profile"] == "prepared"}
         for member, result in candidates.items():
-            if result["profile"] == "prepared" and len(hashes) > 1:
+            if member_pcm_sha256 is None and result["profile"] == "prepared" and len(hashes) > 1:
                 errors[str(member)] = "prepared_members_disagree"
                 continue
             (staged / result["file"]).rename(partial / result["file"])
@@ -455,22 +476,25 @@ def settle_partial(children, receivers, profiles, frames, anchor, directory, eli
 
 
 def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stream, directory, details,
-             *, copies=1, service=None, complete_source=None, session=None):
+             *, copies=1, service=None, complete_source=None, session=None, mix=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         anchor = start_timeline(children, receivers, sock.getsockname(), frames, profiles, session=session)
         # Includes the future anchor and final feedback, also for a full 1M-frame
         # protected run that lasts longer than the publisher's short-run default.
         timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
-                  "timeout": frames / RATE + 6.0, "copies": copies, "service": service}
+                  "timeout": frames / RATE + 6.0, "copies": copies, "service": service, "mix": mix}
 
         def reject_source(error):
             # Receiving all declared bytes cannot turn a failed or unterminated
             # decoder into an admitted source. No member can publish its capture.
             details.pop("source_pcm_sha256", None)
+            diagnostic = {"reason": "decoded source did not complete", "source_failure": str(error),
+                          "peers": details.get("transport", {})}
+            if mix is not None:
+                diagnostic.update(mix=mix.metadata(), authentication="per-member")
             settle_partial(children, receivers, profiles, frames, anchor, directory, set(),
-                           {"reason": "decoded source did not complete", "source_failure": str(error),
-                            "peers": details.get("transport", {})}, session=session)
+                           diagnostic, session=session)
 
         try:
             if pipe is None:
@@ -486,6 +510,11 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
                         counts["accepted_reports"] > 0}
             digest = clip.sha256 if clip is not None else getattr(error, "source_pcm_sha256", None)
             diagnostic = {"reason": str(error), "peers": error.peers}
+            expected = None
+            if mix is not None:
+                expected = _member_pcm_hashes(error.peers, frames)
+                eligible.intersection_update(expected)
+                diagnostic.update(mix=mix.metadata(), authentication="per-member")
             if "playlist" in details:
                 diagnostic["playlist"] = details["playlist"]
             if complete_source is not None:
@@ -497,7 +526,7 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
             # Without all original samples, raw captures cannot be verified.
             settle_partial(children, receivers, profiles, frames, anchor, directory,
                            eligible if digest is not None else set(),
-                           diagnostic, digest, session=session)
+                           diagnostic, digest, session=session, member_pcm_sha256=expected)
             raise
         except DecoderError as error:
             reject_source(error)
@@ -530,7 +559,7 @@ def play(binary: Path, source: Path | None, members: int, directory: Path, *,
 def _play(binary: Path, source: Path | None, members: int, directory: Path, *, session,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
-         playlist_path=None) -> dict:
+         playlist_path=None, mix_path=None) -> dict:
     if not 1 <= members <= 8:
         raise ValueError("member count must be between 1 and 8")
     selected = tuple(profiles) if profiles is not None else ("prepared",) * members
@@ -571,6 +600,8 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
         raise ValueError("--pcm-copies 2 requires prepared receivers")
     wave_input = not decoded and source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
+    if mix_path is not None and pcm_input is None and not wave_input and not decoded and playlist_path is None:
+        raise ValueError("--mix requires PCM input; use --decode-frames for a compressed source")
     if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded and playlist_path is None:
         raise ValueError("--pcm-copies requires a WAV source, --decode-frames, --pcm-stdin or --playlist")
     if playlist_path is not None:
@@ -621,8 +652,14 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
     session.frames = frames
     session.check()
     ids = tuple(range(1, members + 1))
+    plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
+    if plan is not None:
+        details.update(mix=plan.metadata(), authentication="per-member")
     stream = secrets.randbelow(2**64 - 1) + 1
-    key = secrets.token_bytes(32)
+    key = (secrets.token_bytes(32) if plan is None else
+           {member: secrets.token_bytes(32) for member in ids})
+    if plan is not None and len(set(key.values())) != members:
+        raise ValueError("distinct room authentication keys could not be provisioned")
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with session.children(directory) as children:
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options,
@@ -633,11 +670,11 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
                                checkpoint=session.check) as decoder:
                 anchor = send_pcm(children, None, decoder.pipe, frames, peers, receivers, by_member,
                                   key, stream, directory, details, copies=pcm_copies,
-                                  service=decoder.service, complete_source=decoder.finish, session=session)
+                                  service=decoder.service, complete_source=decoder.finish, session=session, mix=plan)
         elif pcm_input is not None or clip is not None:
             anchor = send_pcm(children, clip, pcm_input, frames, peers, receivers, by_member,
                               key, stream, directory, details, copies=pcm_copies,
-                              service=session.check, session=session)
+                              service=session.check, session=session, mix=plan)
         else:
             anchor = send_container(children, binary, owned, info, receivers, peers, key, options, by_member,
                                     session=session)
@@ -654,12 +691,17 @@ def _play(binary: Path, source: Path | None, members: int, directory: Path, *, s
     staged = directory / "preparing"
     staged.mkdir(mode=0o700)
     outputs = {}
+    expected = None if plan is None else _member_pcm_hashes(details["transport"], frames)
+    if expected is not None and set(expected) != set(by_member):
+        raise ValueError("missing complete per-member PCM expectations")
     for member, profile in by_member.items():
         session.check()
         outputs[f"member-{member}"] = export_member(directory, staged, member, profile, frames, anchor,
-                                                    details.get("source_pcm_sha256"))
+                                                    details.get("source_pcm_sha256") if expected is None else expected[member])
+        if expected is not None:
+            outputs[f"member-{member}"]["expected_pcm_sha256"] = expected[member]
     prepared_hashes = {row["pcm_sha256"] for row in outputs.values() if row["profile"] == "prepared"}
-    if len(prepared_hashes) > 1:
+    if plan is None and len(prepared_hashes) > 1:
         raise ValueError("group members prepared different samples")
     result = {"schema": "ffw.host-group.v1", **details, "frames": frames, "anchor_ns": anchor, "members": outputs}
     with (staged / "session.json").open("x", encoding="utf-8") as out:
@@ -685,6 +727,8 @@ def main(argv=None):
     parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable (default ffmpeg on PATH)")
     parser.add_argument("--pcm-copies", type=int, choices=(1, 2), default=1,
                         help="one PCM packet or two identical copies spaced 10 ms apart")
+    parser.add_argument("--mix", type=Path,
+                        help="bounded JSON plan for sample-timed master/room gain, mute and channel routing")
     parser.add_argument("--members", type=int, help="number of receivers (default two, or profile count)")
     parser.add_argument("--profiles", help="one comma-separated profile per member: prepared, play1, play5")
     parser.add_argument("--output-dir", required=True, type=Path, help="new private run directory")
@@ -700,7 +744,7 @@ def main(argv=None):
                           pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
                           pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
                           decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
-                          playlist_path=args.playlist, cancellation=cancellation)
+                          playlist_path=args.playlist, mix_path=args.mix, cancellation=cancellation)
     except PlaybackCancelled as error:
         report = getattr(error, "report", None)
         detail = ("stop confirmed" if report and report["stop_confirmed"] else
