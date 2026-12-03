@@ -636,19 +636,26 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
-         cancellation=None, mix_control_fd=None, on_started=None, **options) -> dict:
+         cancellation=None, mix_control_fd=None, on_started=None, on_mix_applied=None,
+         on_mix_rejected=None, **options) -> dict:
     """Publish a finite group, observing admission only after every START ack.
 
     ``on_started`` receives the common timeline and fresh transport identity.
     It acknowledges receiver admission, not delivered samples or completion.
     """
+    observers = (on_mix_applied, on_mix_rejected)
+    if any(observer is not None and not callable(observer) for observer in observers):
+        raise ValueError("mix observers must be callable")
+    if mix_control_fd is None and any(observer is not None for observer in observers):
+        raise ValueError("mix observers require a control pipe")
     if on_started is not None and not callable(on_started):
         raise ValueError("group started observer must be callable")
     session = _RunControl(cancellation, on_started)
     try:
         with control_pipe(mix_control_fd, options.get("pcm_input")):
             return _play(binary, source, members, directory, session=session,
-                         mix_control_fd=mix_control_fd, **options)
+                         mix_control_fd=mix_control_fd, on_mix_applied=on_mix_applied,
+                         on_mix_rejected=on_mix_rejected, **options)
     except PlaybackCancelled as error:
         # Owned child and decoder contexts have retired their processes before
         # this record becomes visible. Cancellation never publishes audio.
@@ -663,7 +670,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
-         expected_source_sha256=None) -> dict:
+         expected_source_sha256=None, on_mix_applied=None, on_mix_rejected=None) -> dict:
     group = None
     if room_catalog is not None or group_id is not None:
         if room_catalog is None or group_id is None or members is not None or profiles is not None:
@@ -773,7 +780,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     ids = tuple(by_member)
     plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
     if mix_control_fd is not None:
-        plan = LiveMix(mix_control_fd, plan, ids, frames)
+        plan = LiveMix(mix_control_fd, plan, ids, frames,
+                       on_applied=on_mix_applied, on_rejected=on_mix_rejected)
     stream = secrets.randbelow(2**64 - 1) + 1
     session.stream_id = stream
     key = (secrets.token_bytes(32) if plan is None else

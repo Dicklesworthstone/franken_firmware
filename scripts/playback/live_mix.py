@@ -41,7 +41,11 @@ def control_pipe(fd, pcm_input):
 
 
 class LiveMix:
-    def __init__(self, fd, plan, members, frames):
+    def __init__(self, fd, plan, members, frames, *, on_applied=None, on_rejected=None):
+        if any(observer is not None and not callable(observer)
+               for observer in (on_applied, on_rejected)):
+            raise MixError("invalid_observer")
+        self.on_applied, self.on_rejected = on_applied, on_rejected
         self.fd = fd
         plan = plan or parse_plan({"schema": SCHEMA}, members=members, frames=frames)
         self.frames = plan.frames
@@ -96,8 +100,13 @@ class LiveMix:
         return None
 
     def before_block(self, frame):
-        """Return a single immutable snapshot to serve all members and retries."""
+        """Return one common PCM transform and observe any selected live change.
+
+        Observations precede packet publication and do not prove delivery or
+        playout. Observer failures propagate to the owner's normal stop path.
+        """
         changed = False
+        applied = rejected = None
         # The sender seals blocks in order. Scheduled and interactive changes
         # share one compiler, including scheduled events inside this packet.
         while self.scheduled and self.scheduled[0]["at_frame"] < frame:
@@ -106,31 +115,51 @@ class LiveMix:
         try:
             line = self._line()
             if line is not None:
-                self._apply(line, frame)
+                applied = self._apply(line, frame)
                 changed = True
         except MixError as error:
             self.rejected[error.code] = self.rejected.get(error.code, 0) + 1
+            rejected = {"seq": getattr(error, "sequence", None), "code": error.code}
         while self.scheduled and self.scheduled[0]["at_frame"] < frame + BLOCK_FRAMES:
             self.envelopes.apply(self.scheduled.popleft())
             changed = True
         if changed:
             self.plan = MixRenderer(self.frames, self.members, self.envelopes.rooms(self.members))
+        # Call only after replacing the immutable snapshot. Do not catch a
+        # callback's MixError as another rejected command. A callback receives
+        # independent values and cannot rewrite the plan or retained receipt.
+        if applied is not None and self.on_applied is not None:
+            self.on_applied(deepcopy(applied))
+        if rejected is not None and self.on_rejected is not None:
+            self.on_rejected(rejected)
         return self.plan
 
     def _apply(self, line, frame):
         command = decode_json(line)
-        if not isinstance(command, dict) or not command.keys() <= {"seq", "ramp_frames", "master", "members"}:
-            raise MixError("invalid_command")
-        sequence = command.pop("seq", None)
-        if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:
-            raise MixError("invalid_sequence")
-        if self.applied and sequence <= self.applied[-1]["seq"]:
-            raise MixError("stale_sequence")
-        if len(self.initial["events"]) + len(self.live_events) >= MAX_EVENTS:
-            raise MixError("event_limit")
-        if self.scheduled and self.scheduled[0]["at_frame"] == frame:
-            raise MixError("scheduled_frame")
-        record = normalize_event({**command, "at_frame": frame}, self.members, self.frames, frame - 1)
+        sequence = command.get("seq") if isinstance(command, dict) else None
+        correlation = (sequence if type(sequence) is int and 1 <= sequence <= MAX_SEQUENCE
+                       else None)
+        try:
+            if (not isinstance(command, dict)
+                    or not command.keys() <= {"seq", "ramp_frames", "master", "members"}):
+                raise MixError("invalid_command")
+            sequence = command.pop("seq", None)
+            if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:
+                raise MixError("invalid_sequence")
+            if self.applied and sequence <= self.applied[-1]["seq"]:
+                raise MixError("stale_sequence")
+            if len(self.initial["events"]) + len(self.live_events) >= MAX_EVENTS:
+                raise MixError("event_limit")
+            if self.scheduled and self.scheduled[0]["at_frame"] == frame:
+                raise MixError("scheduled_frame")
+            record = normalize_event({**command, "at_frame": frame}, self.members, self.frames, frame - 1)
+        except MixError as error:
+            # Only a successfully decoded, bounded integer identifies a rejected
+            # request. Malformed JSON, duplicate fields and framing errors never
+            # receive a guessed sequence extracted from raw input.
+            error.sequence = correlation
+            raise
         self.envelopes.apply(record)
         self.live_events.append(record)
         self.applied.append({"seq": sequence, "at_frame": frame})
+        return {"seq": sequence, **record}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Control a bounded queue of local WAV excerpts through observed group stops.
+"""Control a bounded queue of local audio excerpts through observed group stops.
 
 Commands arrive as JSON lines on stdin; state changes are JSON lines on stdout.
 Each play/resume/seek uses a new group transport identity and presentation anchor.
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -25,10 +26,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import group
 from cancellation import Cancellation, PlaybackCancelled
-from mix import read_plan
+from mix import SCHEMA as MIX_SCHEMA, parse_plan, read_plan
 from pcm import MAX_FRAMES
 from rooms import read_group
 from session_sources import SessionSourceError, prepare_tracks
+from session_mix import SessionMix, SessionMixError
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -185,11 +187,13 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     frozen_members = _selection(members, profiles, options.get("room_catalog"), group_id)
     if frozen_members != by_member:
         raise SessionError("group_selection_changed")
+    plan = parse_plan({"schema": MIX_SCHEMA}, members=tuple(by_member), frames=admitted[0].frames)
     if mix_path is not None:
         for track in admitted:
             plan = read_plan(options["mix_path"], members=tuple(by_member), frames=track.frames)
             if plan.metadata()["events"]:
                 raise SessionError("scheduled_mix_requires_single_run")
+    options["_live_mix"] = {"members": tuple(by_member), "plan": plan.metadata()}
     metadata = {"schema": SCHEMA, "tracks": decoded_metadata if decode else [
         {"index": index, "start_frame": track.start_frame, "frames": track.frames,
          "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
@@ -323,6 +327,8 @@ class Session:
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
         self.snapshots = tuple(self.options.pop("_snapshots", ()))
+        live_mix = self.options.pop("_live_mix", None)
+        self.mixer = None if live_mix is None else SessionMix(**live_mix)
         self.commands, self.events, self.signals = commands, events, signals
         self.play = group.play if play is None else play
         self.track, self.frame, self.state = 0, 0, "paused"
@@ -395,7 +401,8 @@ class Session:
         # Never recursively embed earlier result queries. The projection stays
         # bounded regardless of the number of times a client reconciles.
         fields = {"seq", "event", "state", "track", "frame", "resume_available",
-                  "reason", "outcome", "stop_confirmed", "attempt"}
+                  "reason", "outcome", "stop_confirmed", "attempt",
+                  "effect", "applied_frame", "ramp_frames"}
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -426,12 +433,15 @@ class Session:
         self.command_count += 1
         if self.command_count > MAX_COMMANDS:
             raise SessionError("command_limit")
-        if (not isinstance(command, dict) or set(command) - {"seq", "command", "frame", "result_seq"}
+        if (not isinstance(command, dict)
+                or set(command) - {"seq", "command", "frame", "result_seq", "ramp_frames", "master", "members"}
                 or type(command.get("seq")) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE
                 or not isinstance(command.get("command"), str)
-                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status", "result"}
+                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status", "result", "mix"}
                 or (("frame" in command) != (command["command"] == "seek"))
-                or (("result_seq" in command) != (command["command"] == "result"))):
+                or (("result_seq" in command) != (command["command"] == "result"))
+                or (command["command"] != "mix" and any(
+                    key in command for key in ("ramp_frames", "master", "members")))):
             self.reject(command, "invalid_command", remember=False)
             return
         # Capture a requested result before this request enters the bounded
@@ -449,6 +459,16 @@ class Session:
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
             return
+        mix_record = None
+        if kind == "mix":
+            if self.mixer is None:
+                self.reject(command, "mix_not_prepared")
+                return
+            try:
+                mix_record = self.mixer.normalize(command)
+            except SessionMixError as error:
+                self.reject(command, error.code)
+                return
         if kind == "seek" and (type(command["frame"]) is not int
                                or not 0 <= command["frame"] <= self.tracks[self.track].frames):
             self.reject(command, "invalid_seek_frame")
@@ -462,18 +482,43 @@ class Session:
         if kind == "previous" and self.track == 0:
             self.reject(command, "no_previous_track")
             return
-        if active and self.start_command is not None and kind not in {"status", "result", "stop", "pause"}:
+        if active and self.start_command is not None and kind not in {"status", "result", "stop", "pause", "mix"}:
             self.reject(command, "start_pending")
             return
         self._response({"event": "accepted", "seq": command["seq"], "command": kind})
         if kind == "status":
-            self.complete(command, attempt=self.attempt)
+            settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
+            self.complete(command, attempt=self.attempt, **settings)
         elif kind == "result":
             self.complete(command, result=requested)
+        elif kind == "mix":
+            if active:
+                try:
+                    self.mixer.queue(command["seq"], mix_record)
+                except SessionMixError as error:
+                    self.reject(command, error.code)
+            else:
+                self.mixer.update(mix_record)
+                self.complete(command, effect="stored_for_next_start")
         elif active:
             self.transition = command
         else:
             self.apply(command, was_playing=False)
+
+    def mix_applied(self, observation):
+        sequence, frame, ramp = self.mixer.applied(observation)
+        self.complete({"seq": sequence, "command": "mix"}, effect="source_mix",
+                      attempt=self.attempt, applied_frame=self.attempt_start + frame,
+                      ramp_frames=ramp)
+
+    def mix_rejected(self, observation):
+        sequence, reason = self.mixer.rejected(observation)
+        self.reject({"seq": sequence}, reason)
+
+    def reject_unapplied_mix(self, *, stop_confirmed):
+        if self.mixer is not None:
+            for sequence in self.mixer.unfinished():
+                self.reject({"seq": sequence}, "mix_not_applied", stop_confirmed=stop_confirmed)
 
     def apply(self, command, *, was_playing):
         kind = command["command"]
@@ -566,14 +611,24 @@ class Session:
         control = _AttemptControl(self)
         options = dict(self.options)
         members = options.pop("members", None)
+        context = (nullcontext({}) if self.mixer is None else
+                   self.mixer.attempt(self.directory, self.attempt, track.frames - self.frame))
         try:
-            self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
-                      wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
-                      cancellation=control, on_started=self.started,
-                      expected_source_sha256=track.source_sha256 or None, **options)
+            with context as mix_options:
+                if self.mixer is not None:
+                    options.update(mix_options, on_mix_applied=self.mix_applied,
+                                   on_mix_rejected=self.mix_rejected)
+                self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
+                          wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
+                          cancellation=control, on_started=self.started,
+                          expected_source_sha256=track.source_sha256 or None, **options)
         except PlaybackCancelled as error:
+            report = getattr(error, "report", None)
+            self.reject_unapplied_mix(stop_confirmed=isinstance(report, dict)
+                                     and report.get("stop_confirmed") is True)
             self.stopped_attempt(error)
             return
+        self.reject_unapplied_mix(stop_confirmed=True)
         if self.state != "playing" or self.start_command is not None:
             raise SessionError("missing_start_observation")
         self.frame = track.frames

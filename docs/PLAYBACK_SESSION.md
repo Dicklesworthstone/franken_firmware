@@ -76,6 +76,7 @@ not restore authority or command results across process restarts.
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
+| `mix` with `ramp_frames` and `master` and/or `members` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
 | `stop` | Confirm any active group stop, emit terminal state and exit. |
 
 Seek positions are relative to the selected excerpt, not the beginning of its
@@ -200,7 +201,7 @@ rejects in-place mutations during that work. Replacing the source between the
 session's earlier check and the group's open cannot substitute different audio
 under the old source identity. This binding applies to direct WAV sessions too.
 
-## Preserve room identities and static mix settings
+## Preserve room identities and control the mix
 
 The room catalog options match `group.py`:
 
@@ -221,10 +222,48 @@ Before each attempt, the controller verifies the selected source snapshot and
 the saved configuration hashes again. Changed, replaced or missing snapshots
 fail the session before another receiver starts.
 
-Only static mix settings are admitted here. A mix containing scheduled events
-is rejected before playback, because replaying event offsets after a seek would
-silently change their meaning. Use the existing single-run mix interface for
-scheduled or live gain changes.
+The initial `--mix` file admits static settings. A file containing scheduled
+events is rejected before playback, because replaying event offsets after a seek
+would silently change their meaning. Use the single-run mix interface for a
+predeclared timeline of scheduled changes.
+
+### Change volume and mute during a session
+
+The `mix` command accepts absolute group and per-room linear amplitude gains
+from 0 through 100 percent, boolean mute settings, and a ramp from 1 through
+48,000 frames. For example, select a 50 ms ramp at 48 kHz:
+
+```json
+{"seq":8,"command":"mix","ramp_frames":2400,"master":{"gain_percent":50},"members":{"701":{"muted":true}}}
+```
+
+Room IDs must belong to the selected group. Channel routing remains the value
+chosen at admission; live commands cannot change a stereo/left/right/mono role.
+Master mute and room mute keep their existing priority over gain settings.
+These percentages are linear amplitude controls, not calibrated acoustic volume.
+
+While paused, a valid command completes with
+`effect: "stored_for_next_start"`. It changes the settings for the next attempt
+without claiming an audible effect. While starting or playing, acceptance
+places the command in a bounded, owned control pipe. Completion arrives only
+when the shared PCM renderer selects the change for a source block, with
+`effect: "source_mix"`, `attempt`, `applied_frame` and `ramp_frames`.
+The applied frame is relative to the selected excerpt, including any seek or
+resume offset. It identifies the common source transform, before delivery or
+playout; it does not establish a physical output time.
+
+An applied command's target gain/mute settings persist across pause/resume,
+seek and track navigation. A new attempt starts with those targets; it does not
+replay an old ramp at a different source offset. `status` includes the retained
+mix settings, and result queries and identical retries retain the applied
+coordinate without inserting another change.
+
+A command still waiting in the pipe when an attempt stops or finishes receives
+`mix_not_applied` and does not change retained settings. A ramp that cannot fit
+before the finite source ends is rejected by the renderer, also without changing
+future settings. The controller admits at most 16 pending changes; the existing
+renderer admits at most 128 changes per attempt. A slow control writer cannot
+block source work, and callback failures follow normal group shutdown.
 
 ## Observe accepted and completed operations
 
