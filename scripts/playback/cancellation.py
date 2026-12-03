@@ -11,6 +11,7 @@ import signal
 import time
 
 import protected
+from pcm import BLOCK_FRAMES
 from run_group import good_receiver, sender_views
 
 
@@ -127,6 +128,68 @@ def _receiver_result(children, receiver, member, profile, frames, end_permitted)
     return "stopped"
 
 
+def _receiver_position(receiver, profile, frames, outcome):
+    """Retain the acknowledged software boundary without inventing an audible one.
+
+    Prepared captures count real PCM decisions. Their count is a source cursor
+    only when it describes a complete prefix with no skipped/concealed blocks.
+    A protected renderer instead reports input pulled through its resampler and
+    output submitted to the HAL. Stop may flush that output, so neither count
+    establishes where an audible program stopped.
+    """
+    final = _terminal(receiver)
+    result = {"profile": profile, "state": outcome, "source_frame": None}
+    if profile != "prepared":
+        summary = final["render"]
+        result.update(basis="protected_source_consumption", reason="output_position_unknown")
+        for field, reported in (("source_frames_pulled", "real_frames"),
+                                ("submitted_frames", "submitted_frames")):
+            value = summary.get(reported)
+            result[field] = value if _integer(value, high=(1 << 64) - 1) else None
+        return result
+
+    result.update(basis="prepared_pcm_prefix", captured_frames=final["captured_frames"],
+                  reason="incomplete_prepared_accounting")
+    counts = ("real_blocks", "muted_blocks", "concealed_blocks", "playout_rejected")
+    if any(not _integer(final.get(field)) for field in counts):
+        return result
+    result.update({field: final[field] for field in counts})
+    if any(final[field] != 0 for field in counts[1:]):
+        result["reason"] = "nonreal_prepared_output"
+        return result
+    blocks = final["real_blocks"]
+    if (blocks > (frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES
+            or final["captured_frames"] != min(blocks * BLOCK_FRAMES, frames)):
+        result["reason"] = "inconsistent_prepared_prefix"
+        return result
+    result.update(source_frame=final["captured_frames"], reason="clean_prepared_prefix")
+    return result
+
+
+def resume_position(report, started):
+    """Qualify one shared software cursor only after every active stop is proven."""
+    positions = report["member_positions"]
+    known = [row["source_frame"] for row in positions.values()
+             if type(row.get("source_frame")) is int]
+    result = {"status": "unknown", "source_frame": None, "reason": "stop_unconfirmed",
+              "min_source_frame": min(known) if known else None,
+              "max_source_frame": max(known) if known else None,
+              "basis": "software_preparation_prefix"}
+    if not report["stop_confirmed"]:
+        return result
+    if not started:
+        result.update(status="exact", source_frame=0, reason="not_started",
+                      min_source_frame=0, max_source_frame=0)
+        return result
+    if len(known) != len(started) or set(positions) != {str(member) for member in started}:
+        result["reason"] = "member_position_unknown"
+    elif min(known) != max(known):
+        result["reason"] = "nonuniform_member_positions"
+    else:
+        result.update(status="exact", source_frame=known[0], reason="clean_prepared_prefix")
+    return result
+
+
 def _sender_result(sender, peer_ids, frames, anchor_ns, requested, code):
     result = {"state": "incomplete", "stop_requested": requested, "exit_code": code}
     try:
@@ -171,7 +234,8 @@ def stop_group(children, receivers, profiles, frames, anchor_ns, started_members
     permitted = set(end_permitted)
     report = {"started_members": sorted(started), "stopped_members": [],
               "completed_members": [], "unstarted_members": sorted(set(receivers) - started),
-              "member_errors": {}, "sender": {"state": "not_started", "stop_requested": False},
+              "member_errors": {}, "member_positions": {},
+              "sender": {"state": "not_started", "stop_requested": False},
               "stop_confirmed": False}
     pending = {member: receivers[member] for member in started if member in receivers}
     for member in started - set(receivers):
@@ -221,6 +285,8 @@ def stop_group(children, receivers, profiles, frames, anchor_ns, started_members
                 else:
                     try:
                         outcome = _receiver_result(children, receiver, member, profiles[member], frames, permitted)
+                        report["member_positions"][str(member)] = _receiver_position(
+                            receiver, profiles[member], frames, outcome)
                         report[f"{outcome}_members"].append(member)
                     except (ValueError, OSError, TypeError, KeyError):
                         report["member_errors"][str(member)] = "invalid_receiver_terminal"
@@ -273,4 +339,5 @@ def stop_group(children, receivers, profiles, frames, anchor_ns, started_members
     report["stop_confirmed"] = (not report["member_errors"]
                                 and set(report["stopped_members"] + report["completed_members"]) == started
                                 and report["sender"]["state"] in {"not_started", "stopped", "completed"})
+    report["resume_position"] = resume_position(report, started)
     return report

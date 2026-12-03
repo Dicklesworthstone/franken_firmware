@@ -25,7 +25,7 @@ from run_group import good_receiver, require_peer_drained, sender_views
 from run_loopback import Children, loopback_address
 import protected
 import playlist
-from cancellation import Cancellation, PlaybackCancelled, stop_group
+from cancellation import Cancellation, PlaybackCancelled, resume_position, stop_group
 from decoder import DecodedSource, DecoderError
 from live_mix import LiveMix, control_pipe
 from mix import read_plan
@@ -61,7 +61,7 @@ class _CancellableChildren(Children):
 class _RunControl:
     """Track the child protocol stage needed to stop failed or cancelled playback."""
 
-    def __init__(self, cancellation):
+    def __init__(self, cancellation, on_started=None):
         self.cancellation = cancellation
         self.directory = None
         self.group = None
@@ -71,6 +71,8 @@ class _RunControl:
         self.started_members, self.end_permitted, self.completed_members = set(), set(), set()
         self.sender = None
         self.stopped = None
+        self.on_started = on_started
+        self.stream_id = None
 
     def check(self):
         if self.cancellation is not None:
@@ -159,16 +161,29 @@ class _RunControl:
 
     def record_cancellation(self, error):
         self.suspend()
-        if self.directory is None:
-            return
         report = self.stopped
         if report is None:
             # Before admission there is no renderer output to stop. After the
             # normal child context, only validated completions may qualify.
             missing = self.started_members - self.completed_members
+            positions = {}
+            for member in sorted(self.completed_members & self.started_members):
+                profile = self.profiles[member]
+                prepared = profile == "prepared"
+                positions[str(member)] = {
+                    "profile": profile, "state": "completed",
+                    "source_frame": self.frames if prepared else None,
+                    "basis": "prepared_pcm_prefix" if prepared else "protected_source_consumption",
+                    "reason": "clean_prepared_prefix" if prepared else "output_position_unknown",
+                }
+                if prepared:
+                    # completed_members is populated only after the receiver's
+                    # exact finite capture and terminal exit are validated.
+                    positions[str(member)]["captured_frames"] = self.frames
             report = {"started_members": sorted(self.started_members), "stopped_members": [],
                       "completed_members": sorted(self.completed_members),
                       "unstarted_members": sorted(set(self.receivers) - self.started_members),
+                      "member_positions": positions,
                       "member_errors": {str(member): "stop_unconfirmed" for member in missing},
                       "sender": {"state": "not_started" if self.sender is None else "completed",
                                  "stop_requested": False},
@@ -176,15 +191,19 @@ class _RunControl:
         report = {"schema": "ffw.host-group-cancellation.v1",
                   "signal": signal.Signals(error.signum).name, "phase": self.phase,
                   "frames": self.frames, "anchor_ns": self.anchor_ns, **report}
-        if getattr(error, "cleanup_failed", False) or (self.directory / "cleanup-errors.json").exists():
+        if (getattr(error, "cleanup_failed", False)
+                or self.directory is not None and (self.directory / "cleanup-errors.json").exists()):
             report["cleanup_failed"] = True
             report["stop_confirmed"] = False
+        report["resume_position"] = resume_position(report, self.started_members)
         if self.group is not None:
             report["group"] = self.group.metadata()
+        error.report = report
+        if self.directory is None:
+            return
         with (self.directory / "cancellation.json").open("x", encoding="utf-8") as output:
             json.dump(report, output, sort_keys=True)
             output.write("\n")
-        error.report = report
 
 
 def snapshot(source: Path, target: Path, *, checkpoint=None) -> None:
@@ -278,6 +297,13 @@ def start_timeline(children, receivers, control, frames, profiles, *, session=No
                 or type(started.get("uncertainty_ns")) is not int
                 or not 0 < started["uncertainty_ns"] <= 2_000_000):
             raise ValueError("receiver did not admit the common timeline")
+    if session is not None and session.on_started is not None:
+        session.check()
+        session.on_started({"schema": "ffw.host-group-started.v1", "event": "started",
+                            "stream_id": session.stream_id, "epoch": 1,
+                            "frames": frames, "anchor_ns": anchor,
+                            "members": [{"id": member, "profile": profiles[member]}
+                                        for member in receivers]})
     return anchor
 
 
@@ -610,9 +636,15 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
-         cancellation=None, mix_control_fd=None, **options) -> dict:
-    """Publish a complete finite group, or retain an acknowledged cancellation."""
-    session = _RunControl(cancellation)
+         cancellation=None, mix_control_fd=None, on_started=None, **options) -> dict:
+    """Publish a finite group, observing admission only after every START ack.
+
+    ``on_started`` receives the common timeline and fresh transport identity.
+    It acknowledges receiver admission, not delivered samples or completion.
+    """
+    if on_started is not None and not callable(on_started):
+        raise ValueError("group started observer must be callable")
+    session = _RunControl(cancellation, on_started)
     try:
         with control_pipe(mix_control_fd, options.get("pcm_input")):
             return _play(binary, source, members, directory, session=session,
@@ -740,6 +772,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     if mix_control_fd is not None:
         plan = LiveMix(mix_control_fd, plan, ids, frames)
     stream = secrets.randbelow(2**64 - 1) + 1
+    session.stream_id = stream
     key = (secrets.token_bytes(32) if plan is None else
            {member: secrets.token_bytes(32) for member in ids})
     if plan is not None and len(set(key.values())) != len(ids):

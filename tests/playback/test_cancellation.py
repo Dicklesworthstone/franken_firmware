@@ -315,6 +315,101 @@ class GroupStopTests(unittest.TestCase):
         self.assertEqual(result["member_errors"], {"1": "observation_failed"})
         self.assertNotIn("private", json.dumps(result))
 
+    def test_agreeing_clean_prefixes_preserve_exact_software_resume_frame(self):
+        for count, blocks in ((0, 0), (256, 1), (257, 2)):
+            receivers = {19: child("member-19"), 701: child("member-701")}
+            for member, receiver in receivers.items():
+                event = prepared(member)
+                event.update(captured_frames=count, real_blocks=blocks)
+                finish(receiver, event)
+            with self.subTest(count=count):
+                result = self.stop(ObservedChildren(), receivers)
+                self.assertTrue(result["stop_confirmed"])
+                self.assertEqual(result["resume_position"], {
+                    "status": "exact", "source_frame": count, "reason": "clean_prepared_prefix",
+                    "min_source_frame": count, "max_source_frame": count,
+                    "basis": "software_preparation_prefix"})
+                for member in ("19", "701"):
+                    self.assertEqual(result["member_positions"][member], {
+                        "profile": "prepared", "state": "stopped", "source_frame": count,
+                        "basis": "prepared_pcm_prefix", "captured_frames": count,
+                        "real_blocks": blocks, "muted_blocks": 0, "concealed_blocks": 0,
+                        "playout_rejected": 0, "reason": "clean_prepared_prefix"})
+
+    def test_nonuniform_members_never_become_an_approximate_group_cursor(self):
+        one, two = child("member-1"), child("member-2")
+        ahead = prepared(2)
+        ahead.update(captured_frames=256, real_blocks=1)
+        finish(one, prepared(1))
+        finish(two, ahead)
+        result = self.stop(ObservedChildren(), {1: one, 2: two})
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(result["resume_position"], {
+            "status": "unknown", "source_frame": None, "reason": "nonuniform_member_positions",
+            "min_source_frame": 0, "max_source_frame": 256,
+            "basis": "software_preparation_prefix"})
+        self.assertEqual(result["member_positions"]["2"]["source_frame"], 256)
+
+    def test_clean_stop_does_not_fill_gaps_in_prepared_cursor_evidence(self):
+        mutations = ({"captured_frames": 1, "real_blocks": 1},
+                     {"captured_frames": 257, "real_blocks": 3},
+                     {"concealed_blocks": 1}, {"muted_blocks": 1},
+                     {"playout_rejected": 1}, {"real_blocks": None})
+        for changes in mutations:
+            receiver, event = child("member-1"), prepared(1)
+            event.update(changes)
+            if changes == {"real_blocks": None}:
+                del event["real_blocks"]
+            finish(receiver, event)
+            with self.subTest(changes=changes):
+                result = self.stop(ObservedChildren(), {1: receiver})
+                self.assertTrue(result["stop_confirmed"], "output stopped even when its cursor is unknown")
+                self.assertIsNone(result["member_positions"]["1"]["source_frame"])
+                self.assertEqual(result["resume_position"]["status"], "unknown")
+                self.assertEqual(result["resume_position"]["reason"], "member_position_unknown")
+
+    def test_protected_input_and_submission_counts_are_not_an_output_cursor(self):
+        for complete in (False, True):
+            one, two = child("member-1"), child("member-2")
+            finish(one, prepared(1, complete=True))
+            finish(two, protected(2, complete=complete))
+            with self.subTest(complete=complete):
+                result = self.stop(ObservedChildren(), {1: one, 2: two},
+                                   profiles={1: "prepared", 2: "play5"}, end={1, 2})
+                self.assertTrue(result["stop_confirmed"])
+                self.assertEqual(result["member_positions"]["2"], {
+                    "profile": "play5", "state": "completed" if complete else "stopped",
+                    "source_frame": None, "basis": "protected_source_consumption",
+                    "reason": "output_position_unknown", "source_frames_pulled": 257,
+                    "submitted_frames": 512})
+                self.assertEqual(result["resume_position"]["status"], "unknown")
+                self.assertEqual(result["resume_position"]["reason"], "member_position_unknown")
+
+    def test_failed_member_or_sender_prevents_group_resume_despite_known_peer(self):
+        for failure in ("member", "sender"):
+            one, two, sender = child("member-1"), child("member-2"), child("sender")
+            finish(one, prepared(1))
+            finish(two, prepared(2), code=1 if failure == "member" else 0)
+            finish(sender, {"event": "summary", "published_frames": 0}, code=2)
+            with self.subTest(failure=failure):
+                result = self.stop(ObservedChildren(), {1: one, 2: two},
+                                   sender=sender if failure == "sender" else None)
+                self.assertFalse(result["stop_confirmed"])
+                self.assertEqual(result["resume_position"]["status"], "unknown")
+                self.assertEqual(result["resume_position"]["reason"], "stop_unconfirmed")
+                if failure == "member":
+                    self.assertEqual(set(result["member_positions"]), {"1"})
+
+    def test_before_start_zero_requires_no_inference_from_wall_time(self):
+        receiver = child("member-1")
+        result = self.stop(ObservedChildren(), {1: receiver}, started=set())
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(result["member_positions"], {})
+        self.assertEqual(result["resume_position"], {
+            "status": "exact", "source_frame": 0, "reason": "not_started",
+            "min_source_frame": 0, "max_source_frame": 0,
+            "basis": "software_preparation_prefix"})
+
 
 if __name__ == "__main__":
     unittest.main()
