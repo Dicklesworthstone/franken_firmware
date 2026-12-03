@@ -28,6 +28,7 @@ from cancellation import Cancellation, PlaybackCancelled
 from mix import read_plan
 from pcm import MAX_FRAMES
 from rooms import read_group
+from session_sources import SessionSourceError, prepare_tracks
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -131,31 +132,44 @@ def _selection(members, profiles, room_catalog, group_id):
 
 
 def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
-            group_id=None, mix_path=None, checkpoint=None):
+            group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None):
     """Freeze every source and selected room/mix setting before any renderer starts."""
     if not 1 <= len(tracks) <= MAX_TRACKS:
         raise SessionError("invalid_queue")
+    if type(decode) is not bool or decoder_binary is not None and not decode:
+        raise SessionError("explicit_decode_required")
     by_member = _selection(members, profiles, room_catalog, group_id)
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    total, admitted = 0, []
-    for index, track in enumerate(tracks):
-        if checkpoint:
-            checkpoint()
-        # A separate immutable snapshot is retained for every queue entry, even
-        # when the input paths repeat. No later path lookup can change the program.
-        data = _read_file(track.path, group.MAX_SOURCE_BYTES)
-        total += len(data)
-        if total > MAX_SNAPSHOT_BYTES:
-            raise SessionError("snapshot_byte_limit")
-        path = directory / f"source-{index:03}.wav"
-        with path.open("xb") as target:
-            target.write(data)
-        path.chmod(0o400)
-        clip = read_wave(path, start_frame=track.start_frame, frame_count=track.frames)
-        group.validate_session(clip.frames, time.time_ns() + 2_000_000_000, by_member)
-        admitted.append(Track(path, track.start_frame, clip.frames,
-                              hashlib.sha256(data).hexdigest(), clip.sha256))
+    decoded_metadata = None
+    if decode:
+        try:
+            prepared, decoded_metadata = prepare_tracks(
+                directory, tracks, by_member, decode=True,
+                decoder_binary=decoder_binary, checkpoint=checkpoint)
+        except SessionSourceError as error:
+            raise SessionError(error.code) from None
+        admitted = [Track(track.path, 0, track.frames, track.wav_sha256, track.pcm_sha256)
+                    for track in prepared]
+    else:
+        total, admitted = 0, []
+        for index, track in enumerate(tracks):
+            if checkpoint:
+                checkpoint()
+            # A separate immutable snapshot is retained for every queue entry, even
+            # when the input paths repeat. No later path lookup can change the program.
+            data = _read_file(track.path, group.MAX_SOURCE_BYTES)
+            total += len(data)
+            if total > MAX_SNAPSHOT_BYTES:
+                raise SessionError("snapshot_byte_limit")
+            path = directory / f"source-{index:03}.wav"
+            with path.open("xb") as target:
+                target.write(data)
+            path.chmod(0o400)
+            clip = read_wave(path, start_frame=track.start_frame, frame_count=track.frames)
+            group.validate_session(clip.frames, time.time_ns() + 2_000_000_000, by_member)
+            admitted.append(Track(path, track.start_frame, clip.frames,
+                                  hashlib.sha256(data).hexdigest(), clip.sha256))
     options = {"members": members, "profiles": profiles, "group_id": group_id, "_snapshots": []}
     for name, source in (("room_catalog", room_catalog), ("mix_path", mix_path)):
         if source is not None:
@@ -176,7 +190,7 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
             plan = read_plan(options["mix_path"], members=tuple(by_member), frames=track.frames)
             if plan.metadata()["events"]:
                 raise SessionError("scheduled_mix_requires_single_run")
-    metadata = {"schema": SCHEMA, "tracks": [
+    metadata = {"schema": SCHEMA, "tracks": decoded_metadata if decode else [
         {"index": index, "start_frame": track.start_frame, "frames": track.frames,
          "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
         for index, track in enumerate(admitted)],
@@ -555,7 +569,8 @@ class Session:
         try:
             self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
                       wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
-                      cancellation=control, on_started=self.started, **options)
+                      cancellation=control, on_started=self.started,
+                      expected_source_sha256=track.source_sha256 or None, **options)
         except PlaybackCancelled as error:
             self.stopped_attempt(error)
             return
@@ -599,8 +614,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--input", type=Path, help="local 48 kHz stereo PCM16 WAV")
-    source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of WAV excerpts")
+    source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
+    source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
+    parser.add_argument("--decode", action="store_true",
+                        help="prepare all local WAV/FLAC/MP3/Ogg excerpts with FFmpeg before receivers start")
+    parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable; requires --decode")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -615,10 +633,16 @@ def main(argv=None):
     try:
         if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
             raise SessionError("binary_unavailable")
+        if args.decoder_binary is not None and not args.decode:
+            raise SessionError("explicit_decode_required")
         if args.playlist is not None:
             if args.frames is not None or args.start_frame != 0:
                 raise SessionError("queue_has_own_ranges")
             tracks = read_queue(args.playlist)
+        elif args.decode:
+            if args.frames is None:
+                raise SessionError("decoded_frame_horizon_required")
+            tracks = (Track(args.input, args.start_frame, args.frames),)
         else:
             clip = read_wave(args.input, start_frame=args.start_frame, frame_count=args.frames)
             tracks = (Track(args.input, args.start_frame, clip.frames),)
@@ -626,7 +650,8 @@ def main(argv=None):
         with Cancellation() as signals:
             tracks, options = prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
                                       room_catalog=args.room_catalog, group_id=args.group,
-                                      mix_path=args.mix, checkpoint=signals.check)
+                                      mix_path=args.mix, checkpoint=signals.check, decode=args.decode,
+                                      decoder_binary=args.decoder_binary)
             commands, events = Commands(sys.stdin.fileno()), Events(sys.stdout.fileno())
             result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
                              commands, events, signals).run()

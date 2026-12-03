@@ -90,12 +90,26 @@ def _wave_data(reader, size):
     raise ValueError("excessive WAVE chunk count")
 
 
-def read_wave(path, *, start_frame=0, frame_count=None) -> WaveClip:
-    """Snapshot an exact finite range. Hashes identify the unmodified LE16 samples."""
+def read_wave(path, *, start_frame=0, frame_count=None, expected_sha256=None) -> WaveClip:
+    """Snapshot a range, optionally binding it to an admitted complete WAV digest.
+
+    Hash and parse the same open descriptor. A path replacement after a caller's
+    earlier check cannot silently substitute a different program before START.
+    The final file stamp still rejects in-place changes during hashing or reads.
+    """
+    if expected_sha256 is not None and (
+            not isinstance(expected_sha256, str) or len(expected_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in expected_sha256)):
+        raise ValueError("invalid admitted WAV digest")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as reader:
         before = os.fstat(reader.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("expected a regular WAV source")
+        if expected_sha256 is not None:
+            observed = hashlib.file_digest(reader, "sha256").hexdigest()
+            if observed != expected_sha256:
+                raise ValueError("WAV source does not match admitted digest")
+            reader.seek(0)
         offset, total = _wave_data(reader, before.st_size)
         if type(start_frame) is not int or not 0 <= start_frame < total:
             raise ValueError("WAV start outside source")

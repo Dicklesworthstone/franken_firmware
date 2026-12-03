@@ -662,7 +662,8 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
 def _play(binary: Path, source: Path | None, members: int | None, directory: Path, *, session,
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
-         playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None) -> dict:
+         playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
+         expected_source_sha256=None) -> dict:
     group = None
     if room_catalog is not None or group_id is not None:
         if room_catalog is None or group_id is None or members is not None or profiles is not None:
@@ -713,6 +714,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         raise ValueError("--pcm-copies 2 requires prepared receivers")
     wave_input = not decoded and source is not None and (source.suffix.lower() in {".wav", ".wave"} or
                   wav_start_frame is not None or wav_frames is not None)
+    if expected_source_sha256 is not None and not wave_input:
+        raise ValueError("an admitted source digest requires WAV input")
     if ((mix_path is not None or mix_control_fd is not None)
             and pcm_input is None and not wave_input and not decoded and playlist_path is None):
         raise ValueError("--mix requires PCM input; use --decode-frames for a compressed source")
@@ -752,7 +755,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         details = {"codec": "pcm-s16le", "input": "managed-decoder", "source_sha256": source_digest}
     elif wave_input:
         clip = read_wave(source, start_frame=0 if wav_start_frame is None else wav_start_frame,
-                         frame_count=wav_frames)
+                         frame_count=wav_frames, expected_sha256=expected_source_sha256)
         frames = clip.frames
         details = {"codec": "pcm-s16le", "source_pcm_sha256": clip.sha256,
                    "source_start_frame": clip.start_frame, "source_frames": clip.source_frames}

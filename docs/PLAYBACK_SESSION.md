@@ -1,6 +1,6 @@
 # Control a local playback session
 
-`scripts/playback/session.py` keeps a bounded queue of local WAV excerpts under
+`scripts/playback/session.py` keeps a bounded queue of local audio excerpts under
 one command owner. It supports play, pause, resume, absolute seek, next,
 previous and stop. Each run uses the existing localhost group transport and
 receiver completion checks. A replacement run starts only after the old group
@@ -144,6 +144,61 @@ frame source cap and its selected receiver's capture limit. A prepared receiver'
 contain more than one receiver horizon because entries are separate runs.
 The controller permits at most 256 attempts and 1,024 command records; it does
 not provide arbitrary-length seamless streaming.
+
+## Decode local FLAC, MP3, Ogg or WAV sources
+
+Add `--decode` to prepare local files through the existing supervised FFmpeg
+decoder. A single-file selection requires an explicit `--frames` horizon;
+`--start-frame` and all queue ranges refer to the converted 48 kHz stereo PCM16
+timeline. For example, select four seconds beginning one minute into a FLAC:
+
+```bash
+python3 scripts/playback/session.py \
+  --binary target/debug/franken-speaker \
+  --input program.flac --decode --start-frame 2880000 --frames 192000 \
+  --members 2 --output-dir build/flac-session-001
+```
+
+The same option admits a mixed queue using the existing manifest format:
+
+```bash
+python3 scripts/playback/session.py \
+  --binary target/debug/franken-speaker \
+  --playlist queue.json --decode --members 2 \
+  --output-dir build/decoded-queue-001
+```
+
+Install FFmpeg on the host or select its executable with `--decoder-binary`,
+which requires `--decode`. Omit `--decode` to retain the direct canonical WAV
+path. This is an explicit host decoding mode; it adds no native firmware codec
+or provider session.
+
+Every input is opened and snapshotted before any decoder starts. The selected
+ranges, receiver horizons, source-byte budget and canonical-output budget are
+checked for the whole queue first. A later missing or unsupported input cannot
+start an earlier decoder. Every decoder must provide exactly its declared
+samples, reach EOF and exit successfully; a corrupt, short, surplus or stalled
+entry prevents the session from becoming ready. Snapshotting, decoding and
+canonical-file writes share one 60-second preparation deadline. Only one
+bounded PCM excerpt is assembled in memory at a time.
+
+Decoded entries have independent receiver horizons, so the queue may exceed
+one million frames in total while every individual entry remains within its
+receiver's limit. Source snapshots retain the existing 32 MiB per-file and
+64 MiB aggregate caps. Canonical WAV output has a separate aggregate 64 MiB cap,
+including file headers.
+
+Each prepared entry starts at frame zero in its private canonical WAV. The
+session inventory preserves its original source hash and converted source
+offset separately from the canonical file and PCM hashes. Pausing, seeking,
+resuming and navigating entries reuse those admitted samples; original source
+edits do not trigger another decode or change the queue.
+
+Before START, the group reader checks the admitted whole-file digest and reads
+the selected range through the same open file descriptor. Its final file stamp
+rejects in-place mutations during that work. Replacing the source between the
+session's earlier check and the group's open cannot substitute different audio
+under the old source identity. This binding applies to direct WAV sessions too.
 
 ## Preserve room identities and static mix settings
 
