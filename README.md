@@ -341,8 +341,9 @@ Playlists admit at most 32 entries, a 64 KiB manifest, 32 MiB per input and
 The assembled sample payload is bounded to 1,000,000 frames (4,000,000 bytes);
 assembly buffers and the host decoder add memory overhead. The existing
 per-receiver capture limit can impose a smaller total. This provides finite
-host-assisted track transitions; interactive pause, seek, queue edits and
-arbitrary-length streaming still require the runtime control path.
+host-assisted track transitions. For interactive pause, resume, seek and
+next/previous over WAV excerpts, use the session controller below. Queue edits
+and arbitrary-length continuous streaming still require the runtime control path.
 
 For a caller-managed external decoder, pipe interleaved signed 16-bit little-endian PCM at
 48 kHz, stereo, directly into the coordinator. Declare the exact frame horizon.
@@ -441,6 +442,48 @@ publishes its outputs after every protected renderer accounts for the full
 source and acknowledges HAL stop with all buffers released. The prepared
 capture cap applies whenever a group includes a `prepared` member. A group
 made entirely of protected renderers admits up to one million source frames.
+
+### Control a local playback session
+
+The [session controller](docs/PLAYBACK_SESSION.md) keeps a queue of local
+48 kHz stereo PCM16 WAV excerpts available for interactive playback commands:
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --input program.wav --frames 192000 --members 2 \
+  --output-dir build/interactive-session-001
+```
+
+It starts paused and reads one JSON command per line from stdin. Send commands
+with increasing sequence numbers, waiting for the relevant event before the
+next action:
+
+```json
+{"seq":1,"command":"play"}
+{"seq":2,"command":"pause"}
+{"seq":3,"command":"resume"}
+{"seq":4,"command":"seek","frame":48000}
+{"seq":5,"command":"stop"}
+```
+
+A command's `accepted` event is separate from its `completed` event. Every
+replacement waits for all old receivers to confirm STOP and retire, then uses
+fresh transport credentials and one new shared presentation anchor. Pause
+preserves an automatic resume position only when every prepared receiver
+reports the same clean PCM prefix. If positions differ, or a protected output
+position is unknown, the controller stays paused and requires an explicit
+seek. An unconfirmed stop ends the session without starting a replacement.
+
+Use `--playlist` with the existing excerpt manifest format for automatic queue
+advancement and `next`/`previous` commands. Each entry is a separate finite run
+with a rebuffer interval; use `group.py --playlist` for a single gapless program.
+Stable room catalogs and static gain/mute/routing plans are supported. Inputs
+are snapshotted before playback, and snapshot changes are checked before each
+attempt. See the guide for command receipts, bounds, and cancellation behavior.
+
+This controller operates the existing localhost software playback/capture
+path. Native provider sessions, physical speaker output and continuous
+arbitrary-length playback remain separate work.
 
 ## Finite-source host process path
 

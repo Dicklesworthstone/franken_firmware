@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Control a bounded queue of local WAV excerpts through observed group stops.
+
+Commands arrive as JSON lines on stdin; state changes are JSON lines on stdout.
+Each play/resume/seek uses a new group transport identity and presentation anchor.
+This is a host loopback controller, not a native provider or a device driver.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import group
+from cancellation import Cancellation, PlaybackCancelled
+from mix import read_plan
+from pcm import MAX_FRAMES
+from rooms import read_group
+from wave_source import read_wave
+
+SCHEMA = "ffw.playback-session.v1"
+MAX_TRACKS = 32
+MAX_COMMAND_BYTES = 2048
+MAX_COMMANDS = 1024
+MAX_ATTEMPTS = 256
+MAX_SEQUENCE = (1 << 53) - 1
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
+EOF = object()
+
+
+class SessionError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"session: {code}")
+
+
+def _unique(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise SessionError("duplicate_field")
+    return row
+
+
+def _constant(_value):
+    raise SessionError("invalid_json")
+
+
+def _json(data):
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
+                          parse_constant=_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        raise SessionError("invalid_json") from None
+
+
+def _read_file(path, limit):
+    """Read one bounded ordinary file, refusing symlinks and concurrent changes."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+            raise SessionError("invalid_input_file")
+        data = source.read(limit + 1)
+        after = os.fstat(source.fileno())
+        stamp = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if len(data) != before.st_size or stamp(before) != stamp(after):
+            raise SessionError("input_changed")
+        return data
+
+
+@dataclass(frozen=True)
+class Track:
+    path: Path = field(repr=False)
+    start_frame: int
+    frames: int
+    source_sha256: str = ""
+    pcm_sha256: str = ""
+
+
+def read_queue(path):
+    """Reuse the playlist excerpt format; each entry is a separate finite run."""
+    path = Path(path).absolute()
+    value = _json(_read_file(path, MAX_MANIFEST_BYTES))
+    if (not isinstance(value, dict) or set(value) != {"schema", "tracks"}
+            or value["schema"] != "ffw.playlist.v1" or not isinstance(value["tracks"], list)
+            or not 1 <= len(value["tracks"]) <= MAX_TRACKS):
+        raise SessionError("invalid_queue")
+    tracks = []
+    for row in value["tracks"]:
+        if (not isinstance(row, dict) or set(row) - {"path", "start_frame", "frames"}
+                or not {"path", "frames"} <= set(row)):
+            raise SessionError("invalid_track")
+        name, start, frames = row["path"], row.get("start_frame", 0), row["frames"]
+        if (not isinstance(name, str) or not name or "\x00" in name or "://" in name
+                or len(name.encode("utf-8")) > 4096 or type(start) is not int
+                or type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+                or not 0 <= start <= (1 << 63) - 1 - frames):
+            raise SessionError("invalid_track")
+        source = Path(name)
+        tracks.append(Track(source if source.is_absolute() else path.parent / source, start, frames))
+    return tuple(tracks)
+
+
+def _selection(members, profiles, room_catalog, group_id):
+    if room_catalog is not None or group_id is not None:
+        if room_catalog is None or group_id is None or members is not None or profiles is not None:
+            raise SessionError("conflicting_group_selection")
+        selected = read_group(room_catalog, group_id)
+        return {room.id: room.profile for room in selected.rooms}
+    count = members if members is not None else (len(profiles) if profiles is not None else 2)
+    if type(count) is not int or not 1 <= count <= 8:
+        raise SessionError("invalid_group_selection")
+    selected = tuple(profiles) if profiles is not None else ("prepared",) * count
+    if (len(selected) != count
+            or any(profile not in {"prepared", "play1", "play5"} for profile in selected)):
+        raise SessionError("invalid_group_selection")
+    return dict(enumerate(selected, 1))
+
+
+def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
+            group_id=None, mix_path=None, checkpoint=None):
+    """Freeze every source and selected room/mix setting before any renderer starts."""
+    if not 1 <= len(tracks) <= MAX_TRACKS:
+        raise SessionError("invalid_queue")
+    by_member = _selection(members, profiles, room_catalog, group_id)
+    directory = Path(directory).absolute()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    total, admitted = 0, []
+    for index, track in enumerate(tracks):
+        if checkpoint:
+            checkpoint()
+        # A separate immutable snapshot is retained for every queue entry, even
+        # when the input paths repeat. No later path lookup can change the program.
+        data = _read_file(track.path, group.MAX_SOURCE_BYTES)
+        total += len(data)
+        if total > MAX_SNAPSHOT_BYTES:
+            raise SessionError("snapshot_byte_limit")
+        path = directory / f"source-{index:03}.wav"
+        with path.open("xb") as target:
+            target.write(data)
+        path.chmod(0o400)
+        clip = read_wave(path, start_frame=track.start_frame, frame_count=track.frames)
+        group.validate_session(clip.frames, time.time_ns() + 2_000_000_000, by_member)
+        admitted.append(Track(path, track.start_frame, clip.frames,
+                              hashlib.sha256(data).hexdigest(), clip.sha256))
+    options = {"members": members, "profiles": profiles, "group_id": group_id, "_snapshots": []}
+    for name, source in (("room_catalog", room_catalog), ("mix_path", mix_path)):
+        if source is not None:
+            frozen = directory / ("rooms.json" if name == "room_catalog" else "mix.json")
+            data = _read_file(source, MAX_MANIFEST_BYTES)
+            with frozen.open("xb") as target:
+                target.write(data)
+            frozen.chmod(0o400)
+            options[name] = frozen
+            options["_snapshots"].append((frozen, hashlib.sha256(data).hexdigest(), MAX_MANIFEST_BYTES))
+    # Re-admit the frozen catalog, so a change between the original read and
+    # snapshot cannot alter a later group without first being checked.
+    frozen_members = _selection(members, profiles, options.get("room_catalog"), group_id)
+    if frozen_members != by_member:
+        raise SessionError("group_selection_changed")
+    if mix_path is not None:
+        for track in admitted:
+            plan = read_plan(options["mix_path"], members=tuple(by_member), frames=track.frames)
+            if plan.metadata()["events"]:
+                raise SessionError("scheduled_mix_requires_single_run")
+    metadata = {"schema": SCHEMA, "tracks": [
+        {"index": index, "start_frame": track.start_frame, "frames": track.frames,
+         "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
+        for index, track in enumerate(admitted)],
+        "members": [{"id": member, "profile": profile} for member, profile in by_member.items()]}
+    with (directory / "session.json").open("x", encoding="utf-8") as target:
+        json.dump(metadata, target, sort_keys=True)
+        target.write("\n")
+    return tuple(admitted), options
+
+
+class Commands:
+    """One nonblocking bounded record per checkpoint; EOF is an orderly stop."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+        self.buffer = bytearray()
+        self.eof = self.discarding = False
+
+    def close(self):
+        os.set_blocking(self.fd, self.blocking)
+
+    def read(self):
+        if b"\n" not in self.buffer and not self.eof:
+            try:
+                data = os.read(self.fd, MAX_COMMAND_BYTES + 1)
+            except BlockingIOError:
+                return None
+            self.eof = not data
+            self.buffer.extend(data)
+        line, separator, tail = self.buffer.partition(b"\n")
+        if separator:
+            self.buffer = tail
+            if self.discarding:
+                self.discarding = False
+                return None
+            if len(line) > MAX_COMMAND_BYTES:
+                raise SessionError("oversized_command")
+            command = _json(line)
+            if not isinstance(command, dict):
+                raise SessionError("invalid_command")
+            return command
+        if self.discarding:
+            self.buffer.clear()
+        elif len(self.buffer) > MAX_COMMAND_BYTES:
+            self.buffer.clear()
+            self.discarding = True
+            raise SessionError("oversized_command")
+        elif self.eof and self.buffer:
+            self.buffer.clear()
+            raise SessionError("incomplete_command")
+        if self.eof and not self.buffer:
+            return EOF
+        return None
+
+    def wait(self):
+        if b"\n" not in self.buffer and not self.eof:
+            select.select([self.fd], [], [], 0.05)
+
+
+class Events:
+    """Bound diagnostics without ever waiting for an event consumer during audio."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+        self.queue = deque()
+        self.bytes = 0
+
+    def emit(self, record):
+        data = (json.dumps({"schema": SCHEMA, **record}, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(data) > 4096 or len(self.queue) >= 128 or self.bytes + len(data) > 64 * 1024:
+            raise SessionError("event_consumer_stalled")
+        self.queue.append(data)
+        self.bytes += len(data)
+        self.service()
+
+    def service(self):
+        for _ in range(8):
+            if not self.queue:
+                return
+            try:
+                written = os.write(self.fd, self.queue[0])
+            except BlockingIOError:
+                return
+            except OSError:
+                raise SessionError("event_consumer_unavailable") from None
+            if not written:
+                raise SessionError("event_consumer_unavailable")
+            data = self.queue.popleft()
+            self.bytes -= written
+            if written != len(data):
+                self.queue.appendleft(data[written:])
+                return
+
+    def close(self):
+        try:
+            deadline = time.monotonic() + 1.0
+            while self.queue and time.monotonic() < deadline:
+                self.service()
+                if self.queue:
+                    select.select([], [self.fd], [], 0.05)
+            if self.queue:
+                raise SessionError("event_consumer_stalled")
+        finally:
+            os.set_blocking(self.fd, self.blocking)
+
+
+class _AttemptControl:
+    def __init__(self, owner):
+        self.owner, self.suspended = owner, False
+
+    def check(self):
+        if self.suspended:
+            return
+        self.owner.signals.check()
+        self.owner.events.service()
+        self.owner.poll(active=True)
+        if self.owner.transition is not None:
+            raise PlaybackCancelled(signal.SIGTERM)
+
+    def suspend(self):
+        self.suspended = True
+
+
+class Session:
+    """Sequential owner: old STOP proof always precedes any replacement play."""
+    def __init__(self, binary, directory, tracks, options, commands, events, signals,
+                 *, play=None):
+        self.binary, self.directory = Path(binary), Path(directory)
+        self.tracks, self.options = tuple(tracks), dict(options)
+        self.snapshots = tuple(self.options.pop("_snapshots", ()))
+        self.commands, self.events, self.signals = commands, events, signals
+        self.play = group.play if play is None else play
+        self.track, self.frame, self.state = 0, 0, "paused"
+        self.sequence = self.command_count = self.attempt = 0
+        self.transition = self.start_command = None
+        self.want_play = self.done = False
+        self.exit_code = 0
+        self.attempt_start = 0
+
+    def emit(self, event, **details):
+        self.events.emit({"event": event, **details})
+
+    def position(self):
+        return {"state": self.state, "track": self.track,
+                "frame": self.frame if self.state != "playing" else None,
+                "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
+
+    def complete(self, command, **details):
+        if command is not None and command.get("seq") is not None:
+            self.emit("completed", seq=command["seq"], command=command["command"],
+                      **{**self.position(), **details})
+
+    def reject(self, command, reason):
+        sequence = command.get("seq") if isinstance(command, dict) else None
+        self.emit("rejected", seq=sequence if type(sequence) is int else None, reason=reason)
+
+    def poll(self, *, active=False):
+        try:
+            command = self.commands.read()
+        except SessionError as error:
+            self.command_count += 1
+            if self.command_count > MAX_COMMANDS:
+                raise SessionError("command_limit") from None
+            self.reject(None, error.code)
+            return
+        if command is None:
+            return
+        if command is EOF:
+            command = {"command": "eof"}
+            if active:
+                self.transition = command
+            else:
+                self.finish(command, stop_confirmed=True)
+            return
+        self.command_count += 1
+        if self.command_count > MAX_COMMANDS:
+            raise SessionError("command_limit")
+        if (not isinstance(command, dict) or set(command) - {"seq", "command", "frame"}
+                or type(command.get("seq")) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE
+                or not isinstance(command.get("command"), str)
+                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status"}
+                or (("frame" in command) != (command["command"] == "seek"))):
+            self.reject(command, "invalid_command")
+            return
+        if command["seq"] <= self.sequence:
+            self.reject(command, "stale_sequence")
+            return
+        self.sequence = command["seq"]
+        kind = command["command"]
+        if kind == "seek" and (type(command["frame"]) is not int
+                               or not 0 <= command["frame"] <= self.tracks[self.track].frames):
+            self.reject(command, "invalid_seek_frame")
+            return
+        if kind in {"play", "resume"} and (active or self.frame is None):
+            self.reject(command, "already_playing" if active else "resume_position_unknown")
+            return
+        if kind == "next" and self.track + 1 >= len(self.tracks):
+            self.reject(command, "no_next_track")
+            return
+        if kind == "previous" and self.track == 0:
+            self.reject(command, "no_previous_track")
+            return
+        if active and self.start_command is not None and kind not in {"status", "stop", "pause"}:
+            self.reject(command, "start_pending")
+            return
+        self.emit("accepted", seq=command["seq"], command=kind)
+        if kind == "status":
+            self.complete(command, attempt=self.attempt)
+        elif active:
+            self.transition = command
+        else:
+            self.apply(command, was_playing=False)
+
+    def apply(self, command, *, was_playing):
+        kind = command["command"]
+        if kind in {"stop", "eof"}:
+            self.finish(command, stop_confirmed=True)
+            return
+        if kind == "seek":
+            self.frame = command["frame"]
+        elif kind in {"next", "previous"}:
+            self.track += 1 if kind == "next" else -1
+            self.frame = 0
+        if kind == "pause":
+            self.state, self.want_play = "paused", False
+            self.complete(command, stop_confirmed=True)
+        elif kind in {"play", "resume"} or was_playing:
+            if self.frame == self.tracks[self.track].frames:
+                self.state, self.want_play = "ended", False
+                self.complete(command)
+            else:
+                self.want_play, self.start_command = True, command
+        else:
+            self.state = "paused"
+            self.complete(command)
+
+    def finish(self, command, *, stop_confirmed):
+        self.state, self.done, self.want_play = "stopped", True, False
+        self.complete(command, stop_confirmed=stop_confirmed)
+        self.emit("stopped", stop_confirmed=stop_confirmed, reason=command["command"])
+
+    def started(self, detail):
+        if (not isinstance(detail, dict) or detail.get("event") != "started"
+                or detail.get("frames") != self.tracks[self.track].frames - self.attempt_start):
+            raise SessionError("invalid_start_observation")
+        self.state = "playing"
+        self.emit("started", seq=None if self.start_command is None else self.start_command["seq"],
+                  attempt=self.attempt, track=self.track, source_frame=self.attempt_start,
+                  **{key: detail[key] for key in ("stream_id", "epoch", "frames", "anchor_ns", "members")})
+        self.complete(self.start_command)
+        self.start_command = None
+
+    def stopped_attempt(self, error):
+        report = getattr(error, "report", None)
+        if not isinstance(report, dict) or report.get("stop_confirmed") is not True:
+            self.state, self.done, self.exit_code = "failed", True, 1
+            self.emit("failed", reason="stop_unconfirmed", stop_confirmed=False)
+            return
+        position = report.get("resume_position", {})
+        cursor = position.get("source_frame")
+        remaining = self.tracks[self.track].frames - self.attempt_start
+        exact = (position.get("status") == "exact" and type(cursor) is int and 0 <= cursor <= remaining)
+        self.frame = self.attempt_start + cursor if exact else None
+        self.state = "paused"
+        if self.start_command is not None:
+            self.complete(self.start_command, outcome="interrupted", stop_confirmed=True)
+            self.start_command = None
+        command = self.transition
+        self.transition = None
+        if command is None:
+            self.exit_code = 128 + error.signum
+            self.finish({"command": signal.Signals(error.signum).name}, stop_confirmed=True)
+        else:
+            self.state = "paused"
+            self.apply(command, was_playing=command["command"] not in {"pause", "stop", "eof"})
+
+    def attempt_play(self):
+        self.attempt += 1
+        if self.attempt > MAX_ATTEMPTS:
+            raise SessionError("attempt_limit")
+        track = self.tracks[self.track]
+        if type(self.frame) is not int or not 0 <= self.frame < track.frames:
+            raise SessionError("resume_position_unknown")
+        # Modes protect against accidental writes; content identity remains the
+        # authority if an owner replaces a file or changes its permissions.
+        snapshots = self.snapshots
+        if track.source_sha256:
+            snapshots += ((track.path, track.source_sha256, group.MAX_SOURCE_BYTES),)
+        for path, digest, limit in snapshots:
+            self.signals.check()
+            try:
+                observed = hashlib.sha256(_read_file(path, limit)).hexdigest()
+            except (OSError, ValueError):
+                raise SessionError("snapshot_unavailable") from None
+            if observed != digest:
+                raise SessionError("snapshot_changed")
+        self.attempt_start = self.frame
+        self.state, self.want_play = "starting", False
+        control = _AttemptControl(self)
+        options = dict(self.options)
+        members = options.pop("members", None)
+        try:
+            self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
+                      wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
+                      cancellation=control, on_started=self.started, **options)
+        except PlaybackCancelled as error:
+            self.stopped_attempt(error)
+            return
+        if self.state != "playing" or self.start_command is not None:
+            raise SessionError("missing_start_observation")
+        self.frame = track.frames
+        self.state = "ended"
+        self.emit("track_completed", attempt=self.attempt, track=self.track, frame=self.frame)
+        if self.track + 1 < len(self.tracks):
+            self.track += 1
+            self.frame, self.want_play = 0, True
+        else:
+            self.emit("queue_ended", track=self.track, frame=self.frame)
+
+    def run(self):
+        self.emit("ready", tracks=len(self.tracks), **self.position())
+        try:
+            while not self.done:
+                self.signals.check()
+                self.events.service()
+                if self.want_play:
+                    self.attempt_play()
+                else:
+                    self.poll()
+                    if not self.want_play and not self.done:
+                        self.commands.wait()
+        except PlaybackCancelled as error:
+            self.exit_code = 128 + error.signum
+            self.finish({"command": signal.Signals(error.signum).name}, stop_confirmed=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.state, self.done, self.exit_code = "failed", True, 1
+            report = getattr(error, "failure_report", None)
+            confirmed = isinstance(report, dict) and report.get("stop_confirmed") is True
+            self.emit("failed", reason=error.code if isinstance(error, SessionError) else "playback_failed",
+                      stop_confirmed=confirmed)
+        return self.exit_code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path, help="local 48 kHz stereo PCM16 WAV")
+    source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of WAV excerpts")
+    parser.add_argument("--start-frame", type=int, default=0)
+    parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--members", type=int)
+    parser.add_argument("--profiles")
+    parser.add_argument("--room-catalog", type=Path)
+    parser.add_argument("--group")
+    parser.add_argument("--mix", type=Path, help="static group and room gains/mutes/routing; no scheduled events")
+    args = parser.parse_args(argv)
+    commands = events = None
+    result = 1
+    try:
+        if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
+            raise SessionError("binary_unavailable")
+        if args.playlist is not None:
+            if args.frames is not None or args.start_frame != 0:
+                raise SessionError("queue_has_own_ranges")
+            tracks = read_queue(args.playlist)
+        else:
+            clip = read_wave(args.input, start_frame=args.start_frame, frame_count=args.frames)
+            tracks = (Track(args.input, args.start_frame, clip.frames),)
+        profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
+        with Cancellation() as signals:
+            tracks, options = prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
+                                      room_catalog=args.room_catalog, group_id=args.group,
+                                      mix_path=args.mix, checkpoint=signals.check)
+            commands, events = Commands(sys.stdin.fileno()), Events(sys.stdout.fileno())
+            result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
+                             commands, events, signals).run()
+    except PlaybackCancelled as error:
+        result = 128 + error.signum
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        code = error.code if isinstance(error, SessionError) else "input_or_playback_failed"
+        print(f"session failed: {code}", file=sys.stderr)
+    finally:
+        if commands is not None:
+            commands.close()
+        if events is not None:
+            try:
+                events.close()
+            except (OSError, ValueError):
+                print("session failed: event_consumer_unavailable", file=sys.stderr)
+                result = 1
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())

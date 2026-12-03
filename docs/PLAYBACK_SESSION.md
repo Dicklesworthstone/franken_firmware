@@ -1,0 +1,178 @@
+# Control a local playback session
+
+`scripts/playback/session.py` keeps a bounded queue of local WAV excerpts under
+one command owner. It supports play, pause, resume, absolute seek, next,
+previous and stop. Each run uses the existing localhost group transport and
+receiver completion checks. A replacement run starts only after the old group
+has independently confirmed its stop.
+
+This is a host development controller. It produces the same software captures
+as `scripts/playback/group.py`; it does not play through a physical audio device
+or implement a Spotify, AirPlay or other native provider session.
+
+## Start a session
+
+Use a built `franken-speaker`, Python 3.11+ and a local 48 kHz, stereo,
+signed 16-bit PCM WAV. Select a finite range in stereo frames:
+
+```bash
+python3 scripts/playback/session.py \
+  --binary target/debug/franken-speaker \
+  --input program.wav --start-frame 48000 --frames 192000 \
+  --members 2 --output-dir build/session-001
+```
+
+The controller snapshots the source and starts paused. It reads one JSON command
+per line from stdin and writes JSON events to stdout. In a terminal, enter:
+
+```json
+{"seq":1,"command":"play"}
+{"seq":2,"command":"pause"}
+{"seq":3,"command":"resume"}
+{"seq":4,"command":"seek","frame":96000}
+{"seq":5,"command":"status"}
+{"seq":6,"command":"stop"}
+```
+
+Send commands while the session is running. Closing stdin requests an orderly
+stop and exits. `stop` also exits. SIGINT and SIGTERM use the same observed
+group shutdown; the process exits 130 or 143 respectively after cleanup.
+Piping all commands at once is valid, but a later pause or stop can interrupt a
+start before any receiver begins. A controlling application should wait for the
+corresponding `completed` event before issuing the next dependent command.
+
+`seq` must be a strictly increasing integer from 1 through 9,007,199,254,740,991.
+Replayed or out-of-order commands are rejected. A structurally valid command
+consumes its sequence even when the requested operation is unavailable. Use a
+new sequence to retry with corrected arguments.
+
+## Command behavior
+
+| Command | Effect |
+| --- | --- |
+| `play` / `resume` | Start the selected excerpt at the known paused position, using fresh transport keys, stream identity and a common future anchor. |
+| `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
+| `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
+| `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
+| `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
+| `stop` | Confirm any active group stop, emit terminal state and exit. |
+
+Seek positions are relative to the selected excerpt, not the beginning of its
+original WAV. In the first example, seeking to frame 96,000 selects frame
+144,000 of `program.wav`. Seeking to the excerpt's exact end leaves it ended;
+seek to an earlier position before playing again. `next` at the last entry and
+`previous` at the first entry are rejected.
+
+## Pause and resume evidence
+
+Prepared receivers report how many clean source frames they prepared before
+STOP. Automatic resume is available only when every started receiver provides
+the same exact prefix and its stop is confirmed. The next attempt adds that
+prefix to the original excerpt offset. No transmitted packets, elapsed time or
+maximum member cursor can substitute for this observation.
+
+If members stopped at different positions, or a protected receiver can report
+only consumed source and submitted output counters, the session remains paused
+with `frame: null` and `resume_available: false`. `resume` is then rejected with
+`resume_position_unknown`. An explicit absolute seek selects a new position;
+play can follow. Confirmed STOP is still required before that replacement.
+
+The prepared cursor describes the software PCM prefix. It does not certify
+physical DAC playback. Protected renderer input consumption is deliberately not
+treated as an audible cursor.
+
+An unconfirmed stop terminates the session with failure and prevents every
+successor. The existing attempt directory retains `cancellation.json` or
+`failure-stop.json`, including independently observed member state and any
+remaining uncertainty. Process retirement alone never counts as output-stop
+confirmation.
+
+## Queue local excerpts
+
+Use the existing playlist manifest shape with WAV inputs:
+
+```json
+{
+  "schema": "ffw.playlist.v1",
+  "tracks": [
+    {"path": "first.wav", "start_frame": 37, "frames": 96000},
+    {"path": "second.wav", "start_frame": 101, "frames": 144000}
+  ]
+}
+```
+
+```bash
+python3 scripts/playback/session.py \
+  --binary target/debug/franken-speaker \
+  --playlist queue.json --members 2 --output-dir build/session-queue-001
+```
+
+Relative source paths are relative to the manifest. Every source is snapshotted
+and admitted before any receiver starts. A malformed later track prevents the
+whole queue from starting. On natural completion the controller advances to the
+next entry. Each entry starts a fresh group timeline, so this queue includes
+rebuffering between tracks. For sample-contiguous gapless transitions in one
+finite run, use `group.py --playlist`.
+
+The session queue permits up to 32 entries, with at most 32 MiB per source and
+64 MiB of aggregate snapshots. Each entry independently obeys the one-million
+frame source cap and its selected receiver's capture limit. A prepared receiver's
+4 MiB JSONL limit normally restricts an entry to roughly ten seconds. A queue can
+contain more than one receiver horizon because entries are separate runs.
+The controller permits at most 256 attempts and 1,024 command records; it does
+not provide arbitrary-length seamless streaming.
+
+## Preserve room identities and static mix settings
+
+The room catalog options match `group.py`:
+
+```bash
+python3 scripts/playback/session.py \
+  --binary target/debug/franken-speaker \
+  --input program.wav --frames 192000 \
+  --room-catalog rooms.json --group downstairs --mix mix.json \
+  --output-dir build/downstairs-session-001
+```
+
+The session snapshots the catalog and mix so source transitions preserve the
+same room IDs, profiles, gain, mute and channel routing. A direct selection can
+instead use `--members` and `--profiles prepared,play1,play5`. Protected profiles
+require a harness-enabled binary and retain their normal admission checks.
+
+Before each attempt, the controller verifies the selected source snapshot and
+the saved configuration hashes again. Changed, replaced or missing snapshots
+fail the session before another receiver starts.
+
+Only static mix settings are admitted here. A mix containing scheduled events
+is rejected before playback, because replaying event offsets after a seek would
+silently change their meaning. Use the existing single-run mix interface for
+scheduled or live gain changes.
+
+## Observe accepted and completed operations
+
+Every output record has `schema: "ffw.playback-session.v1"`:
+
+| Event | Meaning |
+| --- | --- |
+| `ready` | Sources and settings are frozen; the session is initially paused. |
+| `accepted` | A new command was admitted. It has not necessarily changed receiver state yet. |
+| `started` | Every receiver acknowledged the same new timeline. Contains attempt, track, excerpt-relative source offset, remaining frames, stream identity, anchor and selected member IDs/profiles. |
+| `completed` | The command reached its stated state. A playing state confirms START admission; it does not claim that all audio has played. Paused/stopped completions include confirmed STOP. |
+| `rejected` | The command was unavailable or invalid; `reason` is a bounded diagnostic code. |
+| `track_completed` | The existing group coordinator verified this attempt's complete output. |
+| `queue_ended` | The last selected entry completed; the controller remains available for seek or previous. |
+| `failed` | Playback or stop verification failed; the controller will not start a successor. |
+| `stopped` | The controller is terminating after stop, EOF or signal. |
+
+A start interrupted before all acknowledgments receives a `completed` event
+with `outcome: "interrupted"`; this does not claim that the requested playback
+started. JSON commands are limited to 2,048 bytes. The controller considers at
+most one command at each media checkpoint. Output is nonblocking with a bounded
+queue; an unavailable or persistently stalled event consumer fails the session
+and invokes normal group cleanup.
+
+The private session directory contains immutable source/configuration snapshots,
+a path-free source-hash inventory in `session.json`, and one `attempt-NNNN`
+directory per playback attempt. Completed attempts retain their existing
+`audio/session.json` and verified member WAV captures. Interrupted attempts do
+not publish a complete capture.
