@@ -342,6 +342,63 @@ cannot establish the complete group input. The result records
 `device_admission: "not_evaluated"`. Each device's current trust, floors,
 settings, capacity, staging and trial-boot decisions still apply.
 
+## Plan group recovery
+
+Use `plan-recovery` when a partially or fully updated group needs to move to
+known recovery packages. Pass each member's **present** package and its desired
+target. The target may be a previous release or a newer corrective release;
+repeat the current package to leave a member unchanged.
+
+```bash
+scripts/update/ffw-package plan-recovery --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-recovery \
+  --member build/mips-current build/mips-recovery \
+  --member build/held-current build/held-current \
+  --allow-downgrade --settings-backup 1 2
+```
+
+`--allow-downgrade` explicitly permits lower release versions for this plan.
+A newer corrective release needs no downgrade consent. Neither option nor a
+settings backup permits a lower security version: a previous package below
+the current security version is refused. Reissuing different bytes under the
+same release version is also refused. Recovery preserves each member's board,
+hardware revision, ISA, kernel profile and calibration schema.
+
+If a target cannot read the settings schema written by its current package,
+`--settings-backup MEMBER SCHEMA` declares an already preserved settings copy
+whose schema the target can read. `MEMBER` is the one-based `--member` position;
+`SCHEMA` is from 1 through 65535. Repeat the option for other members. Duplicate
+or unknown member declarations are refused. A compatible current schema is
+preferred: merely declaring an available backup never schedules its restoration.
+
+The JSON result uses `ffw.u02.recovery.v1`. `recovery_order` lists the members
+to change, `downgrade_members` identifies lower release versions requiring
+device-side downgrade consent, and `settings_restores` lists only the required
+`{"member": 1, "schema": 2}` restorations, in recovery order. Each member is
+bound to the hashes of its verified current and target manifests. Unchanged
+members appear in that binding but have no recovery step or settings restore.
+
+Every current and target package is fully verified against the same external
+trust snapshot, including unchanged members. Revoked keys and corrupt payloads
+cannot participate. The planner keeps the starting group, final group and each
+intermediate group bidirectionally wire-compatible, and requires synchronized
+group capability from every member of a multi-member group. Recovery order can
+be the reverse of an earlier upgrade order; it is computed from the packages,
+not by reversing a caller-supplied list. If no serial order exists, the command
+refuses without emitting a partial plan.
+
+As with `plan-rollout`, include every member, even disconnected ones, using its
+known current package. Unknown installed state cannot establish a complete
+input. The plan assumes that each current package describes both the installed
+image and its written settings schema. A backup schema declaration does not
+verify backup bytes, durability, freshness or credential-revocation history.
+The recovery owner must validate the preserved copy through U01 before restoring
+settings; calibration remains separate. This command writes no device state,
+restores no files and installs no package. The result retains
+`device_admission: "not_evaluated"`: actual trust, security floors, failed-candidate
+records, settings custody, staging capacity and trial-boot policy are still
+enforced by the device's update engine and the U03 handoff.
+
 ## Handoff, failures and bounds
 
 Feed `manifest.ffwm` to the real engine's `begin_stage`, then stream
@@ -380,7 +437,10 @@ python3 -B -W error -m unittest discover -s tests/update -p 'test_*.py'
 The independent interoperability tests replay the committed U02 key, signature
 and parser vectors, reproduce a committed manifest byte-for-byte, and feed
 generated packages for both ISAs through the independent staging/restart/boot
-model. The file/CLI tests exercise real ordinary-file output, short writes,
+model. Recovery tests compare the planned order against exhaustive independent
+intermediate-group transitions and exercise signed packages, downgrade consent,
+required settings restores, anti-rollback and held members. The file/CLI tests
+exercise real ordinary-file output, short writes,
 destination corruption, source and metadata races, synchronization failures,
 passphrase deadlines, partial packages, tampering and external-key refusals.
 They require both native crypto dependencies and do not silently skip them.

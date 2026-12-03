@@ -32,7 +32,9 @@ from ffw_manifest import (
     release_claims, strict_json, validate_config,
 )
 
-from ffw_rollout import MAX_MEMBERS, RolloutError, upgrade_order
+from ffw_rollout import (
+    MAX_MEMBERS, RolloutError, recovery_order, upgrade_order, validate_recovery_policy,
+)
 from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
 CHUNK_BYTES = 64 * 1024
@@ -521,10 +523,10 @@ def _verify_bundle(
         ), **image}
 
 
-def plan_rollout(
+def _verified_pairs(
     members: list[tuple[str, str]], trust_store: str,
-) -> dict[str, Any]:
-    """Plan against verified bytes under a single independently pinned trust snapshot."""
+) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Verify every package against one independently pinned trust snapshot."""
     if not 1 <= len(members) <= MAX_MEMBERS:
         raise RolloutError("invalid_member_count")
     verified: dict[str, dict[str, Any]] = {}
@@ -543,9 +545,17 @@ def plan_rollout(
                             raise PackageError("input_changed")
                         verified[path] = receipt
                 pairs.append((verified[before], verified[after]))
-            order = upgrade_order(pairs)
     except OSError:
         raise PackageError("file_io") from None
+    return digest, pairs
+
+
+def plan_rollout(
+    members: list[tuple[str, str]], trust_store: str,
+) -> dict[str, Any]:
+    """Plan against verified bytes under a single independently pinned trust snapshot."""
+    digest, pairs = _verified_pairs(members, trust_store)
+    order = upgrade_order(pairs)
     return {
         "schema": "ffw.u02.rollout.v1", "status": "planned",
         "trust_store_sha256": digest, "upgrade_order": order,
@@ -553,6 +563,37 @@ def plan_rollout(
             {"member": i, "current_manifest_sha256": old["manifest_sha256"],
              "candidate_manifest_sha256": new["manifest_sha256"]}
             for i, (old, new) in enumerate(pairs, 1)
+        ],
+        "device_admission": "not_evaluated",
+    }
+
+
+def plan_recovery(
+    members: list[tuple[str, str]], trust_store: str, *,
+    allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """Plan a serial recovery without lowering security or inventing a backup."""
+    backups = {} if settings_backups is None else settings_backups
+    validate_recovery_policy(len(members), allow_downgrade, backups)
+    digest, pairs = _verified_pairs(members, trust_store)
+    order, restores = recovery_order(
+        pairs, allow_downgrade=allow_downgrade, settings_backups=backups,
+    )
+    return {
+        "schema": "ffw.u02.recovery.v1", "status": "planned",
+        "trust_store_sha256": digest, "recovery_order": order,
+        "downgrade_members": [
+            member for member in order
+            if pairs[member - 1][1]["version"] < pairs[member - 1][0]["version"]
+        ],
+        "settings_restores": [
+            {"member": member, "schema": restores[member]}
+            for member in order if member in restores
+        ],
+        "members": [
+            {"member": i, "current_manifest_sha256": current["manifest_sha256"],
+             "target_manifest_sha256": target["manifest_sha256"]}
+            for i, (current, target) in enumerate(pairs, 1)
         ],
         "device_admission": "not_evaluated",
     }
@@ -620,7 +661,7 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(
-        description="Create or verify an offline U02 signed userspace package.",
+        description="Create, verify or plan offline U02 signed userspace packages.",
         allow_abbrev=False,
     )
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -651,6 +692,21 @@ def main(argv: list[str] | None = None) -> int:
         "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "CANDIDATE"),
         help="Package pair in member order. Repeat the current path to hold a member.",
     )
+    recovery = commands.add_parser("plan-recovery", allow_abbrev=False)
+    recovery.add_argument("--trust-store", required=True)
+    recovery.add_argument(
+        "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "TARGET"),
+        help="Package pair in member order. Repeat the current path to hold a member.",
+    )
+    recovery.add_argument(
+        "--allow-downgrade", action="store_true",
+        help="Allow lower release versions without lowering any security version.",
+    )
+    recovery.add_argument(
+        "--settings-backup", action="append", nargs=2, type=int, default=[],
+        metavar=("MEMBER", "SCHEMA"),
+        help="Declare a preserved settings schema for one member (1-based); repeat for other members.",
+    )
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
@@ -658,6 +714,20 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.command == "plan-rollout":
             print(_json_bytes(plan_rollout(args.member, args.trust_store)).decode("ascii"), end="")
+            return 0
+        if args.command == "plan-recovery":
+            backups = {}
+            if len(args.settings_backup) > MAX_MEMBERS:
+                raise RolloutError("invalid_settings_backup_member")
+            for member, schema in args.settings_backup:
+                if member in backups:
+                    raise RolloutError("duplicate_settings_backup")
+                backups[member] = schema
+            result = plan_recovery(
+                args.member, args.trust_store,
+                allow_downgrade=args.allow_downgrade, settings_backups=backups,
+            )
+            print(_json_bytes(result).decode("ascii"), end="")
             return 0
         initramfs = None
         if args.initramfs_files is not None or args.expected_init_sha256 is not None:
