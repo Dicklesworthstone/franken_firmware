@@ -34,6 +34,7 @@ SCHEMA = "ffw.playback-session.v1"
 MAX_TRACKS = 32
 MAX_COMMAND_BYTES = 2048
 MAX_COMMANDS = 1024
+MAX_RESULTS = 128
 MAX_ATTEMPTS = 256
 MAX_SEQUENCE = (1 << 53) - 1
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -316,6 +317,7 @@ class Session:
         self.want_play = self.done = False
         self.exit_code = 0
         self.attempt_start = 0
+        self.results = {}
 
     def emit(self, event, **details):
         self.events.emit({"event": event, **details})
@@ -325,14 +327,69 @@ class Session:
                 "frame": self.frame if self.state != "playing" else None,
                 "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
 
+    def _response(self, record, *, remember=True):
+        sequence = record.get("seq")
+        if remember and type(sequence) is int and sequence in self.results:
+            saved = self.results.pop(sequence)
+            saved["response"] = dict(record)
+            saved["terminal"] = record["event"] in {"completed", "rejected"}
+            # Completion refreshes an old pinned request, so the next status
+            # query cannot immediately evict its newly available result.
+            self.results[sequence] = saved
+        self.events.emit(record)
+
     def complete(self, command, **details):
         if command is not None and command.get("seq") is not None:
-            self.emit("completed", seq=command["seq"], command=command["command"],
-                      **{**self.position(), **details})
+            self._response({"event": "completed", "seq": command["seq"],
+                            "command": command["command"], **self.position(), **details})
 
-    def reject(self, command, reason):
+    def reject(self, command, reason, *, remember=True, **details):
         sequence = command.get("seq") if isinstance(command, dict) else None
-        self.emit("rejected", seq=sequence if type(sequence) is int else None, reason=reason)
+        self._response({"event": "rejected", "seq": sequence if type(sequence) is int else None,
+                        "reason": reason, **details}, remember=remember)
+
+    def _remember(self, command):
+        # Fingerprints retain no unbounded caller objects. Pending operations
+        # cannot be evicted by status traffic before their terminal result.
+        fingerprint = hashlib.sha256(json.dumps(
+            command, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        sequence = command["seq"]
+        previous = self.results.get(sequence)
+        if previous is not None:
+            if previous["fingerprint"] != fingerprint:
+                self.reject(command, "sequence_conflict", remember=False)
+            else:
+                self._response({**previous["response"], "replayed": True}, remember=False)
+            return False
+        if sequence <= self.sequence:
+            self.reject(command, "stale_sequence", remember=False)
+            return False
+        self.sequence = sequence
+        self.results[sequence] = {"fingerprint": fingerprint, "command": command["command"],
+                                  "response": None, "terminal": False}
+        while len(self.results) > MAX_RESULTS:
+            expired = next((seq for seq, row in self.results.items() if row["terminal"]), None)
+            if expired is None:
+                raise SessionError("pending_result_limit")
+            del self.results[expired]
+        return True
+
+    def _result(self, sequence):
+        saved = self.results.get(sequence)
+        if saved is None or saved["response"] is None:
+            return None
+        # Never recursively embed earlier result queries. The projection stays
+        # bounded regardless of the number of times a client reconciles.
+        fields = {"seq", "event", "state", "track", "frame", "resume_available",
+                  "reason", "outcome", "stop_confirmed", "attempt"}
+        return {"command": saved["command"],
+                **{key: value for key, value in saved["response"].items() if key in fields}}
+
+    def _reject_pending(self, reason, *, stop_confirmed, except_seq=None):
+        for sequence, saved in tuple(self.results.items()):
+            if (sequence != except_seq and not saved["terminal"]
+                    and saved["response"] is not None):
+                self.reject({"seq": sequence}, reason, stop_confirmed=stop_confirmed)
 
     def poll(self, *, active=False):
         try:
@@ -355,18 +412,29 @@ class Session:
         self.command_count += 1
         if self.command_count > MAX_COMMANDS:
             raise SessionError("command_limit")
-        if (not isinstance(command, dict) or set(command) - {"seq", "command", "frame"}
+        if (not isinstance(command, dict) or set(command) - {"seq", "command", "frame", "result_seq"}
                 or type(command.get("seq")) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE
                 or not isinstance(command.get("command"), str)
-                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status"}
-                or (("frame" in command) != (command["command"] == "seek"))):
-            self.reject(command, "invalid_command")
+                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status", "result"}
+                or (("frame" in command) != (command["command"] == "seek"))
+                or (("result_seq" in command) != (command["command"] == "result"))):
+            self.reject(command, "invalid_command", remember=False)
             return
-        if command["seq"] <= self.sequence:
-            self.reject(command, "stale_sequence")
+        # Capture a requested result before this request enters the bounded
+        # cache: otherwise asking for its oldest entry would itself evict it.
+        requested = (self._result(command["result_seq"])
+                     if command["command"] == "result"
+                     and type(command["result_seq"]) is int else None)
+        if not self._remember(command):
             return
-        self.sequence = command["seq"]
         kind = command["command"]
+        if kind == "result" and (type(command["result_seq"]) is not int
+                                 or not 1 <= command["result_seq"] <= MAX_SEQUENCE):
+            self.reject(command, "invalid_result_sequence")
+            return
+        if kind == "result" and requested is None:
+            self.reject(command, "result_unavailable")
+            return
         if kind == "seek" and (type(command["frame"]) is not int
                                or not 0 <= command["frame"] <= self.tracks[self.track].frames):
             self.reject(command, "invalid_seek_frame")
@@ -380,12 +448,14 @@ class Session:
         if kind == "previous" and self.track == 0:
             self.reject(command, "no_previous_track")
             return
-        if active and self.start_command is not None and kind not in {"status", "stop", "pause"}:
+        if active and self.start_command is not None and kind not in {"status", "result", "stop", "pause"}:
             self.reject(command, "start_pending")
             return
-        self.emit("accepted", seq=command["seq"], command=kind)
+        self._response({"event": "accepted", "seq": command["seq"], "command": kind})
         if kind == "status":
             self.complete(command, attempt=self.attempt)
+        elif kind == "result":
+            self.complete(command, result=requested)
         elif active:
             self.transition = command
         else:
@@ -416,6 +486,8 @@ class Session:
 
     def finish(self, command, *, stop_confirmed):
         self.state, self.done, self.want_play = "stopped", True, False
+        self._reject_pending("session_stopped", stop_confirmed=stop_confirmed,
+                             except_seq=command.get("seq"))
         self.complete(command, stop_confirmed=stop_confirmed)
         self.emit("stopped", stop_confirmed=stop_confirmed, reason=command["command"])
 
@@ -434,6 +506,7 @@ class Session:
         report = getattr(error, "report", None)
         if not isinstance(report, dict) or report.get("stop_confirmed") is not True:
             self.state, self.done, self.exit_code = "failed", True, 1
+            self._reject_pending("stop_unconfirmed", stop_confirmed=False)
             self.emit("failed", reason="stop_unconfirmed", stop_confirmed=False)
             return
         position = report.get("resume_position", {})
@@ -516,8 +589,9 @@ class Session:
             self.state, self.done, self.exit_code = "failed", True, 1
             report = getattr(error, "failure_report", None)
             confirmed = isinstance(report, dict) and report.get("stop_confirmed") is True
-            self.emit("failed", reason=error.code if isinstance(error, SessionError) else "playback_failed",
-                      stop_confirmed=confirmed)
+            reason = error.code if isinstance(error, SessionError) else "playback_failed"
+            self._reject_pending(reason, stop_confirmed=confirmed)
+            self.emit("failed", reason=reason, stop_confirmed=confirmed)
         return self.exit_code
 
 
@@ -562,14 +636,23 @@ def main(argv=None):
         code = error.code if isinstance(error, SessionError) else "input_or_playback_failed"
         print(f"session failed: {code}", file=sys.stderr)
     finally:
-        if commands is not None:
-            commands.close()
-        if events is not None:
-            try:
-                events.close()
-            except (OSError, ValueError):
-                print("session failed: event_consumer_unavailable", file=sys.stderr)
-                result = 1
+        # stdin/stdout may share an open-file description (a terminal or a
+        # duplicated socket). Unwind in reverse order so event draining stays
+        # nonblocking and the original shared flags are restored last.
+        try:
+            if events is not None:
+                try:
+                    events.close()
+                except (OSError, ValueError):
+                    print("session failed: event_consumer_unavailable", file=sys.stderr)
+                    result = 1
+        finally:
+            if commands is not None:
+                try:
+                    commands.close()
+                except (OSError, ValueError):
+                    print("session failed: command_consumer_unavailable", file=sys.stderr)
+                    result = 1
     return result
 
 

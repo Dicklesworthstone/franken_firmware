@@ -41,10 +41,30 @@ Piping all commands at once is valid, but a later pause or stop can interrupt a
 start before any receiver begins. A controlling application should wait for the
 corresponding `completed` event before issuing the next dependent command.
 
-`seq` must be a strictly increasing integer from 1 through 9,007,199,254,740,991.
-Replayed or out-of-order commands are rejected. A structurally valid command
-consumes its sequence even when the requested operation is unavailable. Use a
-new sequence to retry with corrected arguments.
+New `seq` values must be strictly increasing integers from 1 through
+9,007,199,254,740,991. Retrying an identical command with a retained sequence
+replays its latest accepted, completed or rejected event with `replayed: true`.
+It never repeats the operation. Reusing a sequence with different command fields
+is rejected as `sequence_conflict`; the original result remains intact. A
+structurally valid command consumes its sequence even when its operation is
+unavailable. Use a new sequence to retry with corrected arguments.
+
+Clients can also reconcile a lost acknowledgment without resending a mutation:
+
+```json
+{"seq":7,"command":"result","result_seq":4}
+```
+
+The completed response contains a bounded `result` with the earlier command,
+sequence, event and observed state or rejection reason. An `accepted` result
+still means pending; it does not imply START or STOP completion. Result queries
+never recursively include prior query results. The controller retains the latest
+128 results, pins pending commands until they terminate, and refreshes completed
+results when their terminal observation arrives. A query can retrieve the oldest
+available result even when recording the query evicts that entry. Evicted
+sequences remain stale and cannot execute again; an unavailable query is rejected
+as `result_unavailable`. This cache belongs to the running controller and does
+not restore authority or command results across process restarts.
 
 ## Command behavior
 
@@ -55,6 +75,7 @@ new sequence to retry with corrected arguments.
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
+| `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
 | `stop` | Confirm any active group stop, emit terminal state and exit. |
 
 Seek positions are relative to the selected excerpt, not the beginning of its
@@ -82,7 +103,9 @@ physical DAC playback. Protected renderer input consumption is deliberately not
 treated as an audible cursor.
 
 An unconfirmed stop terminates the session with failure and prevents every
-successor. The existing attempt directory retains `cancellation.json` or
+successor. Accepted operations that cannot finish receive terminal rejections
+with the actual stop-confirmation status, so a failed seek cannot remain
+indefinitely accepted. The existing attempt directory retains `cancellation.json` or
 `failure-stop.json`, including independently observed member state and any
 remaining uncertainty. Process retirement alone never counts as output-stop
 confirmation.
@@ -169,7 +192,9 @@ with `outcome: "interrupted"`; this does not claim that the requested playback
 started. JSON commands are limited to 2,048 bytes. The controller considers at
 most one command at each media checkpoint. Output is nonblocking with a bounded
 queue; an unavailable or persistently stalled event consumer fails the session
-and invokes normal group cleanup.
+and invokes normal group cleanup. Descriptor modes are restored in reverse
+acquisition order, including when stdin and stdout share a terminal or duplex
+socket, so final output draining remains bounded.
 
 The private session directory contains immutable source/configuration snapshots,
 a path-free source-hash inventory in `session.json`, and one `attempt-NNNN`

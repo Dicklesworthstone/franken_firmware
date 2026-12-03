@@ -156,7 +156,9 @@ class SessionTests(unittest.TestCase):
             [0, 0], tracks=tracks)
         self.assertEqual(result, 0)
         self.assertEqual([path.name for path, *_ in playback.calls], ["0.wav", "1.wav"])
-        self.assertIn({"event": "rejected", "seq": 2, "reason": "stale_sequence"}, events)
+        replay = next(row for row in events if row.get("seq") == 2 and row.get("replayed"))
+        self.assertEqual((replay["event"], replay["command"], replay["state"]),
+                         ("completed", "next", "playing"))
 
     def test_natural_end_advances_only_after_completed_run(self):
         tracks = (session.Track(Path("first.wav"), 37, 1000), session.Track(Path("second.wav"), 29, 900))
