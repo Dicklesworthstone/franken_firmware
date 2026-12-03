@@ -707,7 +707,9 @@ def main(argv=None):
                                       room_catalog=args.room_catalog, group_id=args.group,
                                       mix_path=args.mix, checkpoint=signals.check, decode=args.decode,
                                       decoder_binary=args.decoder_binary)
-            commands, events = Commands(sys.stdin.fileno()), Events(sys.stdout.fileno())
+            # Keep cleanup ownership if event initialization fails.
+            commands = Commands(sys.stdin.fileno())
+            events = Events(sys.stdout.fileno())
             result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
                              commands, events, signals).run()
     except PlaybackCancelled as error:

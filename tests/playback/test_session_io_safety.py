@@ -6,6 +6,8 @@ both hang shutdown and leave the caller's surviving descriptor nonblocking.
 These tests run the CLI with actual duplicated Unix sockets and pipe failures;
 no speaker process is launched because the admitted command is an idle STOP.
 """
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -15,10 +17,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import wave
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/playback"))
+import session
+
 SESSION = ROOT / "scripts/playback/session.py"
 STOP = b'{"seq":1,"command":"stop"}\n'
 
@@ -137,6 +143,38 @@ class SharedDescriptorShutdownTests(unittest.TestCase):
             self.assertIn(b"event_consumer_unavailable", errors)
             self.assertTrue(os.get_blocking(commands.fileno()))
             self.assertTrue(os.get_blocking(events.fileno()))
+
+    def startup_output_failure(self, *, during_fileno):
+        for blocking in (True, False):
+            with self.subTest(blocking=blocking, during_fileno=during_fileno):
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, "rb", buffering=0) as commands, \
+                        os.fdopen(write_fd, "wb", buffering=0):
+                    os.set_blocking(commands.fileno(), blocking)
+                    output = mock.Mock()
+                    if during_fileno:
+                        output.fileno.side_effect = OSError("output descriptor unavailable")
+                    else:
+                        # Fail inside the actual Events constructor.
+                        output.fileno.return_value = -1
+                    errors = io.StringIO()
+                    directory = self.root / f"startup-{int(during_fileno)}-{int(blocking)}"
+                    with mock.patch.object(session.sys, "stdin", commands), \
+                            mock.patch.object(session.sys, "stdout", output), \
+                            redirect_stderr(errors):
+                        result = session.main([
+                            "--binary", sys.executable, "--input", str(self.source),
+                            "--members", "1", "--output-dir", str(directory)])
+                    self.assertEqual(result, 1)
+                    self.assertIn("session failed:", errors.getvalue())
+                    self.assertEqual(os.get_blocking(commands.fileno()), blocking)
+                    self.assertFalse(list(directory.glob("attempt-*")))
+
+    def test_event_constructor_failure_restores_original_command_mode(self):
+        self.startup_output_failure(during_fileno=False)
+
+    def test_output_descriptor_lookup_failure_restores_original_command_mode(self):
+        self.startup_output_failure(during_fileno=True)
 
 
 if __name__ == "__main__":
