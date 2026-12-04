@@ -486,6 +486,13 @@ Stable room catalogs and static gain/mute/routing plans are supported. Inputs
 are snapshotted before playback, and snapshot changes are checked before each
 attempt. See the guide for command receipts, bounds, and cancellation behavior.
 
+For catalog-backed sessions, a `group` command can move playback to another
+saved group. Every old room must confirm its stop, including rooms being removed.
+The new group resumes the exact shared suffix when the old receivers provide a
+common position; otherwise it stays paused for an explicit seek. Master settings
+and per-room gain/mute/routing survive by stable room ID. The transition includes
+rebuffering and uses a fresh shared timeline.
+
 This controller operates the existing localhost software playback/capture
 path. Native provider sessions, physical speaker output and continuous
 arbitrary-length playback remain separate work.

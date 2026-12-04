@@ -82,6 +82,7 @@ not restore authority or command results across process restarts.
 | `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
 | `mix` with `ramp_frames` and `master` and/or `members` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
+| `group` with `group_id` | Select another group from the frozen room catalog. Stop every old member first; resume only at an exact common source position, otherwise remain paused for an explicit seek. |
 | `stop` | Confirm any active group stop, emit terminal state and exit. |
 
 Seek positions are relative to the selected excerpt, not the beginning of its
@@ -267,6 +268,56 @@ require a harness-enabled binary and retain their normal admission checks.
 Before each attempt, the controller verifies the selected source snapshot and
 the saved configuration hashes again. Changed, replaced or missing snapshots
 fail the session before another receiver starts.
+
+### Move playback to another saved room group
+
+A session started with `--room-catalog` can select any group in that catalog:
+
+```json
+{"seq":20,"command":"group","group_id":"upstairs"}
+{"seq":21,"command":"status"}
+```
+
+The catalog is frozen at session preparation. The controller checks the target
+group and every admitted source's receiver horizon before disturbing playback.
+This admission uses the bounded catalog already in memory, so a group command
+does not read disk during a media checkpoint. Unknown IDs and incompatible
+receiver horizons are rejected without stopping the current group. Selecting
+the current group completes as `group_unchanged` without another attempt.
+
+A different group uses a deliberate stop and rebuffer interval. Every old
+receiver, including rooms absent from the new group, must confirm STOP and
+retire before any new receiver starts. An excluded or disconnected room cannot
+be treated as stopped merely because the new group omits it. An unconfirmed
+stop leaves the original selection unchanged and terminates the session.
+
+If all old receivers reported the same exact source prefix, the selected group
+starts the remaining excerpt with fresh credentials and one new presentation
+anchor. Its command completes only after every new receiver acknowledges START.
+Otherwise the new group is selected but remains paused with `frame: null`,
+`resume_available: false`, and `outcome: "position_unknown"`. Send an explicit
+`seek`, then `play`. A group change made while already paused stays paused and
+preserves any known position. This is coordinated regrouping with rebuffering;
+it does not provide seamless joining of an already running receiver timeline.
+
+Master gain and mute persist. Individual room gain, mute and routing follow
+stable room IDs, including rooms that leave and later rejoin. Previously unseen
+rooms start at unity room gain, unmuted stereo routing, under the retained master
+settings and the selected profile's normal output protection. Up to 64 rooms'
+targets can be retained, matching the catalog bound. A pending live mix change
+that never reached the source transform is rejected before the group switches;
+it cannot become a returning room's saved setting.
+
+Status includes `group` with the selected ID, label and member/profile list.
+State and result records include `group_id`; identical command retries replay
+their retained results without another handoff. Sessions started with a fixed
+`--members`/`--profiles` selection reject this command as `group_catalog_required`.
+
+After STOP, the group owner verifies that the saved catalog still has its admitted
+digest. The group reader also checks that digest against the exact bytes it
+parses before provisioning receivers, so replacing the catalog between an earlier
+check and its later use cannot switch member identities or board profiles. A
+changed snapshot prevents the successor; the confirmed old STOP remains recorded.
 
 The initial `--mix` file admits static settings. A file containing scheduled
 events is rejected before playback, because replaying event offsets after a seek

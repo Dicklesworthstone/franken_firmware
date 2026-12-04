@@ -32,6 +32,7 @@ from rooms import read_group
 from session_sources import SessionSourceError, prepare_tracks
 from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
+from session_groups import SessionGroups, SessionGroupError
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -52,6 +53,7 @@ COMMAND_FIELDS = {
     "mix": {"ramp_frames", "master", "members"},
     "enqueue": {"track", "after"}, "remove": {"entry"},
     "move": {"entry", "before"}, "select": {"entry"},
+    "group": {"group_id"},
 }
 
 
@@ -204,6 +206,10 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
             if plan.metadata()["events"]:
                 raise SessionError("scheduled_mix_requires_single_run")
     options["_live_mix"] = {"members": tuple(by_member), "plan": plan.metadata()}
+    if room_catalog is not None:
+        groups = SessionGroups(options["room_catalog"], tuple(track.frames for track in admitted))
+        groups.commit(groups.prepare(group_id))
+        options["_groups"] = groups
     metadata = {"schema": SCHEMA, "tracks": decoded_metadata if decode else [
         {"index": index, "start_frame": track.start_frame, "frames": track.frames,
          "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
@@ -337,6 +343,7 @@ class Session:
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
         self.queue = PlaybackQueue(len(self.tracks))
+        self.groups = self.options.pop("_groups", None)
         self.snapshots = tuple(self.options.pop("_snapshots", ()))
         live_mix = self.options.pop("_live_mix", None)
         self.mixer = None if live_mix is None else SessionMix(**live_mix)
@@ -346,6 +353,7 @@ class Session:
         self.sequence = self.command_count = self.attempt = 0
         self.transition = self.start_command = None
         self.pending_queue = None
+        self.pending_group = None
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
@@ -361,6 +369,7 @@ class Session:
 
     def position(self):
         return {"state": self.state, "track": self.track,
+                "group_id": self.options.get("group_id"),
                 "entry": self.queue.current_id, "queue_index": self.queue.current_index,
                 "queue_revision": self.queue.revision,
                 "frame": self.frame if self.state != "playing" else None,
@@ -422,7 +431,8 @@ class Session:
         fields = {"seq", "event", "state", "track", "frame", "resume_available",
                   "reason", "outcome", "stop_confirmed", "attempt",
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
-                  "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed"}
+                  "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
+                  "group_id"}
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -487,6 +497,16 @@ class Session:
             except SessionMixError as error:
                 self.reject(command, error.code)
                 return
+        group_selection = None
+        if kind == "group":
+            if self.groups is None:
+                self.reject(command, "group_catalog_required")
+                return
+            try:
+                group_selection = self.groups.prepare(command.get("group_id"))
+            except SessionGroupError as error:
+                self.reject(command, error.code)
+                return
         if kind == "seek" and (type(command["frame"]) is not int
                                or not 0 <= command["frame"] <= self.tracks[self.track].frames):
             self.reject(command, "invalid_seek_frame")
@@ -505,12 +525,16 @@ class Session:
                 return
         if (active and self.start_command is not None
                 and kind not in {"status", "queue", "result", "stop", "pause", "mix"}
-                and (queue_plan is None or queue_plan.changes_current)):
+                and (queue_plan is None or queue_plan.changes_current)
+                and (group_selection is None
+                     or group_selection.group_id != self.options.get("group_id"))):
             self.reject(command, "start_pending")
             return
         self._response({"event": "accepted", "seq": command["seq"], "command": kind})
         if kind == "status":
             settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
+            if self.groups is not None:
+                settings["group"] = self.groups.metadata()
             self.complete(command, attempt=self.attempt, **settings)
         elif kind == "queue":
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
@@ -525,6 +549,15 @@ class Session:
             else:
                 self.mixer.update(mix_record)
                 self.complete(command, effect="stored_for_next_start")
+        elif group_selection is not None:
+            if group_selection.group_id == self.options.get("group_id"):
+                self.complete(command, effect="group_unchanged")
+            else:
+                self.pending_group = group_selection
+                if active:
+                    self.transition = command
+                else:
+                    self.apply(command, was_playing=False)
         elif queue_plan is not None:
             if not queue_plan.changes_current:
                 self.queue.commit(queue_plan)
@@ -565,6 +598,21 @@ class Session:
             return
         if kind == "seek":
             self.frame = command["frame"]
+        elif kind == "group":
+            selection, self.pending_group = self.pending_group, None
+            if selection is None:
+                raise SessionError("missing_group_transition")
+            self.groups.commit(selection)
+            if self.mixer is not None:
+                self.mixer.select_members(selection.member_ids)
+            self.options["group_id"] = selection.group_id
+            details = {"effect": "group_selected", "stop_confirmed": True}
+            if self.frame is None:
+                # A stop acknowledgment alone cannot identify the common
+                # continuation frame. Keep command access for an explicit seek.
+                self.state, self.want_play = "paused", False
+                self.complete(command, outcome="position_unknown", **details)
+                return
         elif kind in QUEUE_COMMANDS or kind in {"next", "previous"}:
             plan, self.pending_queue = self.pending_queue, None
             if plan is None:
@@ -598,11 +646,14 @@ class Session:
 
     def started(self, detail):
         if (not isinstance(detail, dict) or detail.get("event") != "started"
-                or detail.get("frames") != self.tracks[self.track].frames - self.attempt_start):
+                or detail.get("frames") != self.tracks[self.track].frames - self.attempt_start
+                or self.groups is not None
+                and detail.get("members") != self.groups.metadata()["members"]):
             raise SessionError("invalid_start_observation")
         self.state = "playing"
         self.emit("started", seq=None if self.start_command is None else self.start_command["seq"],
                   attempt=self.attempt, track=self.track, source_frame=self.attempt_start,
+                  group_id=self.options.get("group_id"),
                   entry=self.queue.current_id, queue_revision=self.queue.revision,
                   **{key: detail[key] for key in ("stream_id", "epoch", "frames", "anchor_ns", "members")})
         self.complete(self.start_command, **self.start_details)
@@ -623,8 +674,8 @@ class Session:
         self.frame = self.attempt_start + cursor if exact else None
         self.state = "paused"
         if self.start_command is not None:
-            self.complete(self.start_command, outcome="interrupted", stop_confirmed=True,
-                          **self.start_details)
+            self.complete(self.start_command, **{**self.start_details,
+                          "outcome": "interrupted", "stop_confirmed": True})
             self.start_command = None
             self.start_details = {}
         command = self.transition
@@ -634,7 +685,13 @@ class Session:
             self.finish({"command": signal.Signals(error.signum).name}, stop_confirmed=True)
         else:
             self.state = "paused"
-            self.apply(command, was_playing=command["command"] not in {"pause", "stop", "eof"})
+            try:
+                self.apply(command, was_playing=command["command"] not in {"pause", "stop", "eof"})
+            except (OSError, ValueError) as failure:
+                # Configuration revalidation happens after the old output has
+                # stopped. Preserve that observation if the replacement fails.
+                failure.failure_report = report
+                raise
 
     def attempt_play(self):
         self.attempt += 1
@@ -660,6 +717,8 @@ class Session:
         self.state, self.want_play = "starting", False
         control = _AttemptControl(self)
         options = dict(self.options)
+        if self.groups is not None:
+            options["expected_catalog_sha256"] = self.groups.catalog_sha256
         members = options.pop("members", None)
         context = (nullcontext({}) if self.mixer is None else
                    self.mixer.attempt(self.directory, self.attempt, track.frames - self.frame))
@@ -710,7 +769,8 @@ class Session:
             self.state, self.done, self.exit_code = "failed", True, 1
             report = getattr(error, "failure_report", None)
             confirmed = isinstance(report, dict) and report.get("stop_confirmed") is True
-            reason = error.code if isinstance(error, SessionError) else "playback_failed"
+            reason = (error.code if isinstance(error, (SessionError, SessionGroupError,
+                                                       SessionMixError, QueueError)) else "playback_failed")
             self._reject_pending(reason, stop_confirmed=confirmed)
             self.emit("failed", reason=reason, stop_confirmed=confirmed)
         return self.exit_code

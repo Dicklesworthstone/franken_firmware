@@ -14,6 +14,7 @@ from pcm import MAX_FRAMES
 
 MAX_PENDING = 16
 MAX_RECORD_BYTES = 2048
+MAX_RETAINED_MEMBERS = 64
 
 
 class SessionMixError(ValueError):
@@ -29,6 +30,7 @@ class SessionMix:
         if self.state["events"]:
             raise SessionMixError("scheduled_mix_requires_single_run")
         self.members = admitted.members
+        self._retained = deepcopy(self.state["members"])
         self.pending = {}
         self.reader = self.writer = None
         self.frames = None
@@ -49,6 +51,33 @@ class SessionMix:
         self.state["master"].update(record.get("master", {}))
         for member, settings in record.get("members", {}).items():
             self.state["members"][member].update(settings)
+            self._retained[member] = dict(self.state["members"][member])
+
+    def select_members(self, members):
+        """Retain observed room targets across an acknowledged group handoff.
+
+        The owner must settle the previous attempt and reject unapplied changes
+        first. Removed rooms keep their last observed settings; previously
+        unseen rooms start at unity gain, unmuted, with stereo routing.
+        """
+        if self.reader is not None or self.writer is not None or self.pending:
+            raise SessionMixError("mix_attempt_still_active")
+        try:
+            defaults = parse_plan({"schema": self.state["schema"]},
+                                  members=members, frames=MAX_FRAMES)
+        except MixError as error:
+            raise SessionMixError(error.code) from None
+        selected = defaults.metadata()
+        if len(set(self._retained) | set(selected["members"])) > MAX_RETAINED_MEMBERS:
+            raise SessionMixError("mix_member_limit")
+        retained = deepcopy(self._retained)
+        # Include every current room even when no explicit update was issued.
+        retained.update(deepcopy(self.state["members"]))
+        for member, settings in selected["members"].items():
+            retained.setdefault(member, settings)
+        selected["master"] = dict(self.state["master"])
+        selected["members"] = {member: dict(retained[member]) for member in selected["members"]}
+        self.members, self.state, self._retained = defaults.members, selected, retained
 
     @contextmanager
     def attempt(self, directory, attempt, frames):

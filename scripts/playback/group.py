@@ -637,11 +637,13 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
          cancellation=None, mix_control_fd=None, on_started=None, on_mix_applied=None,
-         on_mix_rejected=None, **options) -> dict:
+         on_mix_rejected=None, expected_catalog_sha256=None, **options) -> dict:
     """Publish a finite group, observing admission only after every START ack.
 
     ``on_started`` receives the common timeline and fresh transport identity.
     It acknowledges receiver admission, not delivered samples or completion.
+    An admitted catalog digest binds the bytes parsed before any receiver is
+    provisioned; an earlier caller-side pathname check cannot replace it.
     """
     observers = (on_mix_applied, on_mix_rejected)
     if any(observer is not None and not callable(observer) for observer in observers):
@@ -655,7 +657,8 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
         with control_pipe(mix_control_fd, options.get("pcm_input")):
             return _play(binary, source, members, directory, session=session,
                          mix_control_fd=mix_control_fd, on_mix_applied=on_mix_applied,
-                         on_mix_rejected=on_mix_rejected, **options)
+                         on_mix_rejected=on_mix_rejected,
+                         expected_catalog_sha256=expected_catalog_sha256, **options)
     except PlaybackCancelled as error:
         # Owned child and decoder contexts have retired their processes before
         # this record becomes visible. Cancellation never publishes audio.
@@ -670,12 +673,15 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
-         expected_source_sha256=None, on_mix_applied=None, on_mix_rejected=None) -> dict:
+         expected_source_sha256=None, expected_catalog_sha256=None,
+         on_mix_applied=None, on_mix_rejected=None) -> dict:
     group = None
+    if expected_catalog_sha256 is not None and room_catalog is None:
+        raise ValueError("an admitted catalog digest requires a room catalog")
     if room_catalog is not None or group_id is not None:
         if room_catalog is None or group_id is None or members is not None or profiles is not None:
             raise ValueError("--room-catalog and --group go together and supply the members and profiles")
-        group = read_group(room_catalog, group_id)
+        group = read_group(room_catalog, group_id, expected_sha256=expected_catalog_sha256)
         by_member = {room.id: room.profile for room in group.rooms}
     else:
         if members is None:

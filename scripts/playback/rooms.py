@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
@@ -83,7 +84,15 @@ def _unique(pairs):
     return row
 
 
-def read_group(path, group_id):
+def read_group(path, group_id, *, expected_sha256=None):
+    """Resolve only the bytes bound to an optional admitted catalog identity.
+
+    The digest and JSON parser consume the same bounded read. A caller's
+    earlier pathname check cannot authorize replacement catalog bytes here.
+    """
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str)
+                                       or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)):
+        raise ValueError("invalid admitted room catalog digest")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
         before = os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_BYTES:
@@ -93,6 +102,8 @@ def read_group(path, group_id):
         if (len(data) != before.st_size or before.st_mtime_ns != after.st_mtime_ns
                 or before.st_ctime_ns != after.st_ctime_ns):
             raise ValueError("room catalog changed during admission")
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("room catalog differs from the admitted snapshot")
     try:
         catalog = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
     except (UnicodeError, ValueError, RecursionError) as error:
