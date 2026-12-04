@@ -731,6 +731,49 @@ class SessionClientTests(unittest.TestCase):
             with self.subTest(timeout=timeout), self.assertRaisesRegex(client.ClientError, "invalid_timeout"):
                 client.SessionClient("control.sock", timeout=timeout)
 
+    def test_import_source_uses_same_owner_sequence_and_explicit_admission(self):
+        peer = Peer(next_seq=9)
+        with simulated(peer), self.make() as controller:
+            result = controller.import_source(Path("media/new song.flac"), frames=700,
+                                              start_frame=37, decode=True, after=4, wait=False)
+        sent = next(row["command"] for row in peer.requests if row["op"] == "command")
+        self.assertEqual(sent, {"seq": 9, "command": "import",
+                                "path": str(Path("media/new song.flac").absolute()),
+                                "frames": 700, "start_frame": 37, "decode": True, "after": 4})
+        self.assertEqual((result["event"], result["seq"], result["session"]),
+                         ("queued", 9, "session_a"))
+
+    def test_invalid_source_import_never_connects_or_claims_a_writer(self):
+        for extra in ({"frames": True}, {"frames": 0}, {"frames": 1_000_001},
+                      {"path": b"file.wav"}, {"path": "https://example.invalid/media"},
+                      {"path": "a" * 1025}, {"path": ""}, {"start_frame": -1},
+                      {"decode": 1}, {"after": True}):
+            peer = Peer()
+            fields = {"path": "new.wav", "frames": 500, **extra}
+            with self.subTest(extra=extra), simulated(peer), self.assertRaisesRegex(
+                    client.ClientError, "invalid_source_import"):
+                self.make().import_source(**fields)
+            self.assertEqual(peer.connections, 0)
+
+    def test_import_retry_retains_instance_fence(self):
+        peer = Peer()
+        with simulated(peer), self.assertRaisesRegex(client.ClientError, "session_required"):
+            self.make().import_source("new.wav", frames=500, seq=7)
+        self.assertEqual(peer.connections, 0)
+
+    def test_cli_import_returns_owner_admission_and_normalizes_local_path(self):
+        peer, output = Peer(next_seq=12), io.StringIO()
+        with simulated(peer), mock.patch.object(sys, "stdout", output):
+            status = client.main(["--socket", "/unused/control.sock", "import", "new.flac",
+                                  "--frames", "800", "--start-frame", "40", "--decode",
+                                  "--after", "2", "--no-wait"])
+        record = json.loads(output.getvalue())
+        self.assertEqual((status, record["event"], record["seq"]), (0, "queued", 12))
+        sent = next(row["command"] for row in peer.requests if row["op"] == "command")
+        self.assertEqual(sent, {"seq": 12, "command": "import", "path": str(Path("new.flac").absolute()),
+                                "frames": 800, "start_frame": 40, "decode": True, "after": 2})
+        self.assertTrue(peer.closed)
+
     def test_cli_closes_before_output_and_reports_known_vs_unknown_outcomes(self):
         for disposition, expected_exit, expected_event in (("complete", 0, "completed"),
                                                          ("reject", 2, "rejected"),

@@ -1,0 +1,227 @@
+"""Admit another bounded local excerpt into a running host session.
+
+The importer owns immutable files only. It does not publish a source index,
+change a queue, create receivers, or decide whether output may start. Calls are
+synchronous and belong on a quiescent owner or its dedicated preparation worker.
+All retained attempts, including failed and cancelled attempts, consume the
+same source/canonical byte budgets as the startup inventory.
+"""
+from __future__ import annotations
+
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import stat
+import time
+
+import playlist
+import session_sources
+from pcm import FRAME_BYTES, MAX_FRAMES
+from wave_source import read_wave
+
+
+MAX_PATH_BYTES = 1024
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+MAX_CANONICAL_BYTES = 64 * 1024 * 1024
+MAX_ATTEMPTS = 1024
+MAX_SEQUENCE = (1 << 53) - 1
+MAX_ENTRY_ID = (1 << 53) - 1
+MAX_PREPARE_SECONDS = 60.0
+
+
+class SourceImportError(ValueError):
+    """Stable source-admission failures without pathnames or decoder output."""
+
+    def __init__(self, code):
+        self.code = code
+        self.cleanup_failed = code == "source_import_cleanup_failed"
+        super().__init__(f"session source import: {code}")
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedImport:
+    path: Path = field(repr=False)
+    start_frame: int
+    frames: int
+    source_sha256: str
+    pcm_sha256: str
+
+    def metadata(self):
+        """Describe the frozen playback file and excerpt without its pathname."""
+        return {"start_frame": self.start_frame, "frames": self.frames,
+                "source_sha256": self.source_sha256, "pcm_sha256": self.pcm_sha256}
+
+
+def validate_import(command):
+    """Return a detached, normalized command without opening any filesystem path.
+
+    The owner retains command identity and sequence reconciliation. In
+    particular, this function never turns a local path into a public receipt.
+    Ranges refer to canonical 48 kHz stereo frames when decode is selected.
+    """
+    required = {"command", "seq", "path", "frames"}
+    optional = {"start_frame", "decode", "after"}
+    if (type(command) is not dict or not required <= command.keys()
+            or command.keys() - required - optional
+            or type(command["command"]) is not str or command["command"] != "import"
+            or type(command["seq"]) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE):
+        raise SourceImportError("invalid_import_command")
+    text = command["path"]
+    try:
+        if (type(text) is not str or not text or "\x00" in text or "://" in text
+                or len(text.encode("utf-8")) > MAX_PATH_BYTES or not Path(text).is_absolute()):
+            raise SourceImportError("invalid_import_path")
+    except UnicodeError:
+        raise SourceImportError("invalid_import_path") from None
+    frames, start = command["frames"], command.get("start_frame", 0)
+    if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+            or type(start) is not int or not 0 <= start <= (1 << 63) - 1 - frames):
+        raise SourceImportError("invalid_import_range")
+    decode = command.get("decode", False)
+    if type(decode) is not bool:
+        raise SourceImportError("invalid_import_decode")
+    if ("after" in command and (type(command["after"]) is not int
+                                or not 1 <= command["after"] <= MAX_ENTRY_ID)):
+        raise SourceImportError("invalid_import_entry")
+    return {**command, "start_frame": start, "decode": decode}
+
+
+class LocalSourceImporter:
+    """Single-owner preparation with lifetime reservations for retained files.
+
+    ``directory`` is the existing private session directory. Construction
+    creates its exclusive ``imports`` subdirectory and performs no source or
+    decoder work. Startup snapshots must be included in ``source_bytes`` and
+    startup canonical WAVs in ``canonical_bytes``. No reservation is refunded:
+    incomplete diagnostics and failed publication can never grow disk usage
+    through repeated attempts beyond the two 64 MiB limits.
+    """
+
+    def __init__(self, directory, *, source_bytes=0, canonical_bytes=0, decoder_binary=None):
+        if (type(source_bytes) is not int or not 0 <= source_bytes <= MAX_SOURCE_BYTES
+                or type(canonical_bytes) is not int
+                or not 0 <= canonical_bytes <= MAX_CANONICAL_BYTES):
+            raise SourceImportError("invalid_import_budget")
+        if decoder_binary is not None and (
+                not isinstance(decoder_binary, (str, Path)) or not str(decoder_binary)
+                or "\x00" in str(decoder_binary)):
+            raise SourceImportError("invalid_decoder_binary")
+        try:
+            directory = Path(directory).absolute()
+            info = os.stat(directory, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
+                raise SourceImportError("private_session_directory_required")
+            self._directory = directory / "imports"
+            self._directory.mkdir(mode=0o700)
+        except SourceImportError:
+            raise
+        except FileExistsError:
+            raise SourceImportError("import_directory_exists") from None
+        except (OSError, ValueError, TypeError):
+            raise SourceImportError("import_directory_unavailable") from None
+        self.source_bytes = source_bytes
+        self.canonical_bytes = canonical_bytes
+        self.attempts = 0
+        self._decoder_binary = "ffmpeg" if decoder_binary is None else decoder_binary
+        self._preparing = False
+        self._cleanup_failed = False
+
+    def _reserve(self, source_bytes, canonical_bytes):
+        if self.attempts >= MAX_ATTEMPTS:
+            raise SourceImportError("import_attempt_limit")
+        if self.source_bytes + source_bytes > MAX_SOURCE_BYTES:
+            raise SourceImportError("snapshot_byte_limit")
+        if self.canonical_bytes + canonical_bytes > MAX_CANONICAL_BYTES:
+            raise SourceImportError("canonical_byte_limit")
+        # Charge before the first snapshot/output write. Even cancellation or
+        # a directory/write failure below leaves this reservation consumed.
+        self.source_bytes += source_bytes
+        self.canonical_bytes += canonical_bytes
+        self.attempts += 1
+        return self._directory / f"attempt-{self.attempts:04}"
+
+    def prepare(self, command, profiles, *, checkpoint=None):
+        """Freeze and validate one excerpt, returning no partially prepared source.
+
+        The caller publishes source/queue state only after this returns and
+        after revalidating its current selection. Source descriptors are pinned
+        before reservation; the same descriptors supply the snapshot, so a
+        pathname replacement cannot bypass the lifetime byte budget.
+        """
+        normalized = validate_import(command)
+        if checkpoint is not None and not callable(checkpoint):
+            raise SourceImportError("invalid_checkpoint")
+        if self._cleanup_failed:
+            raise SourceImportError("source_import_cleanup_failed")
+        if self._preparing:
+            raise SourceImportError("source_import_busy")
+        self._preparing = True
+        try:
+            track = playlist.TrackSpec(Path(normalized["path"]), normalized["start_frame"],
+                                       normalized["frames"])
+            selected = session_sources._selection((track,), profiles)
+            deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
+            canonical_bytes = (session_sources.WAVE_HEADER_BYTES + track.frames * FRAME_BYTES
+                               if normalized["decode"] else 0)
+            with ExitStack() as originals, ExitStack() as owned:
+                readers = playlist._open_sources(selected, originals, deadline)
+                playlist._remaining(deadline, 0)
+                directory = self._reserve(readers[0][2], canonical_bytes)
+                directory.mkdir(mode=0o700)
+                snapshot, = playlist._snapshot_sources(
+                    selected, readers, directory / "sources", owned, deadline)
+                originals.close()
+                playlist._verify_snapshot(snapshot, deadline, 0)
+                if normalized["decode"]:
+                    # DecodedSource owns format admission, exact EOF/exit,
+                    # stderr bounds and descendant cleanup. Do not duplicate
+                    # its decoder protocol or weaken completion to byte count.
+                    pcm = bytearray(track.frames * FRAME_BYTES)
+                    with memoryview(pcm) as destination:
+                        pcm_hash, _decoder = playlist._decode(
+                            track, snapshot[0], destination, self._decoder_binary, deadline, 0)
+                    playlist._verify_snapshot(snapshot, deadline, 0)
+                    path = directory / "source.wav"
+                    digest = session_sources._write_wave(path, pcm, deadline, 0)
+                    prepared = PreparedImport(path, 0, track.frames, digest, pcm_hash)
+                else:
+                    try:
+                        clip = read_wave(snapshot[0], start_frame=track.start_frame,
+                                         frame_count=track.frames, expected_sha256=snapshot[3])
+                    except ValueError:
+                        raise SourceImportError("invalid_wave_source") from None
+                    playlist._remaining(deadline, 0)
+                    playlist._verify_snapshot(snapshot, deadline, 0)
+                    prepared = PreparedImport(snapshot[0], track.start_frame, track.frames,
+                                              snapshot[3], clip.sha256)
+                os.fsync(snapshot[1].fileno())
+                playlist._remaining(deadline, 0)
+                # Publish only after the files and their directory entries are
+                # flushed. This is source preparation, not a durable session
+                # checkpoint or proof of receiver authority after a restart.
+                for folder in (directory / "sources", directory, self._directory):
+                    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                    playlist._remaining(deadline, 0)
+                return prepared
+        except SourceImportError:
+            raise
+        except (playlist.PlaylistError, session_sources.SessionSourceError) as error:
+            failure = SourceImportError(error.code)
+            failure.cleanup_failed = (getattr(error, "cleanup_failed", False)
+                                      or error.code in {"cleanup_failed", "process_ownership_lost"})
+            self._cleanup_failed = failure.cleanup_failed
+            raise failure from None
+        except (OSError, ValueError, TypeError):
+            raise SourceImportError("preparation_io_failed") from None
+        except BaseException as error:
+            # Cancellation keeps its type so the owner can finish stopping.
+            # It can also carry evidence that decoder retirement failed.
+            self._cleanup_failed = bool(getattr(error, "cleanup_failed", False))
+            raise
+        finally:
+            self._preparing = False

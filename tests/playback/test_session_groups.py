@@ -1,5 +1,5 @@
 """Group admission and stable room intent before a session output handoff."""
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 import json
 from pathlib import Path
 import sys
@@ -168,6 +168,108 @@ class SessionGroupTests(unittest.TestCase):
                 with self.assertRaises(SessionGroupError) as failed:
                     SessionGroups(self.path, frames)
                 self.assertEqual(failed.exception.code, "invalid_group_track_horizons")
+
+    def test_source_admission_keeps_current_group_and_invalidates_old_selections(self):
+        owner = SessionGroups(self.path, (256,))
+        owner.commit(owner.prepare("protected"))
+        current = owner.current
+        old_pair = owner.prepare("pair")
+        before = owner.frames, owner.metadata()
+        source = owner.prepare_source(MAX_FRAMES)
+        self.assertEqual((owner.frames, owner.metadata()), before)
+        self.assertEqual(source.horizons, (256, MAX_FRAMES))
+        owner.commit_source(source)
+        self.assertIs(owner.current, current)
+        self.assertEqual(owner.frames, (256, MAX_FRAMES))
+        with self.assertRaises(SessionGroupError) as failed:
+            owner.commit(old_pair)
+        self.assertEqual(failed.exception.code, "stale_group_selection")
+        with self.assertRaises(SessionGroupError) as failed:
+            owner.prepare("pair")
+        self.assertEqual(failed.exception.code, "receiver_frame_limit")
+        owner.commit(owner.prepare("protected"))
+        self.assertEqual(owner.metadata()["id"], "protected")
+
+    def test_source_admission_and_commit_never_read_the_catalog(self):
+        owner = SessionGroups(self.path, (256,))
+        owner.commit(owner.prepare("pair"))
+        before = owner.current
+        with mock.patch("session_groups._read_catalog", side_effect=AssertionError("disk access")):
+            plan = owner.prepare_source(1000)
+            owner.commit_source(plan)
+            self.assertEqual(owner.prepare("mixed").member_ids, (83, 701))
+        self.assertEqual(owner.frames, (256, 1000))
+        self.assertIs(owner.current, before)
+
+    def test_source_geometry_failures_preserve_horizons_and_pending_selections(self):
+        owner = SessionGroups(self.path, (256,))
+        owner.commit(owner.prepare("pair"))
+        selected = owner.prepare("mixed")
+        before = owner.frames, owner.current
+        for count, code in ((MAX_FRAMES, "receiver_frame_limit"),
+                            (True, "invalid_group_track_horizons"),
+                            (0, "invalid_group_track_horizons"),
+                            (MAX_FRAMES + 1, "invalid_group_track_horizons"),
+                            (1000.0, "invalid_group_track_horizons"),
+                            ("1000", "invalid_group_track_horizons"),
+                            (None, "invalid_group_track_horizons")):
+            with self.subTest(count=count), self.assertRaises(SessionGroupError) as failed:
+                owner.prepare_source(count)
+            self.assertEqual(failed.exception.code, code)
+            self.assertEqual((owner.frames, owner.current), before)
+        owner.commit(selected)
+        self.assertEqual(owner.metadata()["id"], "mixed")
+
+    def test_source_count_limit_and_selection_before_first_commit(self):
+        owner = SessionGroups(self.path, (256,) * 31)
+        plan = owner.prepare_source(MAX_FRAMES)
+        owner.commit_source(plan)
+        self.assertIsNone(owner.current)
+        self.assertEqual(len(owner.frames), 32)
+        with self.assertRaises(SessionGroupError) as failed:
+            owner.prepare_source(256)
+        self.assertEqual(failed.exception.code, "group_source_limit")
+        self.assertEqual(len(owner.frames), 32)
+        with self.assertRaises(SessionGroupError) as failed:
+            owner.prepare("mixed")
+        self.assertEqual(failed.exception.code, "receiver_frame_limit")
+        owner.commit(owner.prepare("protected"))
+        self.assertEqual(owner.metadata()["id"], "protected")
+
+    def test_source_plans_are_immutable_and_forgery_is_rejected_before_mutation(self):
+        owner = SessionGroups(self.path, (256,))
+        owner.commit(owner.prepare("pair"))
+        valid = owner.prepare_source(1000)
+        foreign = SessionGroups(self.path, (256,))
+        before = owner.frames, owner.current
+        with self.assertRaises(FrozenInstanceError):
+            valid.frames = 500
+        for forged in (None, foreign.prepare_source(1000), owner.prepare("mixed"),
+                       replace(valid, frames=999), replace(valid, horizons=(256, 999)),
+                       replace(valid, frames=True), replace(valid, horizons=()),
+                       replace(valid, _revision=True), replace(valid, horizons=(256, 1000.0))):
+            with self.subTest(forged=forged), self.assertRaises(SessionGroupError) as failed:
+                owner.commit_source(forged)
+            self.assertEqual(failed.exception.code, "invalid_group_source_plan")
+            self.assertEqual((owner.frames, owner.current), before)
+        owner.commit_source(valid)
+        self.assertEqual(owner.frames, (256, 1000))
+
+    def test_group_handoffs_and_source_imports_invalidate_pending_source_plans(self):
+        for next_action in ("group", "source"):
+            with self.subTest(next_action=next_action):
+                owner = SessionGroups(self.path, (256,))
+                owner.commit(owner.prepare("pair"))
+                pending = owner.prepare_source(1000)
+                if next_action == "group":
+                    owner.commit(owner.prepare("mixed"))
+                else:
+                    owner.commit_source(owner.prepare_source(500))
+                before = owner.frames, owner.current
+                with self.assertRaises(SessionGroupError) as failed:
+                    owner.commit_source(pending)
+                self.assertEqual(failed.exception.code, "stale_group_source_plan")
+                self.assertEqual((owner.frames, owner.current), before)
 
 
 class SessionMembershipMixTests(unittest.TestCase):

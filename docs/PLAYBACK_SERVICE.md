@@ -117,6 +117,31 @@ Explicit reconnects through the same client instance retain its original
 service identity. Calls are synchronous and admit one caller at a time. Each
 operation has a finite deadline, configurable above zero and at most 60 seconds.
 
+### Add a new local source
+
+The client can import media that was not in the owner's startup inventory:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  --timeout 60 import new.flac --decode --start-frame 48000 --frames 96000
+```
+
+Pause first for the initial synchronous admission profile. The command freezes
+and enqueues the excerpt in the same owner. It keeps the current entry, cursor,
+group and mix. Its completion reports `imported_track` and the new stable
+`affected_entry`; it does not start playback. Select that entry and issue
+`play`, or leave it queued for a later run. `--after ENTRY` chooses an insertion
+point. `--no-wait` returns transport admission while preparation continues;
+retain the instance and sequence for a later `result` query.
+
+The Python equivalent is `client.import_source(path, frames=96000,
+start_frame=48000, decode=True, after=None, seq=None, wait=True)`. Relative paths
+are converted to absolute paths in the client; the owner opens them on its local
+filesystem. The same sequence and instance rules apply to import retries. A
+timeout after a possible write is an unknown outcome, not a reason to allocate
+a new sequence. See [source admission limits](PLAYBACK_SESSION.md#import-new-media-into-the-owner)
+for finite ranges, snapshot budgets and failure behavior.
+
 ## The control protocol
 
 Each request is one UTF-8 JSON object followed by a newline. Requests carry a

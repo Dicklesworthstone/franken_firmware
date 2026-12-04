@@ -543,6 +543,32 @@ class SessionClient:
                     "after": after, "cursor": self._event_cursor, "oldest_cursor": reply["oldest_cursor"],
                     "events": list(self._history)}
 
+    def import_source(self, path, *, frames, start_frame=0, decode=False, after=None,
+                      seq=None, wait=True):
+        """Freeze a new local excerpt and enqueue it in the existing owner.
+
+        Completion means source/queue admission, not START. Paths refer to the
+        owner's filesystem. Resolve relative paths lexically on this client;
+        leave symlinks intact for the owner's ordinary-file admission checks.
+        """
+        try:
+            path = os.fspath(path)
+            if not isinstance(path, str) or not path or "\x00" in path or "://" in path:
+                raise ValueError("invalid path")
+            path = os.path.abspath(path)
+            if (len(path.encode("utf-8")) > 1024 or type(frames) is not int
+                    or not 1 <= frames <= 1_000_000 or type(start_frame) is not int
+                    or not 0 <= start_frame <= (1 << 63) - 1 - frames
+                    or type(decode) is not bool or after is not None and not _integer(after)):
+                raise ValueError("invalid source range")
+        except (OSError, TypeError, ValueError, UnicodeError):
+            raise ClientError("invalid_source_import", session=self.session) from None
+        payload = {"command": "import", "path": path, "frames": frames,
+                   "start_frame": start_frame, "decode": decode}
+        if after is not None:
+            payload["after"] = after
+        return self.command(payload, seq=seq, wait=wait)
+
     def command(self, payload, *, seq=None, wait=True):
         """Submit once; return observed completion/rejection, or explicit admission.
 
@@ -631,6 +657,14 @@ def main(argv=None):
     command.add_argument("json")
     command.add_argument("--seq", type=int, help="deliberately retry an identical command in the expected session")
     command.add_argument("--no-wait", action="store_true", help="return admission only; the queued operation continues")
+    source = commands.add_parser("import", help="freeze a new local excerpt and enqueue it in the same owner")
+    source.add_argument("path")
+    source.add_argument("--frames", required=True, type=int, help="finite length in 48 kHz stereo frames")
+    source.add_argument("--start-frame", type=int, default=0)
+    source.add_argument("--decode", action="store_true", help="use the owner's FFmpeg decoder for WAV/FLAC/MP3/Ogg")
+    source.add_argument("--after", type=int, help="insert after this stable queue entry ID (default append)")
+    source.add_argument("--seq", type=int, help="retry the exact import in the expected session")
+    source.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
     args = parser.parse_args(argv)
     status = 0
     try:
@@ -646,6 +680,12 @@ def main(argv=None):
                           "seq": args.seq, "result": client.result(args.seq)}
             elif args.operation == "events":
                 output = client.events(args.after, wait_timeout=args.wait)
+            elif args.operation == "import":
+                output = client.import_source(args.path, frames=args.frames, start_frame=args.start_frame,
+                                              decode=args.decode, after=args.after, seq=args.seq,
+                                              wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
             else:
                 try:
                     if len(args.json.encode("utf-8")) > MAX_REQUEST_BYTES:

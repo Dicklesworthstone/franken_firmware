@@ -1,4 +1,4 @@
-"""Bounded edits of a session's already admitted source inventory.
+"""Bounded edits and source admission for a session's immutable snapshots.
 
 Entry identity is independent of both source identity and queue position. A
 source may appear several times, but removed entry IDs are never reused. The
@@ -66,8 +66,22 @@ class QueuePlan:
                 "target_track": self.target_track, "queue_changed": self.changed}
 
 
+@dataclass(frozen=True, slots=True)
+class QueueImportPlan(QueuePlan):
+    """Publish one newly admitted source and its first entry together."""
+
+    _before_track_count: int = field(repr=False)
+    imported_track: int
+    track_count: int
+
+    @property
+    def details(self):
+        return {**QueuePlan.details.fget(self), "imported_track": self.imported_track,
+                "track_count": self.track_count}
+
+
 class PlaybackQueue:
-    """A fixed-capacity queue referencing a separately frozen source inventory."""
+    """A fixed-capacity queue referencing independently frozen source snapshots."""
 
     def __init__(self, track_count):
         if type(track_count) is not int or not 1 <= track_count <= MAX_TRACKS:
@@ -95,6 +109,10 @@ class PlaybackQueue:
     @property
     def revision(self):
         return self._revision
+
+    @property
+    def track_count(self):
+        return self._track_count
 
     def metadata(self):
         return {"revision": self._revision, "current_entry": self._current_id,
@@ -206,4 +224,67 @@ class PlaybackQueue:
         self._current_id = expected.after_id
         self._next_id = expected.next_id
         self._revision += int(expected.changed)
+        return self.metadata()
+
+    def prepare_import(self, command):
+        """Reserve the next source index and a stable entry without mutation.
+
+        Source snapshotting and receiver admission belong to the session owner.
+        This method only validates the final in-memory publication, which can
+        run while the current entry continues to play. Omitted after appends.
+        """
+        if (type(command) is not dict or command.get("command") != "import"
+                or type(command.get("command")) is not str
+                or command.keys() - {"command", "seq", "after"}
+                or "seq" in command and (type(command["seq"]) is not int
+                                         or not 1 <= command["seq"] <= MAX_SEQUENCE)):
+            raise QueueError("invalid_queue_command")
+        if self._track_count >= MAX_TRACKS:
+            raise QueueError("queue_source_limit")
+        index = (self._find(command["after"]) + 1
+                 if "after" in command else len(self._entries))
+        if len(self._entries) >= MAX_ENTRIES:
+            raise QueueError("queue_full")
+        if self._next_id > MAX_ENTRY_ID:
+            raise QueueError("queue_entry_id_limit")
+        if self._revision >= MAX_REVISION:
+            raise QueueError("queue_revision_limit")
+        entries = list(self._entries)
+        entries.insert(index, QueueEntry(self._next_id, self._track_count))
+        return QueueImportPlan(
+            self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
+            self._entries, self._next_id, self._revision, self._current_id, self._current_id,
+            self._next_id, self.current_track, tuple(entries), self._next_id + 1, True,
+            self._track_count, self._track_count, self._track_count + 1)
+
+    def commit_import(self, plan):
+        """Publish an exact source/entry pair, rejecting stale or altered plans."""
+        if type(plan) is not QueueImportPlan or plan._owner is not self._owner:
+            raise QueueError("invalid_queue_plan")
+        if (type(plan.changed) is not bool
+                or any(type(value) is not int for value in (
+                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
+                    plan.target_track, plan.next_id, plan._before_next_id,
+                    plan._before_track_count, plan.imported_track, plan.track_count))
+                or any(type(entries) is not tuple or any(
+                    type(entry) is not QueueEntry or type(entry.entry) is not int
+                    or type(entry.track) is not int for entry in entries)
+                    for entries in (plan._before_entries, plan.entries))):
+            raise QueueError("invalid_queue_plan")
+        if (plan.base_revision != self._revision or plan.before_id != self._current_id
+                or plan._before_entries != self._entries or plan._before_next_id != self._next_id
+                or plan._before_track_count != self._track_count):
+            raise QueueError("stale_queue_plan")
+        try:
+            expected = self.prepare_import(dict(plan._command))
+        except (QueueError, TypeError, ValueError):
+            raise QueueError("invalid_queue_plan") from None
+        if plan != expected:
+            raise QueueError("invalid_queue_plan")
+        # Reconstruct before publishing either half: normal enqueue must never
+        # observe an admitted index whose first queue entry failed to install.
+        self._track_count = expected.track_count
+        self._entries = expected.entries
+        self._next_id = expected.next_id
+        self._revision += 1
         return self.metadata()

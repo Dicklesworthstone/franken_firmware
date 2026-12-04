@@ -33,6 +33,7 @@ from session_sources import SessionSourceError, prepare_tracks
 from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
 from session_groups import SessionGroups, SessionGroupError
+from session_imports import LocalSourceImporter, PreparedImport, SourceImportError, validate_import
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -54,6 +55,7 @@ COMMAND_FIELDS = {
     "enqueue": {"track", "after"}, "remove": {"entry"},
     "move": {"entry", "before"}, "select": {"entry"},
     "group": {"group_id"},
+    "import": {"path", "frames", "start_frame", "decode", "after"},
 }
 
 
@@ -185,6 +187,14 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
             admitted.append(Track(path, track.start_frame, clip.frames,
                                   hashlib.sha256(data).hexdigest(), clip.sha256))
     options = {"members": members, "profiles": profiles, "group_id": group_id, "_snapshots": []}
+    # Runtime admission shares the startup snapshot ceilings. Count only owned
+    # files while stopped; no original path is consulted by an active owner.
+    options["_import_options"] = {
+        "source_bytes": (sum((directory / "decoded-sources" / f"track-{index:03}.container").stat().st_size
+                             for index in range(len(admitted))) if decode else total),
+        "canonical_bytes": sum(track.path.stat().st_size for track in admitted) if decode else 0,
+        "decoder_binary": decoder_binary,
+    }
     for name, source in (("room_catalog", room_catalog), ("mix_path", mix_path)):
         if source is not None:
             frozen = directory / ("rooms.json" if name == "room_catalog" else "mix.json")
@@ -354,7 +364,7 @@ class _AttemptControl:
 class Session:
     """Sequential owner: old STOP proof always precedes any replacement play."""
     def __init__(self, binary, directory, tracks, options, commands, events, signals,
-                 *, play=None):
+                 *, play=None, source_importer=None):
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
         self.queue = PlaybackQueue(len(self.tracks))
@@ -362,6 +372,10 @@ class Session:
         self.snapshots = tuple(self.options.pop("_snapshots", ()))
         live_mix = self.options.pop("_live_mix", None)
         self.mixer = None if live_mix is None else SessionMix(**live_mix)
+        import_options = self.options.pop("_import_options", None)
+        self.importer = source_importer
+        if self.importer is None and import_options is not None:
+            self.importer = LocalSourceImporter(self.directory, **import_options)
         self.commands, self.events, self.signals = commands, events, signals
         self.play = group.play if play is None else play
         self.frame, self.state = 0, "paused"
@@ -465,7 +479,7 @@ class Session:
                   "reason", "outcome", "stop_confirmed", "attempt",
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
                   "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
-                  "group_id"}
+                  "group_id", "imported_track", "imported_frames", "track_count"}
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -519,6 +533,9 @@ class Session:
             return
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
+            return
+        if kind == "import":
+            self.import_source(command, active=active)
             return
         mix_record = None
         if kind == "mix":
@@ -608,6 +625,74 @@ class Session:
             self.transition = command
         else:
             self.apply(command, was_playing=False)
+
+    def source_profiles(self):
+        """Read the admitted current geometry without reopening configuration."""
+        if self.groups is not None:
+            return self.groups.current.profiles
+        return _selection(self.options.get("members"), self.options.get("profiles"), None, None)
+
+    def source_plans(self, command):
+        """Validate both publications before any source or queue state changes."""
+        queue_command = {key: command[key] for key in ("command", "seq", "after") if key in command}
+        queue_plan = self.queue.prepare_import(queue_command)
+        if queue_plan.details["imported_track"] != len(self.tracks):
+            raise SessionError("source_inventory_mismatch")
+        group_plan = None
+        if self.groups is not None:
+            group_plan = self.groups.prepare_source(command["frames"])
+        else:
+            try:
+                group.validate_session(command["frames"], 2_000_000_000, self.source_profiles())
+            except ValueError:
+                raise SourceImportError("receiver_frame_limit") from None
+        return queue_plan, group_plan
+
+    def publish_source(self, command, prepared):
+        if (type(prepared) is not PreparedImport or not isinstance(prepared.path, Path)
+                or not prepared.path.is_absolute() or type(prepared.frames) is not int
+                or prepared.frames != command["frames"] or type(prepared.start_frame) is not int
+                or prepared.start_frame != (0 if command["decode"] else command["start_frame"])
+                or any(type(digest) is not str or len(digest) != 64
+                       or any(character not in "0123456789abcdef" for character in digest)
+                       for digest in (prepared.source_sha256, prepared.pcm_sha256))):
+            raise SourceImportError("invalid_prepared_import")
+        # Reconstruct plans against the state at publication. This is also the
+        # transaction boundary for a background preparer: an insertion target
+        # removed in the meantime or a changed group must be checked again.
+        queue_plan, group_plan = self.source_plans(command)
+        tracks = (*self.tracks, Track(prepared.path, prepared.start_frame, prepared.frames,
+                                      prepared.source_sha256, prepared.pcm_sha256))
+        # These are pure owner-thread commits, with no callback or I/O between
+        # validation and publication. The current entry/cursor/mix are retained.
+        if group_plan is not None:
+            self.groups.commit_source(group_plan)
+        self.queue.commit_import(queue_plan)
+        self.tracks = tracks
+        self.complete(command, effect="source_imported", imported_frames=prepared.frames,
+                      **queue_plan.details)
+
+    def import_source(self, command, *, active):
+        try:
+            normalized = validate_import(command)
+            if self.importer is None:
+                raise SourceImportError("source_import_unavailable")
+            if active:
+                raise SourceImportError("source_import_requires_pause")
+            self.source_plans(normalized)
+            self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
+            def checkpoint():
+                self.signals.check()
+                self.events.service()
+            prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint)
+            self.publish_source(normalized, prepared)
+        except (SourceImportError, QueueError, SessionGroupError) as error:
+            if getattr(error, "cleanup_failed", False):
+                self.importer = None
+                self.exit_code = 1
+                self.reject(command, "source_import_cleanup_failed")
+                return
+            self.reject(command, error.code)
 
     def mix_applied(self, observation):
         sequence, frame, ramp = self.mixer.applied(observation)

@@ -283,7 +283,13 @@ def _decode(track, path, destination, executable, deadline, index):
             _remaining(deadline, index)
             return digest.hexdigest(), result
     except DecoderError as error:
-        raise PlaylistError(error.code, track=index, returncode=error.returncode) from None
+        failure = PlaylistError(error.code, track=index, returncode=error.returncode)
+        # Decoder shutdown can fail while preserving an earlier decode fault.
+        # A later source owner must not reuse its preparer after losing that
+        # cleanup evidence merely because the original failure was translated.
+        failure.cleanup_failed = (getattr(error, "cleanup_failed", False)
+                                  or error.code in {"cleanup_failed", "process_ownership_lost"})
+        raise failure from None
 
 
 def prepare(spec: PlaylistSpec, directory: Path, *, executable="ffmpeg", timeout=60.0,

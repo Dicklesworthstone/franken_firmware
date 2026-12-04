@@ -243,5 +243,153 @@ class SessionQueueTests(unittest.TestCase):
         self.assertEqual(queue.current_id, 2)
 
 
+class SessionQueueImportTests(unittest.TestCase):
+    def state(self, queue):
+        return queue.metadata(), queue.track_count
+
+    def assert_rejected(self, queue, row, code):
+        before = self.state(queue)
+        with self.assertRaises(QueueError) as caught:
+            queue.prepare_import(row)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.state(queue), before)
+
+    def test_import_publishes_source_and_first_entry_without_changing_current(self):
+        queue = PlaybackQueue(2)
+        queue.commit(queue.prepare(command("select", entry=2)))
+        original = self.state(queue)
+        plan = queue.prepare_import(command("import", after=1, seq=7))
+        self.assertEqual(self.state(queue), original)
+        self.assertEqual(plan.details, {
+            "queue_revision": 2, "affected_entry": 3, "target_entry": 2,
+            "target_track": 1, "queue_changed": True, "imported_track": 2,
+            "track_count": 3})
+        self.assertFalse(plan.changes_current)
+        self.assertEqual((plan.before_id, plan.after_id), (2, 2))
+        with self.assertRaises(QueueError) as rejected:
+            queue.prepare(command("enqueue", track=2))
+        self.assertEqual(rejected.exception.code, "invalid_queue_track")
+        self.assertEqual(queue.commit_import(plan)["entries"], [
+            {"entry": 1, "track": 0}, {"entry": 3, "track": 2}, {"entry": 2, "track": 1}])
+        self.assertEqual((queue.current_id, queue.current_track, queue.track_count), (2, 1, 3))
+        queue.commit(queue.prepare(command("enqueue", track=2)))
+        self.assertEqual(queue.metadata()["entries"][-1], {"entry": 4, "track": 2})
+
+    def test_import_appends_and_never_reuses_removed_entry_or_source_identity(self):
+        queue = PlaybackQueue(2)
+        queue.commit(queue.prepare(command("remove", entry=2)))
+        first = queue.prepare_import(command("import"))
+        self.assertEqual((first.entry, first.imported_track), (3, 2))
+        queue.commit_import(first)
+        queue.commit(queue.prepare(command("remove", entry=3)))
+        second = queue.prepare_import(command("import"))
+        self.assertEqual((second.entry, second.imported_track), (4, 3))
+        queue.commit_import(second)
+        self.assertEqual(queue.metadata()["entries"], [
+            {"entry": 1, "track": 0}, {"entry": 4, "track": 3}])
+        self.assertEqual(queue.track_count, 4)
+
+    def test_import_command_and_receipt_views_cannot_modify_transaction(self):
+        queue = PlaybackQueue(2)
+        row = command("import", after=1)
+        plan = queue.prepare_import(row)
+        row["after"] = 2
+        plan.details["imported_track"] = 999
+        with self.assertRaises(FrozenInstanceError):
+            plan.track_count = 99
+        with self.assertRaises(FrozenInstanceError):
+            plan.entries[1].track = 99
+        queue.commit_import(plan)
+        self.assertEqual(queue.metadata()["entries"][1], {"entry": 3, "track": 2})
+
+    def test_source_limit_is_independent_of_remaining_queue_capacity(self):
+        queue = PlaybackQueue(31)
+        queue.commit_import(queue.prepare_import(command("import")))
+        self.assertEqual(queue.track_count, 32)
+        queue.commit(queue.prepare(command("remove", entry=32)))
+        self.assert_rejected(queue, command("import"), "queue_source_limit")
+        queue.commit(queue.prepare(command("enqueue", track=31)))
+        self.assertEqual(queue.metadata()["entries"][-1], {"entry": 33, "track": 31})
+
+    def test_entry_capacity_and_high_water_limits_fail_without_admitting_a_source(self):
+        queue = PlaybackQueue(1)
+        for _ in range(31):
+            queue.commit(queue.prepare(command("enqueue", track=0)))
+        self.assert_rejected(queue, command("import"), "queue_full")
+        queue.commit(queue.prepare(command("remove", entry=32)))
+        queue.commit_import(queue.prepare_import(command("import")))
+        self.assertEqual((queue.track_count, queue.metadata()["entries"][-1]),
+                         (2, {"entry": 33, "track": 1}))
+        for constant, code in (("MAX_ENTRY_ID", "queue_entry_id_limit"),
+                               ("MAX_REVISION", "queue_revision_limit")):
+            bounded = PlaybackQueue(1)
+            with self.subTest(constant=constant), mock.patch.object(session_queue, constant, 0):
+                self.assert_rejected(bounded, command("import"), code)
+
+    def test_queue_edits_and_other_imports_make_old_import_plans_stale(self):
+        for row in (command("enqueue", track=0), command("select", entry=2),
+                    command("remove", entry=2), command("move", entry=2, before=1),
+                    command("import")):
+            with self.subTest(row=row):
+                queue = PlaybackQueue(2)
+                pending = queue.prepare_import(command("import"))
+                if row["command"] == "import":
+                    queue.commit_import(queue.prepare_import(row))
+                else:
+                    queue.commit(queue.prepare(row))
+                before = self.state(queue)
+                with self.assertRaises(QueueError) as failed:
+                    queue.commit_import(pending)
+                self.assertEqual(failed.exception.code, "stale_queue_plan")
+                self.assertEqual(self.state(queue), before)
+        queue = PlaybackQueue(2)
+        old_edit = queue.prepare(command("enqueue", track=0))
+        queue.commit_import(queue.prepare_import(command("import")))
+        before = self.state(queue)
+        with self.assertRaises(QueueError) as failed:
+            queue.commit(old_edit)
+        self.assertEqual(failed.exception.code, "stale_queue_plan")
+        self.assertEqual(self.state(queue), before)
+
+    def test_foreign_forged_and_wrong_kind_plans_cannot_partially_publish(self):
+        queue = PlaybackQueue(2)
+        valid = queue.prepare_import(command("import", after=1))
+        before = self.state(queue)
+        forged = (None, PlaybackQueue(2).prepare_import(command("import")),
+                  queue.prepare(command("enqueue", track=0)),
+                  replace(valid, imported_track=1), replace(valid, track_count=99),
+                  replace(valid, entries=()), replace(valid, next_id=1),
+                  replace(valid, after_id=2), replace(valid, changed=False),
+                  replace(valid, before_id=True), replace(valid, imported_track=2.0),
+                  replace(valid, entries=(replace(valid.entries[0], entry=True), *valid.entries[1:])),
+                  replace(valid, _command=(("command", "import"),)))
+        for plan in forged:
+            with self.subTest(plan=plan), self.assertRaises(QueueError) as failed:
+                queue.commit_import(plan)
+            self.assertEqual(failed.exception.code, "invalid_queue_plan")
+            self.assertEqual(self.state(queue), before)
+        with self.assertRaises(QueueError) as failed:
+            queue.commit(valid)
+        self.assertEqual(failed.exception.code, "invalid_queue_plan")
+        self.assertEqual(self.state(queue), before)
+        queue.commit_import(valid)
+        self.assertEqual(queue.track_count, 3)
+
+    def test_import_shape_sequence_and_placement_rejections_are_atomic(self):
+        queue = PlaybackQueue(2)
+        for row in (None, [], {}, command("enqueue", track=0), command("import", track=0),
+                    command("import", before=1), command("import", seq=True),
+                    command("import", seq=0), command("import", seq=1 << 53),
+                    command("import", seq=1.0)):
+            with self.subTest(row=row):
+                self.assert_rejected(queue, row, "invalid_queue_command")
+        for after in (True, False, None, "1", 1.0, -1, 0, 1 << 53):
+            with self.subTest(after=after):
+                self.assert_rejected(queue, command("import", after=after), "invalid_queue_entry")
+        self.assert_rejected(queue, command("import", after=3), "unknown_queue_entry")
+        queue.commit_import(queue.prepare_import(command("import", seq=(1 << 53) - 1)))
+        self.assertEqual(queue.track_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

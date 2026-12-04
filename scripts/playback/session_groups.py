@@ -82,6 +82,18 @@ class GroupSelection:
                             for room in self._group.rooms]}
 
 
+@dataclass(frozen=True, slots=True)
+class SourceAdmission:
+    """An additional source horizon admitted against one exact group state."""
+
+    _owner: object = field(repr=False)
+    _revision: int = field(repr=False)
+    _before_frames: tuple[int, ...] = field(repr=False)
+    _current: GroupSelection | None = field(repr=False)
+    frames: int
+    horizons: tuple[int, ...]
+
+
 class SessionGroups:
     """Keep one bounded catalog and independently admit each intended handoff."""
 
@@ -149,6 +161,45 @@ class SessionGroups:
             raise SessionGroupError("stale_group_selection")
         self._verify_catalog()
         self.current = selection
+        self._revision += 1
+
+    def prepare_source(self, frames):
+        """Admit a frozen source's horizon without disk or receiver operations.
+
+        The selected group's geometry must fit immediately. Other groups are
+        checked against the enlarged inventory on their next prepare(), so a
+        protected receiver may admit a source too long for a prepared receiver.
+        """
+        if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+            raise SessionGroupError("invalid_group_track_horizons")
+        if len(self.frames) >= MAX_TRACKS:
+            raise SessionGroupError("group_source_limit")
+        if self.current is not None:
+            try:
+                group.validate_session(frames, ADMISSION_ANCHOR_NS, self.current.profiles)
+            except ValueError:
+                raise SessionGroupError("receiver_frame_limit") from None
+        return SourceAdmission(self._owner, self._revision, self.frames, self.current,
+                               frames, self.frames + (frames,))
+
+    def commit_source(self, plan):
+        """Extend horizons in memory and invalidate older group selections."""
+        if type(plan) is not SourceAdmission or plan._owner is not self._owner:
+            raise SessionGroupError("invalid_group_source_plan")
+        if (type(plan._revision) is not int
+                or any(type(counts) is not tuple or any(type(count) is not int for count in counts)
+                       for counts in (plan._before_frames, plan.horizons))):
+            raise SessionGroupError("invalid_group_source_plan")
+        if (plan._revision != self._revision or plan._before_frames != self.frames
+                or plan._current is not self.current):
+            raise SessionGroupError("stale_group_source_plan")
+        try:
+            expected = self.prepare_source(plan.frames)
+        except (SessionGroupError, TypeError, ValueError):
+            raise SessionGroupError("invalid_group_source_plan") from None
+        if plan != expected:
+            raise SessionGroupError("invalid_group_source_plan")
+        self.frames = expected.horizons
         self._revision += 1
 
     @property
