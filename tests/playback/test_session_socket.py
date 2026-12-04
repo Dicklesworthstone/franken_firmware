@@ -136,7 +136,7 @@ class SocketControlTests(unittest.TestCase):
         callback.assert_not_called()
 
     def test_configuration_and_directory_owner_are_checked(self):
-        for seconds in (True, 0, 61, float("nan"), float("inf"), "10"):
+        for seconds in (True, 0, 61, 10 ** 1000, float("nan"), float("inf"), "10"):
             with self.subTest(seconds=seconds):
                 with self.assertRaisesRegex(control.SocketControlError, "invalid_control_configuration"):
                     control.SocketControl(self.directory / "bad.sock", snapshot=lambda: {},
@@ -156,6 +156,25 @@ class SocketControlTests(unittest.TestCase):
         self.assertEqual(response["state"], self.state)
         self.assertEqual((response["next_seq"], response["cursor"], response["oldest_cursor"]), (1, 1, 1))
         self.assertIsNone(self.owner.read())
+
+    def test_pending_fifo_count_is_paired_with_the_owner_cursor(self):
+        peer = self.connect()
+        claimed = self.request(peer, "claim")
+        self.assertEqual(claimed["pending_commands"], 0)
+        self.command(peer, claimed["lease"], 1, "pause")
+        self.command(peer, claimed["lease"], 1, "pause")
+        for operation in ("hello", "state", "claim"):
+            reply = self.request(peer, operation)
+            self.assertEqual((reply["pending_commands"], reply["cursor"]), (2, 0))
+        self.assertEqual(self.owner.read()["seq"], 1)
+        self.state["sequence"] = 1
+        self.owner.emit({"event": "completed", "seq": 1, "command": "pause"})
+        reply = self.request(peer, "state")
+        self.assertEqual((reply["pending_commands"], reply["cursor"]), (1, 1))
+        self.assertEqual(self.owner.read()["seq"], 1)
+        self.owner.emit({"event": "completed", "seq": 1, "command": "pause", "replayed": True})
+        reply = self.request(peer, "state")
+        self.assertEqual((reply["pending_commands"], reply["cursor"], reply["next_seq"]), (0, 2, 2))
 
     def test_incarnation_fences_every_operation_after_hello(self):
         peer = self.connect()
@@ -493,7 +512,7 @@ class SocketControlTests(unittest.TestCase):
         with mock.patch.object(control.select, "select") as select_call:
             self.owner.wait()
             self.assertEqual(select_call.call_args.args[-1], control.WAIT_SECONDS)
-        for timeout in (-1, float("nan"), True, 61):
+        for timeout in (-1, float("nan"), True, 61, 10 ** 1000):
             with self.assertRaises(control.SocketControlError):
                 self.owner.drain(timeout)
 

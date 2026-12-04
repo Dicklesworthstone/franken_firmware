@@ -120,7 +120,7 @@ class SocketControl:
                  clock=time.monotonic, incarnation=None):
         if (not callable(snapshot) or not callable(result) or not callable(clock)
                 or type(lease_seconds) not in (int, float)
-                or not math.isfinite(lease_seconds) or not 1 <= lease_seconds <= 60):
+                or not 1 <= lease_seconds <= 60 or not math.isfinite(lease_seconds)):
             raise SocketControlError("invalid_control_configuration")
         if incarnation is None:
             incarnation = secrets.token_hex(16)
@@ -250,7 +250,8 @@ class SocketControl:
         if operation in {"hello", "state"}:
             state = self._state()
             fields = {"cursor": self._cursor, "oldest_cursor": self.oldest_cursor,
-                      "next_seq": self._next_sequence(state)}
+                      "next_seq": self._next_sequence(state),
+                      "pending_commands": len(self._commands)}
             if operation == "state":
                 fields["state"] = state
             self._reply(client, request_id, operation, **fields)
@@ -267,7 +268,8 @@ class SocketControl:
             self._expires = now + self.lease_seconds
             self._reply(client, request_id, "claimed", lease=self._lease,
                         lease_seconds=self.lease_seconds,
-                        next_seq=self._next_sequence(self._state()), cursor=self._cursor)
+                        next_seq=self._next_sequence(self._state()), cursor=self._cursor,
+                        pending_commands=len(self._commands))
         elif operation in {"heartbeat", "release", "command"}:
             if not self._lease_valid(client, request["lease"]):
                 self._error(client, request_id, "lease_invalid")
@@ -469,8 +471,8 @@ class SocketControl:
         slow subscriber still has output at the deadline. The caller closes the
         adapter afterwards, preserving the Session's independent exit status.
         """
-        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
-                or not 0 <= timeout <= 60):
+        if (type(timeout) not in (int, float) or not 0 <= timeout <= 60
+                or not math.isfinite(timeout)):
             raise SocketControlError("invalid_drain_timeout")
         deadline = time.monotonic() + timeout
         while not self._closed:

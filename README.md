@@ -520,6 +520,20 @@ python3 scripts/playback/session_server.py --binary target/debug/franken-speaker
 ```
 
 The service starts paused and prints its socket path and new instance ID.
+In another terminal, the client can inspect it and request playback:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock status
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  command '{"command":"play"}'
+```
+
+The client waits for the playback owner's terminal command receipt by default;
+`--no-wait` returns only transport admission. It also exposes queue inspection,
+retained events, and read-only reconciliation by the original instance and
+sequence. A possible write followed by a lost connection produces an explicit
+`outcome_unknown`, without automatically sending the mutation again.
+
 Filesystem permissions restrict access to the local owner. One renewable writer
 lease controls command submission; read-only observers can inspect state and
 retained results without consuming the session's command budget. A disconnected

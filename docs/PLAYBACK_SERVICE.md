@@ -41,6 +41,68 @@ observed group cleanup as the stdin controller. The service gives healthy
 clients a bounded final delivery interval before closing its sockets. A client
 that did not receive the terminal result must retain an unknown outcome.
 
+## Use the client
+
+`scripts/playback/session_client.py` provides both a standard-library Python API
+and a CLI. It attaches to an existing owner and exits without ending playback.
+For example, run these commands from another terminal:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock status
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock queue
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  command '{"command":"play"}'
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  command '{"command":"pause"}'
+```
+
+Supply the same command fields as the stdin controller, omitting `seq`; the
+client obtains the next sequence while holding the writer lease. This includes
+queue edits, seeking, saved-group selection, and live mix changes. It renews the
+lease while awaiting results and releases it before writing CLI output. A
+blocked output consumer therefore cannot retain writer authority.
+
+By default, `command` waits for an observed `completed` or `rejected` receipt.
+A completed `play` establishes START admission, while track completion is a
+later event. `command '{"command":"play"}' --no-wait` returns the `queued`
+receipt and closes; retain its `session` and `seq` for reconciliation.
+
+If a connection fails after a possible write, the CLI emits `outcome_unknown`
+with that exact instance and sequence. Query them without issuing another
+mutation:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  --session INSTANCE_FROM_RECEIPT result 3
+```
+
+An identical deliberate retry uses `command JSON --seq 3` together with the
+same `--session`. The client refuses an externally supplied sequence without
+that instance fence. It never silently assigns a new sequence to an uncertain
+request. A stale service instance, unavailable receipt, or connection failure
+cannot establish that the original mutation did not happen.
+
+The `events --after CURSOR` operation returns a bounded retained prefix through
+the subscription acknowledgement's cursor. Use the returned cursor for the
+next poll. It does not wait indefinitely for future events. After a reported
+history gap, read `status` and subscribe after the cursor paired with that
+snapshot; reconcile outstanding command receipts separately.
+
+| CLI exit status | Meaning |
+| --- | --- |
+| `0` | Read succeeded, command completed, or `--no-wait` received transport admission. |
+| `1` | Local, connection, protocol, or transport refusal. |
+| `2` | The playback owner rejected the command; argument-parser usage errors also use `2`. |
+| `3` | The mutation's outcome is unknown after a possible write. |
+
+The Python entry point is `SessionClient(socket_path, expected_session=None,
+timeout=10)`. Use it as a context manager and call `status()`, `queue()`,
+`result(seq)`, `events(after)`, or `command(payload, seq=None, wait=True)`.
+`OutcomeUnknown` exposes `.session`, `.seq`, and a bounded diagnostic `.code`.
+Explicit reconnects through the same client instance retain its original
+service identity. Calls are synchronous and admit one caller at a time. Each
+operation has a finite deadline, configurable above zero and at most 60 seconds.
+
 ## The control protocol
 
 Each request is one UTF-8 JSON object followed by a newline. Requests carry a
@@ -56,8 +118,8 @@ Begin each connection with:
 {"op":"hello","id":1}
 ```
 
-The `hello` response gives `session`, `next_seq`, the latest event `cursor`, and
-`oldest_cursor`. Every subsequent request must include that exact session ID.
+The `hello` response gives `session`, `next_seq`, the latest event `cursor`,
+`oldest_cursor`, and `pending_commands`. Every subsequent request must include that exact session ID.
 A stale instance is refused before any command reaches the playback owner.
 This identity is a restart fence, not a replacement for the private socket's
 filesystem access policy.
@@ -95,6 +157,14 @@ the client or letting its lease expire does not withdraw that already admitted
 intent. A new writer receives a sequence above all queued commands as well as
 the owner's processed high-water mark. Work remains ordered through one bounded
 FIFO and the existing session command ledger.
+
+`hello`, `state`, and `claim` pair `pending_commands` with their event cursor and
+next sequence on the owner thread. Before subscribing for a new mutation, the
+client holds its lease and waits for this count to reach zero, then uses that
+same response's cursor and sequence. This fences receipts from a previous
+writer's queued duplicates: an old replay cannot falsely complete a different
+retry before the owner checks its payload. Waiting for the FIFO does not wait
+for a currently playing track to finish.
 
 `state`, `result`, subscriptions, handshakes, and lease maintenance do not consume
 the playback command budget. Monitoring a paused session does not eventually

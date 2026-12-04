@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Attach to one playback owner without taking ownership of its audio.
+
+The Unix socket protocol distinguishes admission (``queued``) from an observed
+Session result. A failed connection after a possible command write is an unknown
+outcome, never permission to repeat a command with a new sequence. Reconnect with
+the reported session incarnation and query ``result SEQ`` to reconcile it.
+
+This module uses only the standard library and never starts or stops a daemon on
+connect/disconnect. The synchronous client supports one caller at a time; all
+network waits, retained events and JSON frames are bounded.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+import re
+import select
+import socket
+import sys
+import threading
+import time
+
+
+SCHEMA = "ffw.session-control.v1"
+SESSION_SCHEMA = "ffw.playback-session.v1"
+MAX_SAFE_INT = (1 << 53) - 1
+MAX_REQUEST_BYTES = 4096
+MAX_FRAME_BYTES = 16 * 1024
+MAX_RECORD_BYTES = 4096
+MAX_HISTORY_EVENTS = 128
+MAX_PENDING_COMMANDS = 32
+MAX_JSON_DEPTH = 16
+DEFAULT_TIMEOUT = 10.0
+MAX_TIMEOUT = 60.0
+_SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_REASON = re.compile(r"[a-z][a-z0-9_]{0,95}\Z")
+_REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
+            "heartbeat": "renewed", "release": "released", "command": "queued",
+            "result": "result", "subscribe": "subscribed"}
+_EVENTS = {"ready", "accepted", "completed", "rejected", "started",
+           "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
+
+
+class ClientError(ValueError):
+    """A bounded local/protocol diagnostic, containing no supplied paths/data."""
+
+    def __init__(self, code, *, session=None, seq=None):
+        self.code, self.session, self.seq = code, session, seq
+        super().__init__(code)
+
+    def record(self):
+        result = {"schema": SCHEMA, "event": "error", "reason": self.code}
+        if self.session is not None:
+            result["session"] = self.session
+        if self.seq is not None:
+            result["seq"] = self.seq
+        return result
+
+
+class ProtocolError(ClientError):
+    pass
+
+
+class RemoteError(ClientError):
+    def __init__(self, code, *, operation, session, seq=None):
+        self.operation = operation
+        super().__init__(code, session=session, seq=seq)
+
+
+class OutcomeUnknown(ClientError):
+    """The caller must reconcile this exact incarnation and sequence."""
+
+    def record(self):
+        return {**super().record(), "event": "outcome_unknown"}
+
+
+def _integer(value, *, zero=False):
+    return type(value) is int and (0 if zero else 1) <= value <= MAX_SAFE_INT
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+def _constant(_):
+    raise ValueError("nonfinite number")
+
+
+def _float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite number")
+    return number
+
+
+def _depth(value):
+    pending = [(value, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("nested JSON")
+        if isinstance(node, dict):
+            if any(not isinstance(key, str) for key in node):
+                raise ValueError("non-string key")
+            pending.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, list):
+            pending.extend((child, depth + 1) for child in node)
+
+
+def _encode(value):
+    _depth(value)
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                       allow_nan=False) + "\n").encode("utf-8")
+
+
+def _decode(line):
+    value = json.loads(line.decode("utf-8"), object_pairs_hook=_pairs,
+                       parse_constant=_constant, parse_float=_float)
+    _depth(value)
+    return value
+
+
+class SessionClient:
+    """A fenced, bounded controller for ``session_server.py``.
+
+    ``state``/``status``, ``queue``, ``result`` and ``events`` are read-only and
+    never claim a writer lease or consume playback command sequences. ``events``
+    returns the retained prefix through its subscription acknowledgement, rather
+    than waiting forever for future events. ``command`` returns a terminal
+    playback record by default, or a queued receipt with ``wait=False``.
+
+    A client instance remembers its first incarnation across explicit reconnects.
+    An externally supplied retry sequence requires ``expected_session``. An
+    identical retry previously issued by this same instance is already fenced.
+    No operation reconnects or retransmits a mutation automatically.
+    """
+
+    def __init__(self, socket_path, *, expected_session=None, timeout=DEFAULT_TIMEOUT):
+        if (type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT
+                or not math.isfinite(timeout)):
+            raise ClientError("invalid_timeout")
+        if (expected_session is not None and
+                (not isinstance(expected_session, str) or not _SESSION.fullmatch(expected_session))):
+            raise ClientError("invalid_session")
+        try:
+            self.socket_path = os.fspath(socket_path)
+        except TypeError:
+            raise ClientError("invalid_socket_path") from None
+        if (not isinstance(self.socket_path, str) or not self.socket_path
+                or "\0" in self.socket_path):
+            raise ClientError("invalid_socket_path")
+        self.timeout = float(timeout)
+        self.session = expected_session
+        self._explicit_session = expected_session is not None
+        self.next_seq = None
+        self.pending_commands = 0
+        self.cursor, self.oldest_cursor = 0, 1
+        self._lock = threading.Lock()
+        self._socket = None
+        self._next_id = 1
+        self._incoming = bytearray()
+        self._pending, self._replies = {}, {}
+        self._subscription = None
+        self._event_cursor = None
+        self._history = deque(maxlen=MAX_HISTORY_EVENTS)
+        self._issued = OrderedDict()
+        self._lease = None
+        self._lease_seconds = 0.0
+        self._heartbeat = None
+        self._heartbeat_at = self._heartbeat_deadline = 0.0
+        self._active = None
+
+    def __enter__(self):
+        return self.connect()
+
+    def __exit__(self, *_):
+        self.close()
+
+    @contextmanager
+    def _operation(self):
+        if not self._lock.acquire(blocking=False):
+            raise ClientError("client_busy", session=self.session)
+        try:
+            yield time.monotonic() + self.timeout
+        except ClientError as error:
+            if not isinstance(error, RemoteError):
+                self._disconnect()
+            raise
+        finally:
+            self._lock.release()
+
+    def connect(self):
+        with self._operation() as deadline:
+            self._connect(deadline)
+        return self
+
+    def _connect(self, deadline):
+        if self._socket is not None:
+            return
+        try:
+            endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._socket = endpoint
+            endpoint.settimeout(max(0.001, deadline - time.monotonic()))
+            endpoint.connect(self.socket_path)
+            endpoint.setblocking(False)
+        except (OSError, ValueError):
+            self._disconnect()
+            raise ClientError("connection_failed", session=self.session) from None
+        try:
+            self._roundtrip("hello", deadline)
+        except ClientError:
+            self._disconnect()
+            raise
+
+    def _disconnect(self):
+        if self._socket is not None:
+            self._socket.close()
+        self._socket = None
+        self._incoming.clear()
+        self._pending.clear()
+        self._replies.clear()
+        self._subscription = self._event_cursor = None
+        self._history.clear()
+        self._lease = self._heartbeat = None
+
+    def close(self):
+        with self._operation():
+            self._release()
+            self._disconnect()
+
+    def _write(self, data, deadline, *, mutation=False):
+        offset = 0
+        while offset < len(data):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ClientError("timeout", session=self.session)
+            try:
+                _, writable, _ = select.select([], [self._socket], [], remaining)
+                if not writable:
+                    raise ClientError("timeout", session=self.session)
+                if mutation:
+                    self._active["sent"] = True
+                written = self._socket.send(data[offset:])
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise ClientError("connection_lost", session=self.session) from None
+            if not written:
+                raise ClientError("connection_lost", session=self.session)
+            offset += written
+
+    def _request(self, operation, deadline, *, mutation=False, **fields):
+        if self._next_id > MAX_SAFE_INT:
+            raise ClientError("request_id_exhausted", session=self.session)
+        request_id = self._next_id
+        request = {"op": operation, "id": request_id, **fields}
+        if operation != "hello":
+            request["session"] = self.session
+        try:
+            data = _encode(request)
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            raise ClientError("invalid_request", session=self.session) from None
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ClientError("request_too_large", session=self.session)
+        self._next_id += 1
+        self._pending[request_id] = (operation, fields)
+        self._write(data, deadline, mutation=mutation)
+        return request_id
+
+    def _read(self, deadline):
+        while True:
+            newline = self._incoming.find(b"\n")
+            if newline >= 0:
+                line = bytes(self._incoming[:newline])
+                del self._incoming[:newline + 1]
+                try:
+                    row = _decode(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("non-object response")
+                    return row
+                except (UnicodeError, ValueError, RecursionError):
+                    raise ProtocolError("invalid_response", session=self.session) from None
+            if len(self._incoming) >= MAX_FRAME_BYTES:
+                raise ProtocolError("response_too_large", session=self.session)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                readable, _, _ = select.select([self._socket], [], [], remaining)
+                if not readable:
+                    return None
+                data = self._socket.recv(MAX_FRAME_BYTES - len(self._incoming))
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise ClientError("connection_lost", session=self.session) from None
+            if not data:
+                raise ClientError("connection_lost", session=self.session)
+            self._incoming.extend(data)
+
+    def _metadata(self, row, *, oldest=True):
+        cursor = row.get("cursor")
+        next_seq = row.get("next_seq")
+        pending = row.get("pending_commands")
+        if (not _integer(cursor, zero=True) or cursor < self.cursor
+                or "next_seq" not in row or (next_seq is not None and not _integer(next_seq))
+                or not _integer(pending, zero=True) or pending > MAX_PENDING_COMMANDS):
+            raise ProtocolError("invalid_response", session=self.session)
+        if oldest:
+            first = row.get("oldest_cursor")
+            if not _integer(first) or first > cursor + 1:
+                raise ProtocolError("invalid_response", session=self.session)
+            self.oldest_cursor = first
+        self.cursor, self.next_seq, self.pending_commands = cursor, next_seq, pending
+
+    def _event(self, row):
+        cursor, record = row.get("cursor"), row.get("record")
+        if ("id" in row or self._event_cursor is None or not _integer(cursor)
+                or cursor != self._event_cursor + 1 or not isinstance(record, dict)
+                or record.get("schema") != SESSION_SCHEMA
+                or not isinstance(record.get("event"), str)
+                or record.get("event") not in _EVENTS):
+            raise ProtocolError("invalid_session_event", session=self.session)
+        event, seq = record["event"], record.get("seq")
+        reason = record.get("reason")
+        if ((seq is not None and not _integer(seq))
+                or (event in {"accepted", "completed"} and not _integer(seq))
+                or (event in {"accepted", "completed"} and not isinstance(record.get("command"), str))
+                or (("reason" in record or event == "rejected")
+                    and (not isinstance(reason, str) or not _REASON.fullmatch(reason)))
+                or ("replayed" in record and type(record["replayed"]) is not bool)
+                or len(_encode(record)) > MAX_RECORD_BYTES):
+            raise ProtocolError("invalid_session_event", session=self.session)
+        self._event_cursor = cursor
+        self.cursor = max(self.cursor, cursor)
+        self._history.append(row)
+        active = self._active
+        if active is None or not active["sent"] or seq != active["seq"]:
+            return
+        # A pending original may finish while an explicit retry is in the FIFO.
+        # Its old completion does not establish that the retried payload matched.
+        if record.get("replayed"):
+            active["replay_seen"] = True
+        if event in {"completed", "rejected"}:
+            if (not active["retry"] or active["replay_seen"]
+                    or record.get("reason") in {"sequence_conflict", "stale_sequence", "invalid_command"}):
+                active["terminal"] = {**record, "session": self.session, "cursor": cursor}
+
+    def _dispatch(self, row):
+        if not isinstance(row, dict) or row.get("schema") != SCHEMA:
+            raise ProtocolError("invalid_response", session=self.session)
+        incarnation = row.get("session")
+        if not isinstance(incarnation, str) or not _SESSION.fullmatch(incarnation):
+            raise ProtocolError("invalid_response", session=self.session)
+        if self.session is not None and incarnation != self.session:
+            raise ProtocolError("session_mismatch", session=self.session)
+        if row.get("event") == "session_event":
+            if self.session is None:
+                raise ProtocolError("unexpected_response")
+            self._event(row)
+            return
+        request_id = row.get("id")
+        if not _integer(request_id):
+            raise ProtocolError("invalid_response", session=self.session)
+        pending = self._pending.get(request_id)
+        if pending is None:
+            # A live subscription can fail after its initial acknowledgement.
+            if (request_id == self._subscription and row.get("event") == "error"
+                    and row.get("reason") == "event_history_unavailable"):
+                self._disconnect()
+                raise RemoteError("event_history_unavailable", operation="subscribe", session=self.session)
+            raise ProtocolError("unexpected_response", session=self.session)
+        operation, fields = pending
+        event = row.get("event")
+        if event == "error":
+            reason = row.get("reason")
+            if not isinstance(reason, str) or not _REASON.fullmatch(reason):
+                raise ProtocolError("invalid_response", session=self.session)
+            error = RemoteError(reason, operation=operation, session=incarnation,
+                                seq=fields.get("command", {}).get("seq", fields.get("seq")))
+            del self._pending[request_id]
+            if operation == "heartbeat":
+                raise error
+            self._replies[request_id] = error
+            return
+        if event != _REPLIES[operation]:
+            raise ProtocolError("unexpected_response", session=self.session)
+        if operation == "hello":
+            self.session = incarnation
+            self._metadata(row)
+        elif operation == "state":
+            if not isinstance(row.get("state"), dict):
+                raise ProtocolError("invalid_response", session=self.session)
+            self._metadata(row)
+        elif operation in {"claim", "heartbeat", "release"}:
+            lease = row.get("lease")
+            if not _integer(lease) or (operation != "claim" and lease != fields["lease"]):
+                raise ProtocolError("invalid_response", session=self.session)
+            if operation != "release":
+                duration = row.get("lease_seconds")
+                if (type(duration) not in (int, float) or not 1 <= duration <= 60
+                        or not math.isfinite(duration)):
+                    raise ProtocolError("invalid_response", session=self.session)
+                self._lease_seconds = float(duration)
+                self._heartbeat_at = time.monotonic() + duration / 3
+            if operation == "claim":
+                self._metadata(row, oldest=False)
+                self._lease = lease
+            elif operation == "heartbeat":
+                self._heartbeat = None
+        elif operation == "command":
+            if not _integer(row.get("seq")) or row["seq"] != fields["command"]["seq"]:
+                raise ProtocolError("invalid_response", session=self.session)
+        elif operation == "result":
+            result = row.get("result")
+            if (not isinstance(result, dict) or not isinstance(result.get("event"), str)
+                    or result.get("event") not in
+                    {"queued", "accepted", "completed", "rejected"}
+                    or not _integer(result.get("seq")) or result["seq"] != fields["seq"]
+                    or not isinstance(result.get("command"), str)):
+                raise ProtocolError("invalid_response", session=self.session)
+        elif operation == "subscribe":
+            after, cursor, oldest = row.get("after"), row.get("cursor"), row.get("oldest_cursor")
+            if (not _integer(after, zero=True) or after != fields["after"]
+                    or not _integer(cursor, zero=True) or cursor < self.cursor
+                    or not _integer(oldest) or oldest > after + 1 or after > cursor
+                    or cursor - after > MAX_HISTORY_EVENTS):
+                raise ProtocolError("invalid_response", session=self.session)
+            self.cursor, self.oldest_cursor = cursor, oldest
+            self._subscription, self._event_cursor = request_id, after
+            self._history.clear()
+        del self._pending[request_id]
+        if operation != "heartbeat":
+            self._replies[request_id] = row
+
+    def _pump(self, deadline, *, wake_at=None):
+        now = time.monotonic()
+        if now >= deadline:
+            raise ClientError("timeout", session=self.session)
+        if self._heartbeat is not None and now >= self._heartbeat_deadline:
+            raise ClientError("lease_renewal_timeout", session=self.session)
+        if self._lease is not None and self._heartbeat is None and now >= self._heartbeat_at:
+            self._heartbeat = self._request("heartbeat", deadline, lease=self._lease)
+            self._heartbeat_deadline = time.monotonic() + self._lease_seconds / 2
+        wake = deadline
+        if wake_at is not None:
+            wake = min(wake, wake_at)
+        if self._lease is not None:
+            wake = min(wake, self._heartbeat_deadline if self._heartbeat is not None else self._heartbeat_at)
+        row = self._read(wake)
+        if row is not None:
+            self._dispatch(row)
+
+    def _response(self, request_id, deadline):
+        while request_id not in self._replies:
+            self._pump(deadline)
+        row = self._replies.pop(request_id)
+        if isinstance(row, ClientError):
+            raise row
+        return row
+
+    def _roundtrip(self, operation, deadline, **fields):
+        return self._response(self._request(operation, deadline, **fields), deadline)
+
+    def _release(self):
+        lease, self._lease = self._lease, None
+        if lease is None or self._socket is None:
+            return
+        try:
+            self._roundtrip("release", time.monotonic() + min(self.timeout, 0.2), lease=lease)
+        except ClientError:
+            self._disconnect()
+
+    def state(self):
+        with self._operation() as deadline:
+            self._connect(deadline)
+            return self._roundtrip("state", deadline)["state"]
+
+    status = state
+
+    def queue(self):
+        with self._operation() as deadline:
+            self._connect(deadline)
+            state = self._roundtrip("state", deadline)["state"]
+            if not isinstance(state.get("queue"), dict):
+                raise ProtocolError("invalid_response", session=self.session)
+            return state["queue"]
+
+    def result(self, seq):
+        if not _integer(seq):
+            raise ClientError("invalid_sequence", session=self.session)
+        with self._operation() as deadline:
+            self._connect(deadline)
+            return self._roundtrip("result", deadline, seq=seq)["result"]
+
+    def events(self, after=0):
+        if not _integer(after, zero=True):
+            raise ClientError("invalid_cursor", session=self.session)
+        with self._operation() as deadline:
+            self._connect(deadline)
+            reply = self._roundtrip("subscribe", deadline, after=after)
+            target = reply["cursor"]
+            while self._event_cursor < target:
+                self._pump(deadline)
+            return {"schema": SCHEMA, "event": "events", "session": self.session,
+                    "after": after, "cursor": target, "oldest_cursor": reply["oldest_cursor"],
+                    "events": list(self._history)}
+
+    def command(self, payload, *, seq=None, wait=True):
+        """Submit once; return observed completion/rejection, or explicit admission.
+
+        The returned terminal event includes ``session`` and ``cursor``. A
+        ``rejected`` record is a known outcome, not a transport exception. Keep
+        ``OutcomeUnknown.session`` and ``.seq`` for a read-only result lookup;
+        ``result_unavailable`` does not establish that the operation was absent.
+        """
+        if (not isinstance(payload, dict) or "seq" in payload
+                or not isinstance(payload.get("command"), str) or type(wait) is not bool):
+            raise ClientError("invalid_command", session=self.session)
+        try:
+            encoded = _encode(payload)
+            payload = _decode(encoded)
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            raise ClientError("invalid_command", session=self.session) from None
+        if len(encoded) > MAX_REQUEST_BYTES - 256:
+            raise ClientError("request_too_large", session=self.session)
+        fingerprint = hashlib.sha256(encoded).digest()
+        if seq is not None:
+            if not _integer(seq):
+                raise ClientError("invalid_sequence", session=self.session)
+            if not self._explicit_session and seq not in self._issued:
+                raise ClientError("session_required", session=self.session, seq=seq)
+            if seq in self._issued and self._issued[seq] != fingerprint:
+                raise ClientError("sequence_conflict", session=self.session, seq=seq)
+        with self._operation() as deadline:
+            self._connect(deadline)
+            try:
+                baseline = self._roundtrip("claim", deadline)
+                # A prior disconnected writer may have queued duplicate retries.
+                # Wait under our lease until their replay events precede the
+                # subscription cursor; they cannot prove our payload succeeded.
+                while baseline["pending_commands"]:
+                    poll_at = min(deadline, time.monotonic() + 0.05)
+                    while time.monotonic() < poll_at:
+                        self._pump(deadline, wake_at=poll_at)
+                    baseline = self._roundtrip("state", deadline)
+                if seq is None:
+                    seq = baseline["next_seq"]
+                    if seq is None:
+                        raise ClientError("sequence_exhausted", session=self.session)
+                self._roundtrip("subscribe", deadline, after=baseline["cursor"])
+                self._active = {"seq": seq, "sent": False, "terminal": None, "replay_seen": False,
+                                "retry": baseline["next_seq"] is None or seq < baseline["next_seq"]}
+                self._issued[seq] = fingerprint
+                self._issued.move_to_end(seq)
+                while len(self._issued) > MAX_HISTORY_EVENTS:
+                    self._issued.popitem(last=False)
+                request_id = self._request("command", deadline, mutation=True, lease=self._lease,
+                                           command={"seq": seq, **payload})
+                queued = self._response(request_id, deadline)
+                if not wait:
+                    return queued
+                while self._active["terminal"] is None:
+                    self._pump(deadline)
+                return self._active["terminal"]
+            except ClientError as error:
+                sent = self._active is not None and self._active["sent"]
+                refused = isinstance(error, RemoteError) and error.operation == "command"
+                if sent and not refused:
+                    self._disconnect()
+                    raise OutcomeUnknown(error.code, session=self.session, seq=seq) from None
+                raise
+            finally:
+                self._active = None
+                self._release()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", required=True, help="private Unix socket of an existing playback service")
+    parser.add_argument("--session", help="require this exact service incarnation; required for external --seq retry")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help="total operation deadline in seconds (greater than 0, at most 60; default 10)")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    commands.add_parser("status", help="read the owner's observed state")
+    commands.add_parser("queue", help="read queue metadata")
+    result = commands.add_parser("result", help="reconcile a sequence without submitting another command")
+    result.add_argument("seq", type=int)
+    events = commands.add_parser("events", help="read a bounded event prefix through the current cursor")
+    events.add_argument("--after", type=int, default=0)
+    command = commands.add_parser("command", help="submit one existing Session command as a JSON object without seq")
+    command.add_argument("json")
+    command.add_argument("--seq", type=int, help="deliberately retry an identical command in the expected session")
+    command.add_argument("--no-wait", action="store_true", help="return admission only; the queued operation continues")
+    args = parser.parse_args(argv)
+    status = 0
+    try:
+        with SessionClient(args.socket, expected_session=args.session, timeout=args.timeout) as client:
+            if args.operation == "status":
+                output = {"schema": SCHEMA, "event": "state", "session": client.session,
+                          "state": client.state(), "cursor": client.cursor,
+                          "oldest_cursor": client.oldest_cursor, "next_seq": client.next_seq}
+            elif args.operation == "queue":
+                output = {"schema": SCHEMA, "event": "queue", "session": client.session, "queue": client.queue()}
+            elif args.operation == "result":
+                output = {"schema": SCHEMA, "event": "result", "session": client.session,
+                          "seq": args.seq, "result": client.result(args.seq)}
+            elif args.operation == "events":
+                output = client.events(args.after)
+            else:
+                try:
+                    if len(args.json.encode("utf-8")) > MAX_REQUEST_BYTES:
+                        raise ValueError("oversize command")
+                    payload = _decode(args.json.encode("utf-8"))
+                except (UnicodeError, ValueError, RecursionError):
+                    raise ClientError("invalid_command", session=client.session) from None
+                output = client.command(payload, seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+    except OutcomeUnknown as error:
+        output, status = error.record(), 3
+    except ClientError as error:
+        output, status = error.record(), 1
+    # Closing/releasing precedes stdout: a slow pipe never holds the writer lease.
+    try:
+        print(json.dumps(output, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    except (BrokenPipeError, OSError):
+        return 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
