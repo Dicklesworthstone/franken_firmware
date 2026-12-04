@@ -50,6 +50,7 @@ class Peer:
         self.send_limit = client.MAX_REQUEST_BYTES
         self.send_error = False
         self.connections = 0
+        self.scheduled = []
         self.state = {"state": "paused", "sequence": 0, "done": False,
                       "queue": {"revision": 3, "entries": [{"id": "one", "track": 0}]}}
 
@@ -154,8 +155,13 @@ def simulated(*peers):
         ready = [peer for peer in readers if peer.outgoing or peer.eof]
         if ready:
             return ready, [], []
-        clock.now += timeout
-        return [], [], []
+        due = [when for peer in readers for when, _ in peer.scheduled]
+        clock.now = min(clock.now + timeout, min(due)) if due else clock.now + timeout
+        for peer in readers:
+            while peer.scheduled and peer.scheduled[0][0] <= clock.now:
+                _, publish = peer.scheduled.pop(0)
+                publish()
+        return [peer for peer in readers if peer.outgoing or peer.eof], [], []
 
     with mock.patch.object(client.socket, "socket", factory), \
             mock.patch.object(client.select, "select", select_ready), \
@@ -181,6 +187,95 @@ class SessionClientTests(unittest.TestCase):
             self.assertEqual((events["after"], events["cursor"], controller.next_seq), (1, 3, 9))
         self.assertEqual([row["op"] for row in peer.requests], ["hello", "state", "state", "result", "subscribe"])
         self.assertTrue(peer.closed)
+
+    def test_event_wait_returns_retained_prefix_without_waiting(self):
+        peer = Peer(next_seq=9)
+        peer.event("ready", publish=False)
+        peer.event("queue_ended", publish=False)
+        with simulated(peer) as clock, self.make() as controller:
+            result = controller.events(wait_timeout=2)
+            self.assertEqual(clock.now, 100)
+            self.assertEqual(result["cursor"], 2)
+            self.assertEqual([row["cursor"] for row in result["events"]], [1, 2])
+            self.assertEqual(controller.next_seq, 9)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe"])
+
+    def test_event_wait_returns_first_live_event_with_exact_delivered_cursor(self):
+        peer = Peer(next_seq=9)
+        def publish():
+            peer.event("track_completed", track=0)
+            peer.event("queue_ended")
+        with simulated(peer) as clock, self.make() as controller:
+            peer.scheduled.append((clock.now + 0.5, publish))
+            result = controller.events(wait_timeout=2)
+            self.assertEqual(clock.now, 100.5)
+            self.assertEqual(result["cursor"], 1)
+            self.assertEqual([row["cursor"] for row in result["events"]], [1])
+            # A second buffered event is delivered by the next cursor query;
+            # the first response never advertises an unseen cursor.
+            following = controller.events(after=result["cursor"])
+            self.assertEqual(following["cursor"], 2)
+            self.assertEqual([row["cursor"] for row in following["events"]], [2])
+            self.assertEqual(controller.next_seq, 9)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe", "subscribe"])
+
+    def test_idle_event_wait_returns_empty_at_unchanged_cursor_and_keeps_connection(self):
+        peer = Peer(next_seq=9)
+        peer.event("ready", publish=False)
+        with simulated(peer) as clock, self.make() as controller:
+            result = controller.events(after=1, wait_timeout=0.75)
+            self.assertEqual((clock.now, result["cursor"], result["events"]), (100.75, 1, []))
+            self.assertFalse(peer.closed)
+            self.assertEqual(controller.state()["state"], "paused")
+            self.assertEqual(controller.next_seq, 9)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe", "state"])
+
+    def test_overall_deadline_caps_idle_wait_without_fabricating_error(self):
+        peer = Peer()
+        with simulated(peer) as clock, client.SessionClient("/unused/control.sock", timeout=0.25) as controller:
+            result = controller.events(wait_timeout=60)
+            self.assertEqual((clock.now, result["cursor"], result["events"]), (100.25, 0, []))
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe"])
+
+    def test_default_event_read_remains_immediate_and_explicit_zero_does_too(self):
+        peer = Peer()
+        with simulated(peer) as clock, self.make() as controller:
+            self.assertEqual(controller.events()["events"], [])
+            self.assertEqual(controller.events(wait_timeout=0)["events"], [])
+            self.assertEqual(clock.now, 100)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe", "subscribe"])
+
+    def test_invalid_event_wait_is_rejected_before_connecting(self):
+        for wait_timeout in (-1, True, "1", float("nan"), float("inf"), 61, 10 ** 1000):
+            peer = Peer()
+            with self.subTest(wait_timeout=str(wait_timeout)[:40]), simulated(peer):
+                with self.assertRaisesRegex(client.ClientError, "invalid_wait_timeout"):
+                    self.make().events(wait_timeout=wait_timeout)
+            self.assertEqual(peer.connections, 0)
+
+    def test_signal_reasons_are_accepted_only_for_stopped_events(self):
+        for reason in ("SIGINT", "SIGTERM"):
+            peer = Peer()
+            peer.event("stopped", reason=reason, stop_confirmed=True, publish=False)
+            with self.subTest(reason=reason), simulated(peer), self.make() as controller:
+                result = controller.events(wait_timeout=1)
+                self.assertEqual(result["events"][0]["record"]["reason"], reason)
+        for event, reason in (("failed", "SIGTERM"), ("rejected", "SIGINT"), ("stopped", "SIGKILL")):
+            peer = Peer()
+            peer.event(event, reason=reason, publish=False)
+            with self.subTest(event=event, reason=reason), simulated(peer), self.make() as controller:
+                with self.assertRaisesRegex(client.ProtocolError, "invalid_session_event"):
+                    controller.events(wait_timeout=1)
+
+    def test_cli_idle_event_wait_returns_empty_json_success(self):
+        peer, output = Peer(), io.StringIO()
+        with simulated(peer) as clock, mock.patch.object(sys, "stdout", output):
+            status = client.main(["--socket", "/unused/control.sock", "events", "--wait", "0.5"])
+            self.assertEqual(clock.now, 100.5)
+        record = json.loads(output.getvalue())
+        self.assertEqual((status, record["event"], record["cursor"], record["events"]), (0, "events", 0, []))
+        self.assertTrue(peer.closed)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "subscribe"])
 
     def test_claim_sequence_is_authoritative_and_subscription_precedes_submit(self):
         def handler(peer, request):
@@ -748,6 +843,23 @@ class UnixSocketClientTests(unittest.TestCase):
             with client.SessionClient(server.path, timeout=3) as controller:
                 result = controller.command({"command": "pause"})
         self.assertEqual((result["event"], result["frame"]), ("completed", 384))
+
+    def test_real_socket_wait_observes_sigterm_stop_before_eof(self):
+        def handler(endpoint, reader):
+            self.handshake(endpoint, reader)
+            self.reply(endpoint, self.read(reader, "subscribe"), "subscribed", after=0, cursor=0, oldest_cursor=1)
+            endpoint.sendall(encode({"schema": client.SCHEMA, "event": "session_event", "session": "unix_session",
+                                     "cursor": 1, "record": {"schema": client.SESSION_SCHEMA, "event": "stopped",
+                                                               "reason": "SIGTERM", "stop_confirmed": True}}))
+            # Service exit follows the final event. The observer must return that
+            # evidence without another receive turning it into a connection error.
+        with UnixPeer(handler) as server:
+            with client.SessionClient(server.path, timeout=3) as controller:
+                result = controller.events(wait_timeout=2)
+        self.assertEqual(result["cursor"], 1)
+        self.assertEqual(result["events"][0]["record"],
+                         {"schema": client.SESSION_SCHEMA, "event": "stopped",
+                          "reason": "SIGTERM", "stop_confirmed": True})
 
     def test_real_socket_lost_ack_then_reconnect_and_result_without_resubmit(self):
         def dropped(endpoint, reader):

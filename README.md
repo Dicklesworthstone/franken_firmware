@@ -533,6 +533,8 @@ The client waits for the playback owner's terminal command receipt by default;
 retained events, and read-only reconciliation by the original instance and
 sequence. A possible write followed by a lost connection produces an explicit
 `outcome_unknown`, without automatically sending the mutation again.
+`events --after CURSOR --wait 5` can wait for a live playback observation without
+claiming writer authority; an idle deadline returns an empty batch.
 
 Filesystem permissions restrict access to the local owner. One renewable writer
 lease controls command submission; read-only observers can inspect state and

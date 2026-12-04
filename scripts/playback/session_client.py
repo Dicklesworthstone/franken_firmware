@@ -136,9 +136,10 @@ class SessionClient:
 
     ``state``/``status``, ``queue``, ``result`` and ``events`` are read-only and
     never claim a writer lease or consume playback command sequences. ``events``
-    returns the retained prefix through its subscription acknowledgement, rather
-    than waiting forever for future events. ``command`` returns a terminal
-    playback record by default, or a queued receipt with ``wait=False``.
+    returns the retained prefix through its subscription acknowledgement. With
+    ``wait_timeout`` it can wait for the first live event when that prefix is
+    empty. ``command`` returns a terminal playback record by default, or a queued
+    receipt with ``wait=False``.
 
     A client instance remembers its first incarnation across explicit reconnects.
     An externally supplied retry sequence requires ``expected_session``. An
@@ -338,7 +339,9 @@ class SessionClient:
                 or (event in {"accepted", "completed"} and not _integer(seq))
                 or (event in {"accepted", "completed"} and not isinstance(record.get("command"), str))
                 or (("reason" in record or event == "rejected")
-                    and (not isinstance(reason, str) or not _REASON.fullmatch(reason)))
+                    and (not isinstance(reason, str)
+                         or not (_REASON.fullmatch(reason)
+                                 or (event == "stopped" and reason in {"SIGINT", "SIGTERM"}))))
                 or ("replayed" in record and type(record["replayed"]) is not bool)
                 or len(_encode(record)) > MAX_RECORD_BYTES):
             raise ProtocolError("invalid_session_event", session=self.session)
@@ -504,17 +507,40 @@ class SessionClient:
             self._connect(deadline)
             return self._roundtrip("result", deadline, seq=seq)["result"]
 
-    def events(self, after=0):
+    def events(self, after=0, *, wait_timeout=0):
+        """Read a retained prefix, optionally waiting for its first live event.
+
+        A nonempty retained prefix returns immediately. Otherwise the idle wait
+        is capped by both ``wait_timeout`` (0..60 seconds) and this operation's
+        overall deadline. Quiet expiry returns an empty batch at the unchanged
+        cursor. Connection loss and protocol errors remain errors; no event or
+        playback sequence is synthesized to wake the observer.
+        """
         if not _integer(after, zero=True):
             raise ClientError("invalid_cursor", session=self.session)
+        if (type(wait_timeout) not in (int, float) or not 0 <= wait_timeout <= MAX_TIMEOUT
+                or not math.isfinite(wait_timeout)):
+            raise ClientError("invalid_wait_timeout", session=self.session)
         with self._operation() as deadline:
             self._connect(deadline)
             reply = self._roundtrip("subscribe", deadline, after=after)
             target = reply["cursor"]
             while self._event_cursor < target:
                 self._pump(deadline)
+            if not self._history and wait_timeout:
+                wait_deadline = min(deadline, time.monotonic() + wait_timeout)
+                while not self._history and time.monotonic() < wait_deadline:
+                    try:
+                        self._pump(deadline, wake_at=wait_deadline)
+                    except ClientError as error:
+                        # The operation deadline can pass between the loop's
+                        # clock read and _pump. Idle expiry still means no data.
+                        if (type(error) is not ClientError or error.code != "timeout"
+                                or time.monotonic() < wait_deadline):
+                            raise
+                        break
             return {"schema": SCHEMA, "event": "events", "session": self.session,
-                    "after": after, "cursor": target, "oldest_cursor": reply["oldest_cursor"],
+                    "after": after, "cursor": self._event_cursor, "oldest_cursor": reply["oldest_cursor"],
                     "events": list(self._history)}
 
     def command(self, payload, *, seq=None, wait=True):
@@ -599,6 +625,8 @@ def main(argv=None):
     result.add_argument("seq", type=int)
     events = commands.add_parser("events", help="read a bounded event prefix through the current cursor")
     events.add_argument("--after", type=int, default=0)
+    events.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                        help="if no retained events, wait up to 0..60 seconds for the first new event; also capped by --timeout")
     command = commands.add_parser("command", help="submit one existing Session command as a JSON object without seq")
     command.add_argument("json")
     command.add_argument("--seq", type=int, help="deliberately retry an identical command in the expected session")
@@ -617,7 +645,7 @@ def main(argv=None):
                 output = {"schema": SCHEMA, "event": "result", "session": client.session,
                           "seq": args.seq, "result": client.result(args.seq)}
             elif args.operation == "events":
-                output = client.events(args.after)
+                output = client.events(args.after, wait_timeout=args.wait)
             else:
                 try:
                     if len(args.json.encode("utf-8")) > MAX_REQUEST_BYTES:

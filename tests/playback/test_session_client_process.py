@@ -85,7 +85,7 @@ class SessionClientProcessTests(unittest.TestCase):
         deadline = time.monotonic() + 12
         while not any(row["event"] == "queue_ended" for row in self.events):
             self.assertLess(time.monotonic(), deadline, "CLI replay did not observe track completion")
-            batch = self.cli("events", "--after", str(cursor))
+            batch = self.cli("events", "--after", str(cursor), "--wait", "5")
             self.assertEqual((batch["event"], batch["after"]), ("events", cursor))
             for envelope in batch["events"]:
                 self.assertEqual((envelope["schema"], envelope["event"], envelope["session"]),

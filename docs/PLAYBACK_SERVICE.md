@@ -84,9 +84,22 @@ cannot establish that the original mutation did not happen.
 
 The `events --after CURSOR` operation returns a bounded retained prefix through
 the subscription acknowledgement's cursor. Use the returned cursor for the
-next poll. It does not wait indefinitely for future events. After a reported
-history gap, read `status` and subscribe after the cursor paired with that
-snapshot; reconcile outstanding command receipts separately.
+next call. Add `--wait 5` to wait up to five seconds for the next live event when
+no retained event is available:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  events --after 7 --wait 5
+```
+
+Retained events return immediately. An idle deadline returns an empty `events`
+array and the unchanged cursor, so callers can wait again without inventing an
+observation. Waiting uses neither a writer lease nor a playback sequence. The
+overall `--timeout` still bounds connection, replay, and idle waiting together.
+A waiting client can return a terminal shutdown event even if the owner closes
+the socket immediately after sending it. After a reported history gap, read
+`status` and subscribe after the cursor paired with that snapshot; reconcile
+outstanding command receipts separately.
 
 | CLI exit status | Meaning |
 | --- | --- |
@@ -97,7 +110,8 @@ snapshot; reconcile outstanding command receipts separately.
 
 The Python entry point is `SessionClient(socket_path, expected_session=None,
 timeout=10)`. Use it as a context manager and call `status()`, `queue()`,
-`result(seq)`, `events(after)`, or `command(payload, seq=None, wait=True)`.
+`result(seq)`, `events(after, wait_timeout=0)`, or
+`command(payload, seq=None, wait=True)`.
 `OutcomeUnknown` exposes `.session`, `.seq`, and a bounded diagnostic `.code`.
 Explicit reconnects through the same client instance retain its original
 service identity. Calls are synchronous and admit one caller at a time. Each
