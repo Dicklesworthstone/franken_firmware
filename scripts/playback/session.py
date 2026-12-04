@@ -34,6 +34,7 @@ from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
 from session_groups import SessionGroups, SessionGroupError
 from session_imports import LocalSourceImporter, PreparedImport, SourceImportError, validate_import
+from session_import_worker import SourceImportWorker
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -383,6 +384,7 @@ class Session:
         self.transition = self.start_command = None
         self.pending_queue = None
         self.pending_group = None
+        self.pending_import = None
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
@@ -418,9 +420,17 @@ class Session:
             settings["group"] = self.groups.metadata()
         return {**self.position(), "attempt": self.attempt, "sequence": self.sequence,
                 "sources": len(self.tracks), "queue": self.queue.metadata(),
+                "source_import": self.import_status(),
                 "failure_count": self.failure_count,
                 "last_failure": None if self.last_failure is None else dict(self.last_failure),
                 "done": self.done, "exit_code": self.exit_code, **settings}
+
+    def import_status(self):
+        if self.pending_import is None:
+            return None
+        saved = self.results.get(self.pending_import["seq"])
+        pending = saved is not None and not saved["terminal"]
+        return {"seq": self.pending_import["seq"], "state": "preparing" if pending else "discarding"}
 
     def _response(self, record, *, remember=True):
         sequence = record.get("seq")
@@ -490,6 +500,7 @@ class Session:
                 self.reject({"seq": sequence}, reason, stop_confirmed=stop_confirmed)
 
     def poll(self, *, active=False):
+        self.service_import()
         try:
             command = self.commands.read()
         except SessionError as error:
@@ -586,7 +597,7 @@ class Session:
             if self.groups is not None:
                 settings["group"] = self.groups.metadata()
             self.complete(command, attempt=self.attempt, failure_count=self.failure_count,
-                          last_failure=self.last_failure, **settings)
+                          last_failure=self.last_failure, source_import=self.import_status(), **settings)
         elif kind == "queue":
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
         elif kind == "result":
@@ -677,15 +688,23 @@ class Session:
             normalized = validate_import(command)
             if self.importer is None:
                 raise SourceImportError("source_import_unavailable")
-            if active:
+            asynchronous = getattr(self.importer, "asynchronous", False) is True
+            if self.pending_import is not None:
+                raise SourceImportError("source_import_busy")
+            if active and not asynchronous:
                 raise SourceImportError("source_import_requires_pause")
             self.source_plans(normalized)
-            self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
-            def checkpoint():
-                self.signals.check()
-                self.events.service()
-            prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint)
-            self.publish_source(normalized, prepared)
+            if asynchronous:
+                self.importer.submit(normalized, self.source_profiles())
+                self.pending_import = normalized
+                self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
+            else:
+                self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
+                def checkpoint():
+                    self.signals.check()
+                    self.events.service()
+                prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint)
+                self.publish_source(normalized, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
             if getattr(error, "cleanup_failed", False):
                 self.importer = None
@@ -693,6 +712,45 @@ class Session:
                 self.reject(command, "source_import_cleanup_failed")
                 return
             self.reject(command, error.code)
+
+    def service_import(self):
+        """Consume at most one bounded worker result at an owner checkpoint.
+
+        The preparer performs all source I/O and decoding. Publication is pure
+        memory work, deferred around saved STOP-fenced handoff plans so an
+        otherwise harmless append cannot invalidate their admitted revisions.
+        A terminally rejected command can never publish a late worker result.
+        """
+        command = self.pending_import
+        if (command is None or self.importer is None or self.transition is not None
+                or self.pending_queue is not None or self.pending_group is not None):
+            return
+        try:
+            result = self.importer.poll()
+            if result is None:
+                return
+            error, prepared = getattr(result, "error", None), getattr(result, "prepared", None)
+            if (type(getattr(result, "seq", None)) is not int or result.seq != command["seq"]
+                    or (error is None) == (prepared is None)
+                    or error is not None and not isinstance(error, SourceImportError)):
+                raise SourceImportError("invalid_import_result")
+            if error is not None:
+                raise error
+            self.pending_import = None
+            saved = self.results.get(command["seq"])
+            if self.done or saved is None or saved["terminal"]:
+                return
+            self.publish_source(command, prepared)
+        except (SourceImportError, QueueError, SessionGroupError) as error:
+            self.pending_import = None
+            if (getattr(error, "cleanup_failed", False)
+                    or error.code in {"invalid_import_result", "invalid_prepared_import"}):
+                self.importer = None
+                self.exit_code = 1
+            saved = self.results.get(command["seq"])
+            if not self.done and saved is not None and not saved["terminal"]:
+                self.reject(command, "source_import_cleanup_failed" if getattr(error, "cleanup_failed", False)
+                            else error.code)
 
     def mix_applied(self, observation):
         sequence, frame, ramp = self.mixer.applied(observation)
@@ -932,6 +990,7 @@ class Session:
             while not self.done:
                 self.signals.check()
                 self.events.service()
+                self.service_import()
                 if self.want_play:
                     self.attempt_play()
                 else:
@@ -1000,20 +1059,30 @@ def prepare_arguments(args, *, checkpoint=None):
 
 def main(argv=None):
     args = argument_parser().parse_args(argv)
-    commands = events = None
+    commands = events = importer = None
     result = 1
     try:
         with Cancellation() as signals:
-            tracks, options = prepare_arguments(args, checkpoint=signals.check)
-            # Keep cleanup ownership if event initialization fails.
-            commands = Commands(sys.stdin.fileno())
-            events = Events(sys.stdout.fileno())
-            result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
-                             commands, events, signals).run()
+            try:
+                tracks, options = prepare_arguments(args, checkpoint=signals.check)
+                importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
+                                              **options.pop("_import_options"))
+                # Keep cleanup ownership if event initialization fails.
+                commands = Commands(sys.stdin.fileno())
+                events = Events(sys.stdout.fileno())
+                result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
+                                 commands, events, signals, source_importer=importer).run()
+            finally:
+                # Receiver cleanup precedes this bounded producer shutdown.
+                # Repeated signals must not interrupt owned child retirement.
+                signals.suspend()
+                if importer is not None:
+                    importer.close()
     except PlaybackCancelled as error:
         result = 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        code = error.code if isinstance(error, SessionError) else "input_or_playback_failed"
+        result = 1
+        code = error.code if isinstance(error, (SessionError, SourceImportError)) else "input_or_playback_failed"
         print(f"session failed: {code}", file=sys.stderr)
     finally:
         # stdin/stdout may share an open-file description (a terminal or a

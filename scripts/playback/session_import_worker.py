@@ -1,0 +1,507 @@
+"""One prestarted, bounded source-preparation process for an active session.
+
+Only construction and close may wait. submit/poll perform bounded nonblocking
+pipe work and memory validation; they never read media, launch a decoder, hash a
+file, or sync storage on the playback owner's checkpoints. The worker retains
+one LocalSourceImporter for its complete lifetime, including failed attempts.
+"""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+from session_imports import (LocalSourceImporter, PreparedImport, SourceImportError,
+                             MAX_ATTEMPTS, MAX_SOURCE_BYTES, MAX_CANONICAL_BYTES,
+                             validate_import)
+from cancellation import Cancellation, PlaybackCancelled
+import playlist
+import session_sources
+
+
+MAX_RECORD_BYTES = 4096
+START_TIMEOUT = 5.0
+JOB_TIMEOUT = 65.0
+CLOSE_TIMEOUT = 5.0
+_ERROR = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_HASH = re.compile(r"[0-9a-f]{64}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class ImportResult:
+    seq: int
+    prepared: PreparedImport | None = None
+    error: SourceImportError | None = None
+
+
+def _encode(record):
+    try:
+        data = json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    except (ValueError, TypeError, UnicodeError):
+        raise SourceImportError("source_import_protocol_failed") from None
+    if len(data) + 1 > MAX_RECORD_BYTES:
+        raise SourceImportError("source_import_record_limit")
+    return data + b"\n"
+
+
+def _unique(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate field")
+    return record
+
+
+def _decode(data):
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
+                           parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
+    except (ValueError, UnicodeError, RecursionError):
+        raise SourceImportError("source_import_protocol_failed") from None
+    if type(value) is not dict:
+        raise SourceImportError("source_import_protocol_failed")
+    return value
+
+
+def _integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+class SourceImportWorker:
+    """Owned preparation child; a fault disables admission without retrying it.
+
+    ``poll`` delivers each request's result once. An ordinary source/decoder
+    rejection leaves the worker reusable. A transport, timeout, identity or
+    cleanup fault disables future submit calls. ``close`` requires the child's
+    clean shutdown acknowledgment, diagnostic EOF, and successful process exit;
+    terminating a process alone is never reported as confirmed decoder cleanup.
+    """
+
+    asynchronous = True
+
+    def __init__(self, directory, *, source_bytes=0, canonical_bytes=0,
+                 decoder_binary=None, checkpoint=None):
+        if checkpoint is not None and not callable(checkpoint):
+            raise SourceImportError("invalid_checkpoint")
+        if (not _integer(source_bytes, 0, MAX_SOURCE_BYTES)
+                or not _integer(canonical_bytes, 0, MAX_CANONICAL_BYTES)):
+            raise SourceImportError("invalid_import_budget")
+        if decoder_binary is not None and (
+                not isinstance(decoder_binary, (str, Path)) or not str(decoder_binary)
+                or "\x00" in str(decoder_binary)):
+            raise SourceImportError("invalid_decoder_binary")
+        self._directory = Path(directory).absolute()
+        self._source_bytes, self._canonical_bytes, self._attempts = source_bytes, canonical_bytes, 0
+        self._pending = self._retired = self._result = self._fault = None
+        self._buffer = bytearray()
+        self._ready = self._stopped = self._eof = self._closed = False
+        self._stop_requested = self._cleanup_uncertain = self._ownership_lost = False
+        self._process = None
+        config = {"directory": str(self._directory), "source_bytes": source_bytes,
+                  "canonical_bytes": canonical_bytes,
+                  "decoder_binary": None if decoder_binary is None else str(decoder_binary)}
+        argument = base64.b64encode(_encode(config)).decode("ascii")
+        try:
+            if checkpoint is not None:
+                checkpoint()
+            self._process = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).absolute()), "--worker", argument],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0, close_fds=True, start_new_session=True)
+            os.set_blocking(self._process.stdin.fileno(), False)
+            os.set_blocking(self._process.stdout.fileno(), False)
+            self._pipe_limit = min(MAX_RECORD_BYTES, os.fpathconf(self._process.stdin.fileno(), "PC_PIPE_BUF"))
+            deadline = time.monotonic() + START_TIMEOUT
+            while not self._ready:
+                if checkpoint is not None:
+                    checkpoint()
+                self._pump()
+                if self._fault is not None:
+                    raise self._fault
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SourceImportError("source_import_start_timeout")
+                if not self._ready:
+                    select.select([self._process.stdout], [], [], min(remaining, 0.02))
+        except BaseException as error:
+            if self._process is not None:
+                try:
+                    self.close()
+                except SourceImportError:
+                    error.cleanup_failed = True
+            if isinstance(error, (OSError, ValueError, TypeError)) and not isinstance(error, SourceImportError):
+                failure = SourceImportError("source_import_worker_unavailable")
+                failure.cleanup_failed = bool(getattr(error, "cleanup_failed", False))
+                raise failure from None
+            raise
+
+    @property
+    def busy(self):
+        return self._pending is not None
+
+    def _fail(self, code, *, cleanup=False):
+        if self._fault is None:
+            self._fault = SourceImportError(code)
+        self._cleanup_uncertain |= cleanup
+        self._fault.cleanup_failed |= cleanup
+
+    def _counters(self, record, command):
+        attempt, source, canonical = (record.get("attempts"), record.get("source_bytes"),
+                                      record.get("canonical_bytes"))
+        if (not _integer(attempt, self._attempts, min(MAX_ATTEMPTS, self._attempts + 1))
+                or not _integer(source, self._source_bytes, MAX_SOURCE_BYTES)
+                or not _integer(canonical, self._canonical_bytes, MAX_CANONICAL_BYTES)):
+            raise SourceImportError("source_import_protocol_failed")
+        expected_canonical = (44 + command["frames"] * 4 if command["decode"] else 0)
+        if attempt == self._attempts:
+            valid = source == self._source_bytes and canonical == self._canonical_bytes
+        else:
+            valid = (1 <= source - self._source_bytes <= playlist.MAX_SOURCE_BYTES
+                     and canonical - self._canonical_bytes == expected_canonical)
+        if not valid:
+            raise SourceImportError("source_import_protocol_failed")
+        return attempt, source, canonical
+
+    def _record(self, record):
+        kind = record.get("event")
+        if kind == "ready":
+            if (self._ready or self._pending is not None or set(record) != {
+                    "event", "source_bytes", "canonical_bytes", "attempts"}
+                    or record["source_bytes"] != self._source_bytes
+                    or record["canonical_bytes"] != self._canonical_bytes
+                    or type(record["attempts"]) is not int or record["attempts"] != 0
+                    or type(record["source_bytes"]) is not int
+                    or type(record["canonical_bytes"]) is not int):
+                raise SourceImportError("source_import_protocol_failed")
+            self._ready = True
+        elif kind == "startup_failed":
+            if (self._ready or set(record) != {"event", "error"}
+                    or type(record["error"]) is not str or not _ERROR.fullmatch(record["error"])):
+                raise SourceImportError("source_import_protocol_failed")
+            self._fail(record["error"])
+        elif kind == "stopped":
+            if (self._stopped or set(record) != {"event", "clean"}
+                    or type(record["clean"]) is not bool):
+                raise SourceImportError("source_import_protocol_failed")
+            self._stopped = record["clean"]
+            if not record["clean"]:
+                self._fail("source_import_cleanup_failed", cleanup=True)
+            elif not self._stop_requested:
+                self._fail("source_import_worker_unavailable")
+        elif kind == "result":
+            pending = self._pending or self._retired
+            if pending is None or self._result is not None or not self._ready:
+                raise SourceImportError("source_import_protocol_failed")
+            command = pending[0]
+            common = {"event", "seq", "attempts", "source_bytes", "canonical_bytes"}
+            if type(record.get("seq")) is not int or record["seq"] != command["seq"]:
+                raise SourceImportError("source_import_protocol_failed")
+            attempt, source, canonical = self._counters(record, command)
+            if set(record) == common | {"prepared"}:
+                value = record["prepared"]
+                expected = (f"attempt-{attempt:04}/source.wav" if command["decode"] else
+                            f"attempt-{attempt:04}/sources/track-000.container")
+                if (attempt != self._attempts + 1 or type(value) is not dict
+                        or set(value) != {"path", "start_frame", "frames", "source_sha256", "pcm_sha256"}
+                        or value["path"] != expected
+                        or type(value["start_frame"]) is not int
+                        or value["start_frame"] != (0 if command["decode"] else command["start_frame"])
+                        or type(value["frames"]) is not int or value["frames"] != command["frames"]
+                        or any(type(value[key]) is not str or not _HASH.fullmatch(value[key])
+                               for key in ("source_sha256", "pcm_sha256"))):
+                    raise SourceImportError("source_import_protocol_failed")
+                prepared = PreparedImport(self._directory / "imports" / expected,
+                                          value["start_frame"], value["frames"],
+                                          value["source_sha256"], value["pcm_sha256"])
+                self._result = ImportResult(command["seq"], prepared=prepared)
+            elif set(record) == common | {"error", "cleanup_failed"}:
+                if (type(record["error"]) is not str or not _ERROR.fullmatch(record["error"])
+                        or type(record["cleanup_failed"]) is not bool
+                        or record["error"] in {"cleanup_failed", "process_ownership_lost",
+                                               "source_import_cleanup_failed"}
+                        and not record["cleanup_failed"]):
+                    raise SourceImportError("source_import_protocol_failed")
+                error = SourceImportError(record["error"])
+                error.cleanup_failed = record["cleanup_failed"]
+                self._result = ImportResult(command["seq"], error=error)
+                if error.cleanup_failed:
+                    self._fail("source_import_cleanup_failed", cleanup=True)
+            else:
+                raise SourceImportError("source_import_protocol_failed")
+            self._attempts, self._source_bytes, self._canonical_bytes = attempt, source, canonical
+            if self._pending is None:
+                # A job that crossed the parent's timeout may finish before
+                # observing shutdown. Drain its receipt solely for cleanup;
+                # its reported failure is terminal and cannot turn into play.
+                self._retired = self._result = None
+        else:
+            raise SourceImportError("source_import_protocol_failed")
+
+    def _pump(self):
+        if self._process is None or self._eof:
+            return
+        try:
+            for _ in range(4):
+                try:
+                    data = os.read(self._process.stdout.fileno(), MAX_RECORD_BYTES)
+                except (BlockingIOError, InterruptedError):
+                    break
+                if not data:
+                    self._eof = True
+                    if self._buffer or not self._stopped:
+                        self._fail("source_import_cleanup_failed", cleanup=True)
+                    break
+                self._buffer.extend(data)
+                while b"\n" in self._buffer:
+                    line, _, rest = self._buffer.partition(b"\n")
+                    self._buffer = bytearray(rest)
+                    if len(line) + 1 > MAX_RECORD_BYTES:
+                        raise SourceImportError("source_import_record_limit")
+                    self._record(_decode(line))
+                if len(self._buffer) >= MAX_RECORD_BYTES:
+                    raise SourceImportError("source_import_record_limit")
+        except (SourceImportError, OSError, ValueError) as error:
+            self._buffer.clear()
+            code = error.code if isinstance(error, SourceImportError) else "source_import_protocol_failed"
+            self._fail(code, cleanup=True)
+
+    def submit(self, command, profiles):
+        """Send one complete PIPE_BUF-bounded request without waiting or retrying."""
+        normalized = validate_import(command)
+        try:
+            session_sources._selection((playlist.TrackSpec(Path(normalized["path"]),
+                                                           normalized["start_frame"], normalized["frames"]),), profiles)
+        except session_sources.SessionSourceError as error:
+            raise SourceImportError(error.code) from None
+        if self.busy:
+            raise SourceImportError("source_import_busy")
+        self._pump()
+        if self._fault is not None:
+            raise self._fault
+        if self._closed or self._stop_requested or not self._ready:
+            raise SourceImportError("source_import_worker_unavailable")
+        # Base64 avoids JSON control-character escaping expanding a valid
+        # 1024-byte local pathname beyond the atomic pipe write limit.
+        wire = {key: value for key, value in normalized.items() if key != "path"}
+        wire["path_b64"] = base64.b64encode(normalized["path"].encode("utf-8")).decode("ascii")
+        data = _encode({"op": "import", "command": wire, "profiles": sorted(profiles.items())})
+        if len(data) > self._pipe_limit:
+            raise SourceImportError("source_import_record_limit")
+        try:
+            written = os.write(self._process.stdin.fileno(), data)
+        except (BlockingIOError, InterruptedError):
+            raise SourceImportError("source_import_busy") from None
+        except OSError:
+            self._fail("source_import_cleanup_failed", cleanup=True)
+            raise self._fault from None
+        if written != len(data):
+            self._fail("source_import_protocol_failed", cleanup=True)
+            raise self._fault
+        self._pending = normalized, time.monotonic()
+
+    def poll(self):
+        """Return one completion or failure; subsequent polls return None."""
+        if self._closed:
+            return None
+        self._pump()
+        if self._pending is None:
+            return None
+        if (self._fault is None and self._result is None
+                and time.monotonic() - self._pending[1] > JOB_TIMEOUT):
+            self._fail("source_import_timeout")
+            self._request_stop()
+        if self._fault is not None:
+            result = ImportResult(self._pending[0]["seq"], error=self._fault)
+        else:
+            result = self._result
+        if result is not None:
+            if self._fault is not None and self._result is None:
+                self._retired = self._pending
+            self._pending = self._result = None
+        return result
+
+    def _status(self):
+        try:
+            return os.waitid(os.P_PID, self._process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except InterruptedError:
+            return None
+        except ChildProcessError:
+            self._ownership_lost = True
+            self._fail("source_import_cleanup_failed", cleanup=True)
+            return None
+
+    def _signal(self, signum):
+        self._status()  # Keep the unreaped leader PID reserved before signalling.
+        if not self._ownership_lost:
+            try:
+                os.kill(self._process.pid, signum)
+            except ProcessLookupError:
+                pass
+
+    def _request_stop(self):
+        if self._stop_requested:
+            return
+        self._stop_requested = True
+        if not self._process.stdin.closed:
+            self._process.stdin.close()
+        # Pipe EOF is observed by every preparation/decoder checkpoint. Avoid
+        # racing a second signal against the worker's restored signal handlers
+        # between successful cleanup and its terminal acknowledgment.
+
+    def close(self):
+        """Cooperatively retire the preparer after audio output has stopped."""
+        if self._closed:
+            if self._cleanup_uncertain:
+                raise SourceImportError("source_import_cleanup_failed")
+            return
+        self._request_stop()
+        deadline = time.monotonic() + CLOSE_TIMEOUT
+        status = None
+        while time.monotonic() < deadline:
+            self._pump()
+            status = self._status()
+            if self._ownership_lost or status is not None and self._eof:
+                break
+            select.select([] if self._eof else [self._process.stdout], [], [], 0.01)
+        clean = (self._stopped and self._eof and not self._cleanup_uncertain
+                 and not self._ownership_lost and status is not None
+                 and status.si_code == os.CLD_EXITED and status.si_status == 0)
+        if status is None and not self._ownership_lost:
+            self._signal(signal.SIGKILL)
+        if not self._ownership_lost:
+            try:
+                self._process.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                clean = False
+        self._process.stdout.close()
+        self._closed = True
+        if not clean:
+            self._cleanup_uncertain = True
+            raise SourceImportError("source_import_cleanup_failed")
+
+
+class _WorkerStopped(BaseException):
+    pass
+
+
+class _WorkerInput:
+    def __init__(self, cancellation):
+        self.cancellation = cancellation
+        self.buffer = bytearray()
+        os.set_blocking(0, False)
+
+    def read(self):
+        self.cancellation.check()
+        try:
+            data = os.read(0, MAX_RECORD_BYTES)
+        except (BlockingIOError, InterruptedError):
+            return None
+        if not data:
+            raise _WorkerStopped()
+        self.buffer.extend(data)
+        if len(self.buffer) > MAX_RECORD_BYTES:
+            raise SourceImportError("source_import_record_limit")
+        if b"\n" not in self.buffer:
+            return None
+        line, _, rest = self.buffer.partition(b"\n")
+        if rest:
+            raise SourceImportError("source_import_protocol_failed")
+        self.buffer.clear()
+        return _decode(line)
+
+    def checkpoint(self):
+        if self.read() is not None:
+            raise SourceImportError("source_import_protocol_failed")
+
+
+def _emit(record):
+    data = _encode(record)
+    while data:
+        written = os.write(1, data)
+        if not written:
+            raise OSError("worker output closed")
+        data = data[written:]
+
+
+def _worker_command(record):
+    if (set(record) != {"op", "command", "profiles"} or record["op"] != "import"
+            or type(record["command"]) is not dict or type(record["profiles"]) is not list
+            or not 1 <= len(record["profiles"]) <= 8):
+        raise SourceImportError("source_import_protocol_failed")
+    command = dict(record["command"])
+    try:
+        encoded = command.pop("path_b64")
+        if "path" in command or type(encoded) is not str:
+            raise ValueError()
+        command["path"] = base64.b64decode(encoded, validate=True).decode("utf-8")
+        profiles = dict(record["profiles"])
+        if len(profiles) != len(record["profiles"]):
+            raise ValueError()
+    except (KeyError, ValueError, TypeError, UnicodeError):
+        raise SourceImportError("source_import_protocol_failed") from None
+    return validate_import(command), profiles
+
+
+def _worker_main(config):
+    clean = True
+    importer = None
+    try:
+        with Cancellation() as cancellation:
+            incoming = _WorkerInput(cancellation)
+            try:
+                importer = LocalSourceImporter(**config)
+            except SourceImportError as error:
+                _emit({"event": "startup_failed", "error": error.code})
+                return 0
+            _emit({"event": "ready", "source_bytes": importer.source_bytes,
+                   "canonical_bytes": importer.canonical_bytes, "attempts": importer.attempts})
+            while True:
+                record = incoming.read()
+                if record is None:
+                    select.select([0], [], [], 0.02)
+                    continue
+                command, profiles = _worker_command(record)
+                outcome = {}
+                try:
+                    prepared = importer.prepare(command, profiles, checkpoint=incoming.checkpoint)
+                    outcome["prepared"] = {"path": str(prepared.path.relative_to(importer._directory)),
+                                           **prepared.metadata()}
+                except SourceImportError as error:
+                    clean = not error.cleanup_failed
+                    outcome = {"error": error.code, "cleanup_failed": error.cleanup_failed}
+                _emit({"event": "result", "seq": command["seq"], "attempts": importer.attempts,
+                       "source_bytes": importer.source_bytes, "canonical_bytes": importer.canonical_bytes,
+                       **outcome})
+                if not clean:
+                    break
+    except (PlaybackCancelled, _WorkerStopped) as error:
+        clean = not getattr(error, "cleanup_failed", False)
+    except BaseException:
+        clean = False
+    finally:
+        if importer is not None and importer._cleanup_failed:
+            clean = False
+        try:
+            _emit({"event": "stopped", "clean": clean})
+        except (OSError, SourceImportError):
+            clean = False
+    return 0 if clean else 1
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 3 or sys.argv[1] != "--worker":
+            raise ValueError()
+        configuration = _decode(base64.b64decode(sys.argv[2], validate=True))
+        if set(configuration) != {"directory", "source_bytes", "canonical_bytes", "decoder_binary"}:
+            raise ValueError()
+        raise SystemExit(_worker_main(configuration))
+    except (ValueError, TypeError, SourceImportError):
+        raise SystemExit(2) from None

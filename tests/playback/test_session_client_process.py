@@ -172,6 +172,48 @@ class SessionClientProcessTests(unittest.TestCase):
         self.assertFalse((self.run / "attempt-0001").exists())
         self.stop_cli(3)
 
+    def test_cli_import_disconnect_reconcile_retry_and_play_preserve_same_owner(self):
+        source = self.root / "new media with spaces.wav"
+        imported_pcm = self.pcm[1000 * 4:2000 * 4]
+        self.write_wave(source, imported_pcm)
+        self.start_service(fault="no-hold", lease_seconds=60)
+        args = (str(source), "--start-frame", "37", "--frames", "513", "--after", "1")
+        admitted = self.cli("import", *args, "--no-wait")
+        self.assertEqual((admitted["event"], admitted["seq"]), ("queued", 1))
+        # The submitter has exited. Read-only clients reconcile the same owner,
+        # without assigning another sequence or issuing another preparation.
+        deadline = time.monotonic() + 12
+        while True:
+            self.assertLess(time.monotonic(), deadline, "source import did not complete")
+            observed = self.cli("status")["state"]
+            if observed["sequence"] >= 1:
+                receipt = self.cli("result", "1")["result"]
+                if receipt["event"] != "accepted":
+                    break
+            time.sleep(0.02)
+        observed = self.cli("status")["state"]
+        self.assertEqual((receipt["event"], receipt["effect"], receipt["imported_track"],
+                          receipt["affected_entry"], receipt["imported_frames"]),
+                         ("completed", "source_imported", 1, 2, 513))
+        self.assertEqual((observed["state"], observed["entry"], observed["frame"]), ("paused", 1, 0))
+        self.assertEqual(observed["sources"], 2)
+        self.assertIsNone(observed["source_import"])
+        self.write_wave(source, b"\0" * len(imported_pcm))
+        replay = self.cli("import", *args, "--seq", "1")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.cli("result", "1")["result"], receipt)
+        self.assertEqual(self.cli("status")["state"]["sources"], 2)
+        self.assertEqual(self.command({"command": "select", "entry": 2})["seq"], 2)
+        self.assertEqual(self.command({"command": "play"})["seq"], 3)
+        deadline = time.monotonic() + 12
+        while self.cli("status")["state"]["state"] != "ended":
+            self.assertLess(time.monotonic(), deadline, "imported source did not finish")
+            time.sleep(0.02)
+        expected = imported_pcm[37 * 4:(37 + 513) * 4]
+        self.assert_captures(1, {19: expected, 701: expected})
+        self.assertFalse((self.run / "attempt-0002").exists())
+        self.stop_cli(4)
+
 
 if __name__ == "__main__":
     unittest.main()

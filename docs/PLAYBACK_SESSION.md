@@ -76,7 +76,7 @@ not restore authority or command results across process restarts.
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
-| `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | While paused or ended, freeze a new local excerpt and insert it into the queue without changing the current selection or cursor. |
+| `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
@@ -153,7 +153,7 @@ only settings and selections that actually took effect.
 
 ## Import new media into the owner
 
-A session can admit a new local file after startup. While paused or ended, send:
+A session can admit a new local file after startup, including while playing:
 
 ```json
 {"seq":8,"command":"import","path":"/absolute/path/new.wav","start_frame":48000,"frames":96000}
@@ -172,10 +172,12 @@ The owner snapshots and validates the new source before publishing its source
 index and queue entry together. The `completed` receipt has
 `effect: "source_imported"`, `imported_track`, `imported_frames`, and
 `affected_entry`. It establishes queue admission. It does not establish START
-or change the current frame, selected entry, group, or mix. Use `select` with
-the returned stable entry ID and then `play` to hear the new excerpt through
-the host capture path. A source imported into an ended queue does not restart
-playback automatically. Optional `after` inserts after an existing stable entry
+or change the current frame, selected entry, group, or mix. The existing queue
+advance can reach the new entry when the current attempt completes. While
+paused, use `select` with the returned stable entry ID and then `play` to run
+the new excerpt through the host capture path. A source published after the
+queue has ended does not restart playback automatically. Optional `after`
+inserts after an existing stable entry
 ID; omission appends. Existing `enqueue` can reuse the new source index.
 
 Malformed or short audio, decode failure, exhausted capacity, and invalid queue
@@ -184,14 +186,41 @@ of a retained sequence replays the original result and never copies, decodes or
 enqueues again. The frozen playback bytes are hashed again before a later START;
 editing the original source after admission cannot alter the imported program.
 
+Both CLI entry points start one preparation worker before exposing the ready
+owner. The worker performs snapshot copying, media decoding, hashing and file
+syncing. Active owner checkpoints only exchange bounded nonblocking records
+and publish memory state. At most one import is pending; another import is
+rejected as `source_import_busy`. Status, queue editing, pause, seek, group
+selection and mix commands remain available while preparation runs. `status`
+and the socket state snapshot expose `source_import` with its sequence and
+`state: "preparing"`, or `null` when no import is pending.
+
+Publication revalidates the requested insertion target, current queue capacity
+and selected group's receiver limits. Removing that target or selecting an
+incompatible group during preparation rejects the import without partially
+adding a source. Publication waits for any already-admitted queue/group handoff
+to finish its STOP fence, then uses the new state. A pending retry replays
+`accepted`; it does not submit another decoder job.
+
 The inventory and queue each admit at most 32 entries. Removed queue entries do
 not release source indices. Original snapshots and canonical decoded WAVs each
 have a cumulative 64 MiB session budget, including startup bytes and capacity
 reserved by failed or cancelled imports. Preparation reserves capacity before
 writing files and retains bounded private diagnostics on failure. Each attempt
-has a 60-second preparation budget. This first admission profile requires a
-paused or ended owner; active imports are refused as
-`source_import_requires_pause`, before file access or decoder work.
+has a 60-second preparation budget and a 65-second owner-side deadline. Worker
+failure disables further imports without replacing the worker during playback;
+already-admitted sources remain available. An ordinary invalid file or decoder
+rejection permits the next import when producer cleanup was confirmed.
+
+Stop, stdin EOF and signals terminally reject any unfinished import, then retire
+the preparer after receiver cleanup. A rejected operation cannot later publish
+its result. Recovery from a playback failure also rejects pending imports;
+`state: "discarding"` means the worker is still finishing a result that will be
+discarded. Worker shutdown requires a clean acknowledgment, output EOF and a
+successful process exit. Missing cleanup evidence makes the CLI exit nonzero;
+killing the worker alone does not establish decoder cleanup. The service still
+gives healthy clients a bounded opportunity to receive its observed receiver
+STOP and import-rejection receipts.
 
 ## Queue local excerpts
 

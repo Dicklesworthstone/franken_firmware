@@ -18,6 +18,8 @@ sys.path.insert(0, str(HERE))
 import session
 from cancellation import Cancellation, PlaybackCancelled
 from session_socket import SCHEMA, SocketControl, SocketControlError
+from session_import_worker import SourceImportWorker
+from session_imports import SourceImportError
 
 
 def main(argv=None):
@@ -30,32 +32,42 @@ def main(argv=None):
     if not math.isfinite(args.lease_seconds) or not 1 <= args.lease_seconds <= 60:
         parser.error("--lease-seconds must be between 1 and 60")
 
-    control = owner = None
+    control = owner = importer = None
     result = 1
     try:
         with Cancellation() as signals:
-            tracks, options = session.prepare_arguments(args, checkpoint=signals.check)
-            socket_path = (args.socket or args.output_dir / "control.sock").absolute()
-            # Constructor callbacks are inert until service() runs. Bind exactly
-            # one owner before exposing its first state or taking any command.
-            control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
-                                    result=lambda sequence: owner._result(sequence),
-                                    lease_seconds=args.lease_seconds)
-            owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
-                                    tracks, options, control, control, signals)
-            print(json.dumps({"schema": SCHEMA, "event": "service_ready",
-                              "session": control.incarnation, "socket": str(socket_path)},
-                             sort_keys=True, separators=(",", ":")), flush=True)
-            result = owner.run()
-            # Socket delivery is not receiver STOP proof. Preserve the owner's
-            # outcome, but give healthy clients a bounded chance to observe it.
-            signals.suspend()
-            control.drain(timeout=1.0)
+            try:
+                tracks, options = session.prepare_arguments(args, checkpoint=signals.check)
+                importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
+                                              **options.pop("_import_options"))
+                socket_path = (args.socket or args.output_dir / "control.sock").absolute()
+                # Constructor callbacks are inert until service() runs. Bind exactly
+                # one owner before exposing its first state or taking any command.
+                control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
+                                        result=lambda sequence: owner._result(sequence),
+                                        lease_seconds=args.lease_seconds)
+                owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
+                                        tracks, options, control, control, signals, source_importer=importer)
+                print(json.dumps({"schema": SCHEMA, "event": "service_ready",
+                                  "session": control.incarnation, "socket": str(socket_path)},
+                                 sort_keys=True, separators=(",", ":")), flush=True)
+                result = owner.run()
+            finally:
+                signals.suspend()
+                try:
+                    # Flush observed STOP and pending-import rejections even
+                    # if the following producer cleanup cannot be confirmed.
+                    # Delivery itself does not establish receiver STOP proof.
+                    if control is not None and owner is not None:
+                        control.drain(timeout=1.0)
+                finally:
+                    if importer is not None:
+                        importer.close()
     except PlaybackCancelled as error:
         result = 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         result = 1
-        code = (error.code if isinstance(error, (session.SessionError, SocketControlError))
+        code = (error.code if isinstance(error, (session.SessionError, SocketControlError, SourceImportError))
                 else "input_or_control_failed")
         print(f"session service failed: {code}", file=sys.stderr)
     finally:

@@ -126,13 +126,22 @@ python3 scripts/playback/session_client.py --socket build/attachable-session-001
   --timeout 60 import new.flac --decode --start-frame 48000 --frames 96000
 ```
 
-Pause first for the initial synchronous admission profile. The command freezes
-and enqueues the excerpt in the same owner. It keeps the current entry, cursor,
-group and mix. Its completion reports `imported_track` and the new stable
-`affected_entry`; it does not start playback. Select that entry and issue
-`play`, or leave it queued for a later run. `--after ENTRY` chooses an insertion
-point. `--no-wait` returns transport admission while preparation continues;
+The command prepares and enqueues the excerpt in the same owner while existing
+playback and controls continue. It keeps the current entry, cursor, group and
+mix. Its completion reports `imported_track` and the new stable
+`affected_entry`; it does not start playback. While paused, select that entry
+and issue `play`; during playback, the existing queue can naturally advance
+into it. `--after ENTRY` chooses an insertion point.
+`--no-wait` returns transport admission while preparation continues;
 retain the instance and sequence for a later `result` query.
+
+There is one preparation slot. Another import receives `source_import_busy`
+while it is occupied; observing status and changing playback, mix or queue
+state remain available. The status snapshot's `source_import` identifies the
+pending sequence without exposing its local pathname. Disconnecting the client
+does not withdraw an accepted import or stop the current audio. If a queue
+target disappears or the selected group's limits no longer fit when preparation
+finishes, publication is rejected and the current program is preserved.
 
 The Python equivalent is `client.import_source(path, frames=96000,
 start_frame=48000, decode=True, after=None, seq=None, wait=True)`. Relative paths
