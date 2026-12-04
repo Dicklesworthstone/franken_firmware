@@ -79,7 +79,7 @@ not restore authority or command results across process restarts.
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
-| `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
+| `status` | Return the state, selected track, retained mix/group settings and bounded failure diagnostics. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
 | `mix` with `ramp_frames` and `master` and/or `members` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
 | `group` with `group_id` | Select another group from the frozen room catalog. Stop every old member first; resume only at an exact common source position, otherwise remain paused for an explicit seek. |
@@ -116,6 +116,39 @@ indefinitely accepted. The existing attempt directory retains `cancellation.json
 `failure-stop.json`, including independently observed member state and any
 remaining uncertainty. Process retirement alone never counts as output-stop
 confirmation.
+
+## Recover after an observed playback failure
+
+An ordinary group playback failure no longer discards a usable command session
+when every receiver has independently confirmed STOP and cleanup has completed.
+The controller emits `playback_failed` with `recoverable: true` and
+`stop_confirmed: true`, preserves the selected queue entry, source snapshots,
+group and observed mix targets, and becomes paused. It never restarts or advances
+the queue automatically after that failure.
+
+The same cursor rules apply as after pause. A common exact source prefix gives a
+known excerpt-relative `frame`; send a new `resume` command to retry the remaining
+samples. If the position is uncertain, the event contains `frame: null` and
+`resume_available: false`. Send an explicit `seek`, then `play`, or select another
+queue entry. Each attempt uses fresh transport credentials and a new shared
+anchor. The failure's accepted but unfinished commands receive terminal
+rejections; retrying their old sequence replays that result instead of starting
+another attempt. Use a new sequence for the requested recovery action.
+
+`status` includes `failure_count` and `last_failure`. The latter contains only
+the failed attempt number and bounded `failure_kind` and `phase` codes; the
+attempt's `failure-stop.json` retains the detailed observation. Recovery does
+not relabel the failed attempt as successful: once a recoverable failure occurs,
+the session's eventual exit status remains 1 even if a later attempt succeeds
+and the user stops normally. SIGINT and SIGTERM still use exit 130 and 143.
+
+Recovery requires the group's failure-stop schema, a matching frame horizon,
+confirmed STOP and successful cleanup. Missing or unconfirmed stop evidence,
+source/configuration snapshot changes, controller callback failures, failed
+command/event I/O, and setup or cleanup failures remain terminal. A receiver's
+process exit alone cannot satisfy the stop requirement. Unapplied mix changes
+and uncommitted queue or group transitions are rejected and cleared, preserving
+only settings and selections that actually took effect.
 
 ## Queue local excerpts
 
@@ -375,6 +408,7 @@ Every output record has `schema: "ffw.playback-session.v1"`:
 | `rejected` | The command was unavailable or invalid; `reason` is a bounded diagnostic code. |
 | `track_completed` | The existing group coordinator verified this attempt's complete output. |
 | `queue_ended` | The last selected entry completed; the controller remains available for seek or previous. |
+| `playback_failed` | This attempt failed, every receiver confirmed STOP, and cleanup completed. The session is paused for an explicit recovery command; the event includes `recoverable: true`, cursor availability and bounded failure diagnostics. |
 | `failed` | Playback or stop verification failed; the controller will not start a successor. |
 | `stopped` | The controller is terminating after stop, EOF or signal. |
 

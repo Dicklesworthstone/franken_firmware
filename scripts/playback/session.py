@@ -322,13 +322,28 @@ class Events:
 class _AttemptControl:
     def __init__(self, owner):
         self.owner, self.suspended = owner, False
+        self.controller_failed = False
+
+    def observe(self, callback):
+        """Keep controller failures distinct from recoverable source failures."""
+        def observed(*args, **kwargs):
+            try:
+                return callback(*args, **kwargs)
+            except Exception:
+                self.controller_failed = True
+                raise
+        return observed
 
     def check(self):
         if self.suspended:
             return
-        self.owner.signals.check()
-        self.owner.events.service()
-        self.owner.poll(active=True)
+        try:
+            self.owner.signals.check()
+            self.owner.events.service()
+            self.owner.poll(active=True)
+        except Exception:
+            self.controller_failed = True
+            raise
         if self.owner.transition is not None:
             raise PlaybackCancelled(signal.SIGTERM)
 
@@ -357,6 +372,8 @@ class Session:
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
+        self.failure_count = 0
+        self.last_failure = None
         self.attempt_start = 0
         self.results = {}
 
@@ -535,7 +552,8 @@ class Session:
             settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
             if self.groups is not None:
                 settings["group"] = self.groups.metadata()
-            self.complete(command, attempt=self.attempt, **settings)
+            self.complete(command, attempt=self.attempt, failure_count=self.failure_count,
+                          last_failure=self.last_failure, **settings)
         elif kind == "queue":
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
         elif kind == "result":
@@ -693,6 +711,53 @@ class Session:
                 failure.failure_report = report
                 raise
 
+    def recover_attempt(self, error, control):
+        """Retain commands after an ordinary, independently stopped attempt.
+
+        This method is called only for the exception captured directly from
+        group.play, after the mix context has closed. It cannot turn source
+        snapshot failures, controller callbacks or context cleanup into a
+        recoverable transport error merely because an exception has a report.
+        """
+        if (control.controller_failed
+                or isinstance(error, (SessionError, SessionGroupError, SessionMixError, QueueError))):
+            return False
+        report = getattr(error, "failure_report", None)
+        remaining = self.tracks[self.track].frames - self.attempt_start
+        if (not isinstance(report, dict)
+                or report.get("schema") != "ffw.host-group-failure-stop.v1"
+                or report.get("stop_confirmed") is not True
+                or report.get("cleanup_failed", False) is not False
+                or getattr(error, "cleanup_failed", False) is not False
+                or type(report.get("frames")) is not int or report["frames"] != remaining):
+            return False
+        position = report.get("resume_position")
+        cursor = position.get("source_frame") if isinstance(position, dict) else None
+        exact = (isinstance(position, dict) and position.get("status") == "exact"
+                 and type(cursor) is int and 0 <= cursor <= remaining)
+        self.frame = self.attempt_start + cursor if exact else None
+        self.state, self.want_play = "paused", False
+        # A later successful attempt does not erase a failed program. An actual
+        # SIGINT/SIGTERM still supplies its normal signal exit in run().
+        self.exit_code = 1
+        self.failure_count = min(MAX_ATTEMPTS, self.failure_count + 1)
+        kinds = {"decoder_failed", "transport_failed", "io_failed", "process_failed", "validation_failed"}
+        phases = {"preparing", "provisioning", "playback", "finishing", "exporting"}
+        kind, phase = report.get("failure_kind"), report.get("phase")
+        self.last_failure = {
+            "attempt": self.attempt,
+            "failure_kind": kind if isinstance(kind, str) and kind in kinds else "playback_failed",
+            "phase": phase if isinstance(phase, str) and phase in phases else "unknown",
+        }
+        self.reject_unapplied_mix(stop_confirmed=True)
+        self._reject_pending("playback_failed", stop_confirmed=True)
+        self.transition = self.start_command = self.pending_queue = self.pending_group = None
+        self.start_details = {}
+        self.emit("playback_failed", reason="playback_failed", recoverable=True,
+                  stop_confirmed=True, failure_count=self.failure_count,
+                  **self.last_failure, **self.position())
+        return True
+
     def attempt_play(self):
         self.attempt += 1
         if self.attempt > MAX_ATTEMPTS:
@@ -722,21 +787,31 @@ class Session:
         members = options.pop("members", None)
         context = (nullcontext({}) if self.mixer is None else
                    self.mixer.attempt(self.directory, self.attempt, track.frames - self.frame))
+        failure_from_play = None
         try:
             with context as mix_options:
                 if self.mixer is not None:
-                    options.update(mix_options, on_mix_applied=self.mix_applied,
-                                   on_mix_rejected=self.mix_rejected)
-                self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
-                          wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
-                          cancellation=control, on_started=self.started,
-                          expected_source_sha256=track.source_sha256 or None, **options)
+                    options.update(mix_options, on_mix_applied=control.observe(self.mix_applied),
+                                   on_mix_rejected=control.observe(self.mix_rejected))
+                try:
+                    self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
+                              wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
+                              cancellation=control, on_started=control.observe(self.started),
+                              expected_source_sha256=track.source_sha256 or None, **options)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # Preserve the exact origin and let context cleanup finish
+                    # before deciding whether command handling can continue.
+                    failure_from_play = error
         except PlaybackCancelled as error:
             report = getattr(error, "report", None)
             self.reject_unapplied_mix(stop_confirmed=isinstance(report, dict)
                                      and report.get("stop_confirmed") is True)
             self.stopped_attempt(error)
             return
+        if failure_from_play is not None:
+            if self.recover_attempt(failure_from_play, control):
+                return
+            raise failure_from_play
         self.reject_unapplied_mix(stop_confirmed=True)
         if self.state != "playing" or self.start_command is not None:
             raise SessionError("missing_start_observation")

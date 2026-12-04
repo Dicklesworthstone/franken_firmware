@@ -493,6 +493,14 @@ common position; otherwise it stays paused for an explicit seek. Master settings
 and per-room gain/mute/routing survive by stable room ID. The transition includes
 rebuffering and uses a fresh shared timeline.
 
+An ordinary playback failure with independently confirmed STOP and completed
+cleanup leaves the session paused and available for commands, retaining its
+queue, group and observed room settings. It reports `playback_failed`; retrying
+requires a new explicit command and an exact cursor, or an explicit seek when
+the cursor is unknown. Unconfirmed stops and controller or snapshot failures
+remain terminal. A recovered failure keeps the eventual process exit nonzero,
+so a later successful attempt cannot hide it.
+
 This controller operates the existing localhost software playback/capture
 path. Native provider sessions, physical speaker output and continuous
 arbitrary-length playback remain separate work.

@@ -421,8 +421,16 @@ class Children:
             })
         return {"artifact_dir": str(self.artifacts.resolve()), "children": observations}
 
-    def __exit__(self, exc_type, *_):
+    def __exit__(self, exc_type, exc_value, _traceback):
         errors = []
+
+        def remember_error(detail):
+            errors.append(detail)
+            # The primary exception must retain cleanup provenance even if
+            # writing diagnostics fails. A file is not the sole authority for
+            # deciding whether another playback attempt may start.
+            if exc_value is not None:
+                exc_value.cleanup_failed = True
 
         def retire_owned(child):
             process = child["process"]
@@ -464,7 +472,7 @@ class Children:
                     # Signal before wait/reap: no recycled PGID can be targeted.
                     retire_owned(child)
                 except (OSError, subprocess.TimeoutExpired) as error:
-                    errors.append(f"{child['name']} group retirement: {error}")
+                    remember_error(f"{child['name']} group retirement: {error}")
                     # The unreaped leader is still our child, never a recycled PID.
                     try:
                         os.kill(process.pid, signal.SIGKILL)
@@ -472,11 +480,11 @@ class Children:
                     except ProcessLookupError:
                         pass
                     except OSError as fallback:
-                        errors.append(f"{child['name']} child fallback: {fallback}")
+                        remember_error(f"{child['name']} child fallback: {fallback}")
                 try:
                     process.wait(timeout=2)
                 except (subprocess.TimeoutExpired, OSError) as error:
-                    errors.append(f"{child['name']} wait: {error}")
+                    remember_error(f"{child['name']} wait: {error}")
                 try:
                     for label in ("stdout", "stderr"):
                         stream = getattr(process, label)
@@ -497,22 +505,27 @@ class Children:
                     (self.artifacts / f"{child['name']}.stdout.txt").write_bytes(child["raw_stdout"])
                     (self.artifacts / f"{child['name']}.stderr.txt").write_bytes(child["stderr"])
                 except OSError as error:
-                    errors.append(f"{child['name']} diagnostics: {error}")
+                    remember_error(f"{child['name']} diagnostics: {error}")
                 finally:
                     for stream in (process.stdin, process.stdout, process.stderr):
                         try:
                             stream.close()
                         except OSError as error:
-                            errors.append(f"{child['name']} close: {error}")
+                            remember_error(f"{child['name']} close: {error}")
         finally:
-            self.selector.close()
+            try:
+                self.selector.close()
+            except OSError as error:
+                remember_error(f"selector close: {error}")
         if errors:
+            failure = exc_value if exc_value is not None else OracleError("; ".join(errors))
+            failure.cleanup_failed = True
             try:
                 (self.artifacts / "cleanup-errors.json").write_text(json.dumps(errors) + "\n")
             except OSError:
                 pass  # The following exception still makes success impossible.
             if exc_type is None:
-                raise OracleError("; ".join(errors))
+                raise failure
 
 
 def provision(children: Children, binary: Path, directory: Path, track: dict,
