@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/playback"))
 import playlist
 import session_imports
+import decoder
 from decoder import DecoderError
 from session_imports import LocalSourceImporter, SourceImportError, validate_import
 from wave_source import read_wave
@@ -348,6 +349,49 @@ class SourceImportTests(unittest.TestCase):
         with self.assertRaisesRegex(SourceImportError, "source_import_cleanup_failed"):
             importer.prepare(self.command(), self.profiles)
         self.assertEqual(importer.attempts, 1)
+
+    def test_real_decoder_read_fault_and_failed_cleanup_poison_every_error_translation(self):
+        executable = self.directory / "sleeping-decoder"
+        executable.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+        executable.chmod(0o700)
+        original_close = decoder.DecodedSource.close
+        failures = (OSError(str(self.source)), ValueError(str(self.source)),
+                    TypeError(str(self.source)), SourceImportError("source_read_failed"))
+        for index, failure in enumerate(failures):
+            with self.subTest(kind=type(failure).__name__):
+                output = self.directory / f"read-fault-{index}"
+                output.mkdir(mode=0o700)
+                importer = LocalSourceImporter(output, decoder_binary=executable)
+                owned = []
+
+                def failed_cleanup(source):
+                    owned.append(source)
+                    raise OSError("injected owned-group cleanup failure")
+
+                try:
+                    with mock.patch.object(decoder._CountedOutput, "read1", side_effect=failure), \
+                            mock.patch.object(decoder.DecodedSource, "close", failed_cleanup):
+                        with self.assertRaises(SourceImportError) as caught:
+                            importer.prepare(self.command(decode=True), self.profiles)
+                finally:
+                    # The injected failure deliberately leaves a real owned
+                    # child. Retire it independently after observing the error.
+                    for source in owned:
+                        original_close(source)
+                self.assertEqual(len(owned), 1)
+                self.assertTrue(failure.cleanup_failed)
+                self.assertTrue(caught.exception.cleanup_failed)
+                self.assertTrue(importer._cleanup_failed)
+                self.assertNotIn(str(self.source), str(caught.exception))
+                if isinstance(failure, SourceImportError):
+                    self.assertIs(caught.exception, failure)
+                else:
+                    self.assertEqual(caught.exception.code, "preparation_io_failed")
+                with self.assertRaisesRegex(SourceImportError, "source_import_cleanup_failed"):
+                    importer.prepare(self.command(), self.profiles)
+                self.assertEqual(importer.attempts, 1)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(owned[0]._process.pid, os.WNOHANG)
 
     @unittest.skipUnless(FFMPEG, "requires optional FFmpeg for canonical import")
     def test_real_flac_is_exact_canonical_pcm_and_consumes_separate_budgets(self):

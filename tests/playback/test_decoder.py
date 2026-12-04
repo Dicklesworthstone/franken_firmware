@@ -86,6 +86,97 @@ class DecoderTests(unittest.TestCase):
             source.close()
         self.assertTrue(source.pipe.closed)
 
+    def test_failed_child_initialization_preserves_error_and_unconfirmed_cleanup(self):
+        executable = self.producer("time.sleep(30)\n")
+        original_close = DecodedSource.close
+        for failure in (OSError(str(self.source)), DecoderError("decoder_setup_failed")):
+            with self.subTest(kind=type(failure).__name__):
+                owned = []
+
+                def failed_cleanup(source):
+                    owned.append(source)
+                    raise OSError("injected cleanup failure after child startup")
+
+                try:
+                    with mock.patch.object(decoder.os, "set_blocking", side_effect=failure), \
+                            mock.patch.object(DecodedSource, "close", failed_cleanup):
+                        with self.assertRaises(DecoderError) as caught:
+                            DecodedSource(self.source, frames=1, executable=executable)
+                finally:
+                    for source in owned:
+                        original_close(source)
+                self.assertEqual(len(owned), 1)
+                self.assertTrue(caught.exception.cleanup_failed)
+                self.assertNotIn(str(self.source), str(caught.exception))
+                if isinstance(failure, DecoderError):
+                    self.assertIs(caught.exception, failure)
+                else:
+                    self.assertEqual(caught.exception.code, "source_or_decoder_unavailable")
+                self.assertTrue(owned[0]._process.stdout.closed)
+                self.assertTrue(owned[0]._process.stderr.closed)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(owned[0]._process.pid, os.WNOHANG)
+
+    def test_initialization_checkpoint_cancellation_preserves_type_when_cleanup_fails(self):
+        from cancellation import PlaybackCancelled
+        import signal
+
+        executable = self.producer("time.sleep(30)\n")
+        request = PlaybackCancelled(signal.SIGTERM)
+        original_close = DecodedSource.close
+        owned = []
+        returned = None
+
+        def cancel():
+            raise request
+
+        def failed_cleanup(source):
+            owned.append(source)
+            raise OSError("injected cleanup failure after cancelled initialization")
+
+        try:
+            with mock.patch.object(DecodedSource, "close", failed_cleanup):
+                with self.assertRaises(PlaybackCancelled) as caught:
+                    returned = DecodedSource(self.source, frames=1, executable=executable, checkpoint=cancel)
+        finally:
+            for source in owned:
+                original_close(source)
+            if returned is not None:
+                original_close(returned)
+        self.assertIs(caught.exception, request)
+        self.assertTrue(request.cleanup_failed)
+        self.assertEqual(len(owned), 1)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(owned[0]._process.pid, os.WNOHANG)
+
+    def test_initialization_checkpoint_cancellation_normally_reaps_the_owned_child(self):
+        from cancellation import PlaybackCancelled
+        import signal
+
+        executable = self.producer("time.sleep(30)\n")
+        request = PlaybackCancelled(signal.SIGINT)
+        original_spawn = decoder.subprocess.Popen
+        owned = []
+
+        def spawn(*args, **kwargs):
+            process = original_spawn(*args, **kwargs)
+            owned.append(process)
+            return process
+
+        def cancel():
+            raise request
+
+        with mock.patch.object(decoder.subprocess, "Popen", side_effect=spawn):
+            with self.assertRaises(PlaybackCancelled) as caught:
+                DecodedSource(self.source, frames=1, executable=executable, checkpoint=cancel)
+        self.assertIs(caught.exception, request)
+        self.assertFalse(getattr(request, "cleanup_failed", False))
+        self.assertEqual(len(owned), 1)
+        self.assertTrue(owned[0].stdout.closed)
+        self.assertTrue(owned[0].stderr.closed)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(owned[0].pid, os.WNOHANG)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires the optional FFmpeg host decoder")
     def test_real_wav_excerpt_preserves_every_sample_and_source_fd_origin(self):
         with DecodedSource(self.source, start_frame=17, frames=4097) as source:

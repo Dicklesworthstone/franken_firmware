@@ -156,13 +156,24 @@ class DecodedSource:
             os.set_blocking(self._process.stdout.fileno(), False)
             os.set_blocking(self._process.stderr.fileno(), False)
             self.pipe = _CountedOutput(self, self._process.stdout)
-        except DecoderError:
-            self.close()
-            raise
-        except (OSError, ValueError, TypeError):
-            self.close()
-            # FFmpeg diagnostics and local paths never become public result text.
-            raise DecoderError("source_or_decoder_unavailable") from None
+            if self._checkpoint is not None:
+                self._checkpoint()
+        except BaseException as error:
+            # Initialization owns a child as soon as Popen returns, before the
+            # context manager can run __exit__. Preserve cancellation and the
+            # original decoder fault even if retiring that child also fails.
+            failure = error
+            if isinstance(error, (OSError, ValueError, TypeError)) and not isinstance(error, DecoderError):
+                # Local paths and setup diagnostics never become public text.
+                failure = DecoderError("source_or_decoder_unavailable")
+                failure.cleanup_failed = bool(getattr(error, "cleanup_failed", False))
+            try:
+                self.close()
+            except BaseException:
+                failure.cleanup_failed = True
+            if failure is error:
+                raise
+            raise failure from None
 
     def __enter__(self):
         self._check_open()

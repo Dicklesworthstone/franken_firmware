@@ -208,20 +208,24 @@ class LocalSourceImporter:
                         os.close(descriptor)
                     playlist._remaining(deadline, 0)
                 return prepared
-        except SourceImportError:
+        except SourceImportError as error:
+            self._cleanup_failed |= bool(getattr(error, "cleanup_failed", False))
             raise
         except (playlist.PlaylistError, session_sources.SessionSourceError) as error:
             failure = SourceImportError(error.code)
             failure.cleanup_failed = (getattr(error, "cleanup_failed", False)
                                       or error.code in {"cleanup_failed", "process_ownership_lost"})
-            self._cleanup_failed = failure.cleanup_failed
+            self._cleanup_failed |= failure.cleanup_failed
             raise failure from None
-        except (OSError, ValueError, TypeError):
-            raise SourceImportError("preparation_io_failed") from None
+        except (OSError, ValueError, TypeError) as error:
+            failure = SourceImportError("preparation_io_failed")
+            failure.cleanup_failed = bool(getattr(error, "cleanup_failed", False))
+            self._cleanup_failed |= failure.cleanup_failed
+            raise failure from None
         except BaseException as error:
             # Cancellation keeps its type so the owner can finish stopping.
             # It can also carry evidence that decoder retirement failed.
-            self._cleanup_failed = bool(getattr(error, "cleanup_failed", False))
+            self._cleanup_failed |= bool(getattr(error, "cleanup_failed", False))
             raise
         finally:
             self._preparing = False
