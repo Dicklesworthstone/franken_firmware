@@ -1,0 +1,209 @@
+"""Bounded edits of a session's already admitted source inventory.
+
+Entry identity is independent of both source identity and queue position. A
+source may appear several times, but removed entry IDs are never reused. The
+session owner prepares an immutable edit before it requests an output stop and
+commits it only after that stop is confirmed. This model performs no file I/O,
+starts no receivers and never infers an audio cursor.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+MAX_ENTRIES = 32
+MAX_TRACKS = 32
+MAX_ENTRY_ID = (1 << 53) - 1
+MAX_REVISION = (1 << 53) - 1
+MAX_SEQUENCE = (1 << 53) - 1
+
+
+class QueueError(ValueError):
+    """A bounded command or transaction failure without source pathnames."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"session queue: {code}")
+
+
+@dataclass(frozen=True, slots=True)
+class QueueEntry:
+    entry: int
+    track: int
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePlan:
+    """One proposed edit, bound to an exact owner and its prior queue state."""
+
+    _owner: object = field(repr=False)
+    _command: tuple[tuple[str, str | int], ...] = field(repr=False)
+    _before_entries: tuple[QueueEntry, ...] = field(repr=False)
+    _before_next_id: int = field(repr=False)
+    base_revision: int
+    before_id: int
+    after_id: int
+    entry: int
+    target_track: int
+    entries: tuple[QueueEntry, ...]
+    next_id: int
+    changed: bool
+
+    @property
+    def changes_current(self):
+        return self.before_id != self.after_id
+
+    @property
+    def target_entry(self):
+        return self.after_id
+
+    @property
+    def details(self):
+        # Return a fresh projection: a caller cannot mutate the transaction by
+        # retaining or annotating a command receipt.
+        return {"queue_revision": self.base_revision + int(self.changed),
+                "affected_entry": self.entry, "target_entry": self.after_id,
+                "target_track": self.target_track, "queue_changed": self.changed}
+
+
+class PlaybackQueue:
+    """A fixed-capacity queue referencing a separately frozen source inventory."""
+
+    def __init__(self, track_count):
+        if type(track_count) is not int or not 1 <= track_count <= MAX_TRACKS:
+            raise QueueError("invalid_track_count")
+        self._track_count = track_count
+        self._entries = tuple(QueueEntry(index + 1, index) for index in range(track_count))
+        self._current_id = 1
+        self._next_id = track_count + 1
+        self._revision = 0
+        self._owner = object()
+
+    @property
+    def current_id(self):
+        return self._current_id
+
+    @property
+    def current_index(self):
+        return next(index for index, entry in enumerate(self._entries)
+                    if entry.entry == self._current_id)
+
+    @property
+    def current_track(self):
+        return self._entries[self.current_index].track
+
+    @property
+    def revision(self):
+        return self._revision
+
+    def metadata(self):
+        return {"revision": self._revision, "current_entry": self._current_id,
+                "entries": [{"entry": entry.entry, "track": entry.track}
+                            for entry in self._entries]}
+
+    def neighbor(self, direction):
+        if type(direction) is not str or direction not in {"next", "previous"}:
+            raise QueueError("invalid_queue_direction")
+        index = self.current_index + (1 if direction == "next" else -1)
+        if not 0 <= index < len(self._entries):
+            raise QueueError("no_next_track" if direction == "next" else "no_previous_track")
+        return self._entries[index].entry
+
+    def _find(self, entry_id):
+        if type(entry_id) is not int or not 1 <= entry_id <= MAX_ENTRY_ID:
+            raise QueueError("invalid_queue_entry")
+        for index, entry in enumerate(self._entries):
+            if entry.entry == entry_id:
+                return index
+        raise QueueError("unknown_queue_entry")
+
+    def prepare(self, command):
+        """Validate an edit and return its effect without changing any state.
+
+        enqueue references a zero-based admitted source index; all other entry
+        references are stable, one-based IDs. Omitted after/before means append.
+        An optional seq is validated but belongs to the session's result cache,
+        not this model. Queue inspection is handled by metadata().
+        """
+        if type(command) is not dict or type(command.get("command")) is not str:
+            raise QueueError("invalid_queue_command")
+        kind = command["command"]
+        fields = {"enqueue": ({"command", "track"}, {"seq", "after"}),
+                  "remove": ({"command", "entry"}, {"seq"}),
+                  "move": ({"command", "entry"}, {"seq", "before"}),
+                  "select": ({"command", "entry"}, {"seq"})}
+        if kind not in fields:
+            raise QueueError("invalid_queue_command")
+        required, optional = fields[kind]
+        if (not required <= command.keys() or command.keys() - required - optional
+                or "seq" in command and (type(command["seq"]) is not int
+                                         or not 1 <= command["seq"] <= MAX_SEQUENCE)):
+            raise QueueError("invalid_queue_command")
+
+        entries = list(self._entries)
+        current, next_id = self._current_id, self._next_id
+        if kind == "enqueue":
+            track = command["track"]
+            if type(track) is not int or not 0 <= track < self._track_count:
+                raise QueueError("invalid_queue_track")
+            index = self._find(command["after"]) + 1 if "after" in command else len(entries)
+            if len(entries) >= MAX_ENTRIES:
+                raise QueueError("queue_full")
+            if next_id > MAX_ENTRY_ID:
+                raise QueueError("queue_entry_id_limit")
+            affected = next_id
+            entries.insert(index, QueueEntry(affected, track))
+            next_id += 1
+        else:
+            affected = command["entry"]
+            index = self._find(affected)
+            if kind == "select":
+                current = affected
+            elif kind == "remove":
+                if len(entries) == 1:
+                    raise QueueError("cannot_remove_last_entry")
+                entries.pop(index)
+                if current == affected:
+                    # The old next entry takes over, or the previous one when
+                    # removing the tail. A source restart is the owner's job.
+                    current = entries[min(index, len(entries) - 1)].entry
+            else:
+                before = command.get("before")
+                if "before" in command:
+                    self._find(before)
+                if before != affected:
+                    moving = entries.pop(index)
+                    target = (next(i for i, entry in enumerate(entries) if entry.entry == before)
+                              if "before" in command else len(entries))
+                    entries.insert(target, moving)
+
+        after = tuple(entries)
+        changed = after != self._entries or current != self._current_id
+        if changed and self._revision >= MAX_REVISION:
+            raise QueueError("queue_revision_limit")
+        return QueuePlan(
+            self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
+            self._entries, self._next_id, self._revision, self._current_id, current,
+            affected, next(entry.track for entry in after if entry.entry == current),
+            after, next_id, changed)
+
+    def commit(self, plan):
+        """Publish an exact prepared transaction, refusing stale or altered plans."""
+        if type(plan) is not QueuePlan or plan._owner is not self._owner:
+            raise QueueError("invalid_queue_plan")
+        if (plan.base_revision != self._revision or plan.before_id != self._current_id
+                or plan._before_entries != self._entries or plan._before_next_id != self._next_id):
+            raise QueueError("stale_queue_plan")
+        try:
+            expected = self.prepare(dict(plan._command))
+        except (QueueError, TypeError, ValueError):
+            raise QueueError("invalid_queue_plan") from None
+        if plan != expected:
+            raise QueueError("invalid_queue_plan")
+        # Use the independently reconstructed state, not arbitrary fields from
+        # a caller-created dataclass. All checks precede the first mutation.
+        self._entries = expected.entries
+        self._current_id = expected.after_id
+        self._next_id = expected.next_id
+        self._revision += int(expected.changed)
+        return self.metadata()

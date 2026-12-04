@@ -342,8 +342,9 @@ The assembled sample payload is bounded to 1,000,000 frames (4,000,000 bytes);
 assembly buffers and the host decoder add memory overhead. The existing
 per-receiver capture limit can impose a smaller total. This provides finite
 host-assisted track transitions. For interactive pause, resume, seek and
-next/previous over WAV excerpts, use the session controller below. Queue edits
-and arbitrary-length continuous streaming still require the runtime control path.
+next/previous and editable queues over admitted excerpts, use the session
+controller below. Arbitrary-length continuous streaming still requires the
+runtime control path.
 
 For a caller-managed external decoder, pipe interleaved signed 16-bit little-endian PCM at
 48 kHz, stereo, directly into the coordinator. Declare the exact frame horizon.
@@ -475,7 +476,11 @@ position is unknown, the controller stays paused and requires an explicit
 seek. An unconfirmed stop ends the session without starting a replacement.
 
 Use `--playlist` with the existing excerpt manifest format for automatic queue
-advancement and `next`/`previous` commands. Each entry is a separate finite run
+advancement and `next`/`previous` commands. Inspect the queue, enqueue an admitted
+source again, reorder or remove entries, and select an entry by its stable ID.
+Edits away from the current entry leave its receivers and cursor running;
+replacing the current entry waits for every old receiver's confirmed stop.
+Each entry is a separate finite run
 with a rebuffer interval; use `group.py --playlist` for a single gapless program.
 Stable room catalogs and static gain/mute/routing plans are supported. Inputs
 are snapshotted before playback, and snapshot changes are checked before each

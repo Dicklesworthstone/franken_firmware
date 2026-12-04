@@ -31,6 +31,7 @@ from pcm import MAX_FRAMES
 from rooms import read_group
 from session_sources import SessionSourceError, prepare_tracks
 from session_mix import SessionMix, SessionMixError
+from session_queue import PlaybackQueue, QueueError
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -43,6 +44,15 @@ MAX_SEQUENCE = (1 << 53) - 1
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 EOF = object()
+QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
+COMMAND_FIELDS = {
+    "play": set(), "resume": set(), "pause": set(), "stop": set(),
+    "next": set(), "previous": set(), "status": set(), "queue": set(),
+    "seek": {"frame"}, "result": {"result_seq"},
+    "mix": {"ramp_frames", "master", "members"},
+    "enqueue": {"track", "after"}, "remove": {"entry"},
+    "move": {"entry", "before"}, "select": {"entry"},
+}
 
 
 class SessionError(ValueError):
@@ -326,14 +336,17 @@ class Session:
                  *, play=None):
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
+        self.queue = PlaybackQueue(len(self.tracks))
         self.snapshots = tuple(self.options.pop("_snapshots", ()))
         live_mix = self.options.pop("_live_mix", None)
         self.mixer = None if live_mix is None else SessionMix(**live_mix)
         self.commands, self.events, self.signals = commands, events, signals
         self.play = group.play if play is None else play
-        self.track, self.frame, self.state = 0, 0, "paused"
+        self.frame, self.state = 0, "paused"
         self.sequence = self.command_count = self.attempt = 0
         self.transition = self.start_command = None
+        self.pending_queue = None
+        self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
         self.attempt_start = 0
@@ -342,8 +355,14 @@ class Session:
     def emit(self, event, **details):
         self.events.emit({"event": event, **details})
 
+    @property
+    def track(self):
+        return self.queue.current_track
+
     def position(self):
         return {"state": self.state, "track": self.track,
+                "entry": self.queue.current_id, "queue_index": self.queue.current_index,
+                "queue_revision": self.queue.revision,
                 "frame": self.frame if self.state != "playing" else None,
                 "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
 
@@ -402,7 +421,8 @@ class Session:
         # bounded regardless of the number of times a client reconciles.
         fields = {"seq", "event", "state", "track", "frame", "resume_available",
                   "reason", "outcome", "stop_confirmed", "attempt",
-                  "effect", "applied_frame", "ramp_frames"}
+                  "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
+                  "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed"}
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -434,14 +454,12 @@ class Session:
         if self.command_count > MAX_COMMANDS:
             raise SessionError("command_limit")
         if (not isinstance(command, dict)
-                or set(command) - {"seq", "command", "frame", "result_seq", "ramp_frames", "master", "members"}
                 or type(command.get("seq")) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE
                 or not isinstance(command.get("command"), str)
-                or command.get("command") not in {"play", "resume", "pause", "seek", "next", "previous", "stop", "status", "result", "mix"}
+                or command["command"] not in COMMAND_FIELDS
+                or set(command) - {"seq", "command"} - COMMAND_FIELDS[command["command"]]
                 or (("frame" in command) != (command["command"] == "seek"))
-                or (("result_seq" in command) != (command["command"] == "result"))
-                or (command["command"] != "mix" and any(
-                    key in command for key in ("ramp_frames", "master", "members")))):
+                or (("result_seq" in command) != (command["command"] == "result"))):
             self.reject(command, "invalid_command", remember=False)
             return
         # Capture a requested result before this request enters the bounded
@@ -476,19 +494,26 @@ class Session:
         if kind in {"play", "resume"} and (active or self.frame is None):
             self.reject(command, "already_playing" if active else "resume_position_unknown")
             return
-        if kind == "next" and self.track + 1 >= len(self.tracks):
-            self.reject(command, "no_next_track")
-            return
-        if kind == "previous" and self.track == 0:
-            self.reject(command, "no_previous_track")
-            return
-        if active and self.start_command is not None and kind not in {"status", "result", "stop", "pause", "mix"}:
+        queue_plan = None
+        if kind in QUEUE_COMMANDS or kind in {"next", "previous"}:
+            try:
+                queue_plan = self.queue.prepare(
+                    {"command": "select", "entry": self.queue.neighbor(kind)}
+                    if kind in {"next", "previous"} else command)
+            except QueueError as error:
+                self.reject(command, error.code)
+                return
+        if (active and self.start_command is not None
+                and kind not in {"status", "queue", "result", "stop", "pause", "mix"}
+                and (queue_plan is None or queue_plan.changes_current)):
             self.reject(command, "start_pending")
             return
         self._response({"event": "accepted", "seq": command["seq"], "command": kind})
         if kind == "status":
             settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
             self.complete(command, attempt=self.attempt, **settings)
+        elif kind == "queue":
+            self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
         elif kind == "result":
             self.complete(command, result=requested)
         elif kind == "mix":
@@ -500,6 +525,18 @@ class Session:
             else:
                 self.mixer.update(mix_record)
                 self.complete(command, effect="stored_for_next_start")
+        elif queue_plan is not None:
+            if not queue_plan.changes_current:
+                self.queue.commit(queue_plan)
+                self.complete(command, **queue_plan.details)
+            else:
+                # A current-entry replacement is only published after every
+                # old receiver has independently acknowledged its stop.
+                self.pending_queue = queue_plan
+                if active:
+                    self.transition = command
+                else:
+                    self.apply(command, was_playing=False)
         elif active:
             self.transition = command
         else:
@@ -522,13 +559,21 @@ class Session:
 
     def apply(self, command, *, was_playing):
         kind = command["command"]
+        details = {}
         if kind in {"stop", "eof"}:
             self.finish(command, stop_confirmed=True)
             return
         if kind == "seek":
             self.frame = command["frame"]
-        elif kind in {"next", "previous"}:
-            self.track += 1 if kind == "next" else -1
+        elif kind in QUEUE_COMMANDS or kind in {"next", "previous"}:
+            plan, self.pending_queue = self.pending_queue, None
+            if plan is None:
+                raise SessionError("missing_queue_transition")
+            self.queue.commit(plan)
+            # Position reports the current revision when START is observed;
+            # harmless edits may be admitted while that observation is pending.
+            details = {key: value for key, value in plan.details.items()
+                       if key != "queue_revision"}
             self.frame = 0
         if kind == "pause":
             self.state, self.want_play = "paused", False
@@ -536,12 +581,13 @@ class Session:
         elif kind in {"play", "resume"} or was_playing:
             if self.frame == self.tracks[self.track].frames:
                 self.state, self.want_play = "ended", False
-                self.complete(command)
+                self.complete(command, **details)
             else:
                 self.want_play, self.start_command = True, command
+                self.start_details = details
         else:
             self.state = "paused"
-            self.complete(command)
+            self.complete(command, **details)
 
     def finish(self, command, *, stop_confirmed):
         self.state, self.done, self.want_play = "stopped", True, False
@@ -557,9 +603,11 @@ class Session:
         self.state = "playing"
         self.emit("started", seq=None if self.start_command is None else self.start_command["seq"],
                   attempt=self.attempt, track=self.track, source_frame=self.attempt_start,
+                  entry=self.queue.current_id, queue_revision=self.queue.revision,
                   **{key: detail[key] for key in ("stream_id", "epoch", "frames", "anchor_ns", "members")})
-        self.complete(self.start_command)
+        self.complete(self.start_command, **self.start_details)
         self.start_command = None
+        self.start_details = {}
 
     def stopped_attempt(self, error):
         report = getattr(error, "report", None)
@@ -575,8 +623,10 @@ class Session:
         self.frame = self.attempt_start + cursor if exact else None
         self.state = "paused"
         if self.start_command is not None:
-            self.complete(self.start_command, outcome="interrupted", stop_confirmed=True)
+            self.complete(self.start_command, outcome="interrupted", stop_confirmed=True,
+                          **self.start_details)
             self.start_command = None
+            self.start_details = {}
         command = self.transition
         self.transition = None
         if command is None:
@@ -633,12 +683,13 @@ class Session:
             raise SessionError("missing_start_observation")
         self.frame = track.frames
         self.state = "ended"
-        self.emit("track_completed", attempt=self.attempt, track=self.track, frame=self.frame)
-        if self.track + 1 < len(self.tracks):
-            self.track += 1
+        self.emit("track_completed", attempt=self.attempt, track=self.track, frame=self.frame,
+                  entry=self.queue.current_id, queue_revision=self.queue.revision)
+        if self.queue.current_index + 1 < len(self.queue.metadata()["entries"]):
+            self.queue.commit(self.queue.prepare({"command": "select", "entry": self.queue.neighbor("next")}))
             self.frame, self.want_play = 0, True
         else:
-            self.emit("queue_ended", track=self.track, frame=self.frame)
+            self.emit("queue_ended", **self.position())
 
     def run(self):
         self.emit("ready", tracks=len(self.tracks), **self.position())

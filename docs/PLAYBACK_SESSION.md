@@ -1,8 +1,8 @@
 # Control a local playback session
 
 `scripts/playback/session.py` keeps a bounded queue of local audio excerpts under
-one command owner. It supports play, pause, resume, absolute seek, next,
-previous and stop. Each run uses the existing localhost group transport and
+one command owner. It supports play, pause, resume, absolute seek, queue editing,
+entry selection, next, previous and stop. Each run uses the existing localhost group transport and
 receiver completion checks. A replacement run starts only after the old group
 has independently confirmed its stop.
 
@@ -74,6 +74,11 @@ not restore authority or command results across process restarts.
 | `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
+| `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
+| `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
+| `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
+| `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
+| `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
 | `status` | Return the state and selected track. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
 | `mix` with `ramp_frames` and `master` and/or `members` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
@@ -145,6 +150,47 @@ frame source cap and its selected receiver's capture limit. A prepared receiver'
 contain more than one receiver horizon because entries are separate runs.
 The controller permits at most 256 attempts and 1,024 command records; it does
 not provide arbitrary-length seamless streaming.
+
+### Edit the queue while the session runs
+
+The manifest is an immutable source inventory. Its `track` indexes begin at zero
+and continue to identify the same verified excerpt after any reorder or removal.
+The playback queue has separate stable `entry` IDs, initially 1 through the
+number of sources. Appending the same source twice creates two distinct entries.
+Removed IDs are never reused during the session.
+
+For a session prepared with at least two sources:
+
+```json
+{"seq":10,"command":"queue"}
+{"seq":11,"command":"enqueue","track":0}
+{"seq":12,"command":"move","entry":2,"before":1}
+{"seq":13,"command":"select","entry":2}
+{"seq":14,"command":"remove","entry":1}
+```
+
+Wait for each dependent command's completion. The `queue` response contains
+`queue.entries`, each with an `entry` ID and its admitted `track` index,
+`queue.current_entry`, and `queue.revision`. State responses include the selected
+`entry`, zero-based `queue_index`, and `queue_revision`. Edit results identify
+`affected_entry`, `target_entry`, `target_track`, and whether the queue changed.
+Revisions advance on actual edits and selection changes, including natural
+advancement; a no-op does not advance the revision.
+
+Enqueue, move, and removal of a noncurrent entry leave the current source,
+cursor and receivers untouched. Natural completion and `next`/`previous` follow
+the edited order. Selecting another entry or removing the current entry uses
+the same observed STOP fence as seek: no queue selection is committed and no
+successor starts if any old member's stop remains unconfirmed. A paused edit
+stays paused; an active replacement starts from the new excerpt's first frame
+only after the old group has stopped. An invalid edit leaves playback unchanged.
+
+The mutable queue holds at most 32 entries and always retains at least one.
+Enqueue references only the sources admitted at startup; it does not read a new
+path, run a decoder, or increase snapshot storage during playback. The original
+source remains available for later enqueue even after all of its queue entries
+are removed. Identical sequence retries replay the retained result, including
+the assigned entry ID, without inserting, moving or removing anything twice.
 
 ## Decode local FLAC, MP3, Ogg or WAV sources
 

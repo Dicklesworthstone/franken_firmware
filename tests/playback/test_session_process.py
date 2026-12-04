@@ -327,21 +327,36 @@ class SessionProcessTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid.read_text()), 0)
 
-    def test_natural_queue_advance_preserves_exact_excerpts_and_rejects_replayed_command(self):
+    def test_natural_queue_advance_preserves_exact_excerpts_and_reconciles_retries(self):
         queue = self.root / "playlist.json"
         queue.write_text(json.dumps({"schema": "ffw.playlist.v1", "tracks": [
             {"path": "source.wav", "start_frame": 31, "frames": 257},
             {"path": "source.wav", "start_frame": 999, "frames": 513}]}))
         self.start(fault="no-hold", playlist=queue)
         self.send(1, "play")
-        self.wait_event("completed", seq=1)
-        self.send(1, "next")
-        self.assertEqual(self.wait_event("rejected", seq=1)["reason"], "stale_sequence")
+        played = self.wait_event("completed", seq=1)
         self.wait_event("queue_ended")
         self.assert_capture(1, self.pcm[31 * 4:(31 + 257) * 4])
         self.assert_capture(2, self.pcm[999 * 4:(999 + 513) * 4])
         self.assertEqual(len([row for row in self.events if row["event"] == "track_completed"]), 2)
-        self.stop(2)
+        # Cached identical requests replay their original terminal result. A
+        # different command cannot reuse that identity, even after the queue
+        # has ended, and a conflict must not overwrite the saved result.
+        self.send(1, "play")
+        self.assertEqual(self.wait_event("completed", seq=1), {**played, "replayed": True})
+        self.send(1, "next")
+        self.assertEqual(self.wait_event("rejected", seq=1)["reason"], "sequence_conflict")
+        self.send(2, "status")
+        position = self.wait_event("completed", seq=2)
+        self.assertEqual((position["state"], position["track"], position["frame"], position["attempt"]),
+                         ("ended", 1, 513, 2))
+        self.send(3, "result", result_seq=1)
+        saved = self.wait_event("completed", seq=3)["result"]
+        self.assertEqual((saved["command"], saved["event"], saved["seq"]), ("play", "completed", 1))
+        self.assertEqual(len([row for row in self.events if row["event"] == "started"]), 2)
+        self.assertEqual(sorted(path.name for path in self.run.glob("attempt-*")),
+                         ["attempt-0001", "attempt-0002"])
+        self.stop(4)
 
 
 if __name__ == "__session_peer__":
