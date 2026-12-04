@@ -1,0 +1,191 @@
+# Attach to a local playback session
+
+`scripts/playback/session_server.py` exposes the existing playback owner through
+a private Unix socket. It lets applications attach, issue commands, disconnect,
+and return to the same session without tying audio lifetime to one stdin pipe.
+The service reuses source admission, queue edits, group switching, mix controls,
+receiver stop evidence and failure recovery from the
+[session controller](PLAYBACK_SESSION.md).
+
+This is a host service over finite, admitted audio excerpts. It does not supply
+native Spotify/AirPlay/tailnet services, a native fsonos endpoint, continuous
+arbitrary-length streaming, seamless group joins, or physical audio output.
+
+## Start the owner
+
+Use the same built receiver and source options as `session.py`:
+
+```bash
+python3 scripts/playback/session_server.py \
+  --binary target/debug/franken-speaker \
+  --input program.wav --frames 192000 --members 2 \
+  --output-dir build/attachable-session-001
+```
+
+`--playlist`, `--decode`, `--decoder-binary`, `--room-catalog`, `--group`,
+`--profiles`, and `--mix` retain the existing admission rules. Sources and
+configuration are frozen before the listener is exposed. The service starts
+paused. It prints one startup JSON record with `event: "service_ready"`, its
+`socket` path and a newly generated `session` instance ID. Subsequent playback
+events travel over the control socket.
+
+The default endpoint is `OUTPUT_DIR/control.sock`. An explicit `--socket` must
+also name a new socket in a private directory owned by the current user. The
+listener is owner-only. Existing paths are refused and never unlinked or reused.
+Use a fresh output directory and endpoint for each owner invocation; the socket
+pathname can remain after shutdown, but it grants no continuing session authority.
+
+Clients disconnecting, closing their output pipes, or failing to read events do
+not request STOP. A terminal `stop` command, SIGINT, or SIGTERM invokes the same
+observed group cleanup as the stdin controller. The service gives healthy
+clients a bounded final delivery interval before closing its sockets. A client
+that did not receive the terminal result must retain an unknown outcome.
+
+## The control protocol
+
+Each request is one UTF-8 JSON object followed by a newline. Requests carry a
+positive integer `id` for matching their response. IDs are connection-local and
+are distinct from the playback command's global `seq`. Responses use
+`schema: "ffw.session-control.v1"`, the current `session` ID, the matching `id`,
+and an `event` discriminator. Unsolicited session events have an event cursor
+instead of a request ID.
+
+Begin each connection with:
+
+```json
+{"op":"hello","id":1}
+```
+
+The `hello` response gives `session`, `next_seq`, the latest event `cursor`, and
+`oldest_cursor`. Every subsequent request must include that exact session ID.
+A stale instance is refused before any command reaches the playback owner.
+This identity is a restart fence, not a replacement for the private socket's
+filesystem access policy.
+
+IDs, command sequences and cursors stay within JSON's safe integer range.
+`next_seq: null` means no new sequence is available; inspection and deliberate
+retries of an existing sequence remain possible.
+
+| Operation | Additional request fields | Response and effect |
+| --- | --- | --- |
+| `state` | none | `state` contains a read-only owner snapshot, plus a paired event cursor and next sequence. It includes queue, selected group, mix, failure diagnostics and observed position. |
+| `claim` | none | `claimed` grants the connection a writer `lease` and reports `lease_seconds`, `next_seq` and current cursor; an existing writer produces `writer_busy`. |
+| `heartbeat` | `lease` | `renewed` extends the current connection's writer lease. |
+| `release` | `lease` | `released` relinquishes that connection's writer authority. |
+| `command` | `lease`, `command` | `queued` with `seq` confirms bounded transport admission. The inner object is an existing session command, including its global `seq`. |
+| `result` | `seq` | `result` returns the retained command receipt, or reports `result_unavailable`. It never repeats the command. |
+| `subscribe` | `after` | `subscribed`, followed by retained and new session events after that cursor. An expired history position produces `event_history_unavailable`. |
+
+Malformed records, duplicate fields, unsupported fields, invalid numeric types,
+nonfinite JSON values and excessive nesting are refused. Input records are
+bounded to 4 KiB and 16 nesting levels. Transport errors use `event: "error"`
+with a bounded `reason`. Oversized or persistently slow connections can be
+closed without affecting the playback owner.
+
+### One writer, multiple observers
+
+The service admits at most eight connections and one current writer. A writer
+lease is bound to both its connection and its generation. A token from another
+connection, a released lease, or an expired lease cannot admit a new command.
+The default lease is ten seconds; `--lease-seconds` admits values from 1 through
+60. Renew before expiry when retaining control across several commands.
+
+Once a command is queued under a valid lease, it belongs to the owner. Closing
+the client or letting its lease expire does not withdraw that already admitted
+intent. A new writer receives a sequence above all queued commands as well as
+the owner's processed high-water mark. Work remains ordered through one bounded
+FIFO and the existing session command ledger.
+
+`state`, `result`, subscriptions, handshakes, and lease maintenance do not consume
+the playback command budget. Monitoring a paused session does not eventually
+exhaust its 1,024-command allowance. Active position remains `frame: null` until
+receiver evidence qualifies a common cursor; the service never estimates it
+from elapsed time.
+
+### Submission and completion are different observations
+
+A `queued` reply only says that the service owns the request. It does not prove
+that the session accepted the operation, that receivers acknowledged START, or
+that STOP completed. Follow the inner session receipt:
+
+```json
+{
+  "schema":"ffw.session-control.v1",
+  "event":"session_event",
+  "session":"the-current-instance-id",
+  "cursor":7,
+  "record":{"schema":"ffw.playback-session.v1","event":"completed","seq":3,"command":"pause","stop_confirmed":true}
+}
+```
+
+The inner receipt retains the original `ffw.playback-session.v1` semantics.
+`accepted` can still be pending; `completed` or `rejected` terminates that
+command. A completed `play` confirms START admission, not the end of the track.
+Playback failures, unknown resume positions and unconfirmed stops keep their
+existing distinctions.
+
+A terminal STOP ends the owner; queued commands behind it are not executed.
+Their transport receipt alone cannot establish a successful outcome.
+
+Record the instance ID and global sequence before sending a mutation. If the
+connection breaks after a possible write, the operation may already have taken
+effect. Reconnect to the same instance and query `result` with the original
+sequence. An identical deliberate retry remains subject to the owner's existing
+deduplication; changing the command under a retained sequence yields
+`sequence_conflict`. Evicted results remain unavailable and old sequences cannot
+execute again. Never turn an unavailable result into an automatic new command.
+
+### Event replay and reconnection
+
+Each emitted session event has an increasing cursor. Subscribing with `after`
+replays retained events in order, then follows live observations. Retention and
+per-client output are bounded. If an observer falls behind the retained history,
+the service reports the gap or closes that connection; it does not fabricate
+missing events or stall audio while waiting for the reader.
+
+After a history gap, read `state` and use the cursor paired with that snapshot
+for a new subscription. Separately reconcile any outstanding mutation through
+`result`. A current state alone does not establish which earlier request caused
+it. A new owner instance requires a fresh connection decision; old command or
+event coordinates do not cross that boundary.
+
+## Minimal independent client
+
+The following standard-library example submits one play request and prints its
+transport receipt. It does not subscribe, so every line read is a direct reply:
+
+```python
+import itertools
+import json
+import socket
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    connection.settimeout(5)
+    connection.connect("build/attachable-session-001/control.sock")
+    reader = connection.makefile("rb")
+    identifiers = itertools.count(1)
+
+    def request(op, **fields):
+        identifier = next(identifiers)
+        connection.sendall((json.dumps({"op": op, "id": identifier, **fields}) + "\n").encode())
+        reply = json.loads(reader.readline())
+        assert reply["id"] == identifier
+        if reply["event"] == "error":
+            raise RuntimeError(reply["reason"])
+        return reply
+
+    instance = request("hello")["session"]
+    writer = request("claim", session=instance)
+    sequence = writer["next_seq"]
+    if sequence is None:
+        raise RuntimeError("session command sequence exhausted")
+    print(request("command", session=instance, lease=writer["lease"],
+                  command={"seq": sequence, "command": "play"}))
+    reader.close()
+```
+
+Closing this client does not stop the accepted playback request. Query the saved
+instance and sequence, or subscribe to events, to establish its terminal result.
+The initial source and receiver horizons, queue capacity, command/attempt
+limits, snapshot budgets and rebuffering behavior remain those documented in
+the session guide.

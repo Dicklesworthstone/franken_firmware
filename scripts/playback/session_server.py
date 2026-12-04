@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Run an attachable local playback owner behind a private Unix socket.
+
+Clients can disconnect without ending playback. The existing Session remains
+the sole owner of source admission, queue/group transitions, mixing, receiver
+stops and recoverable failures. This is a finite host playback service.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import session
+from cancellation import Cancellation, PlaybackCancelled
+from session_socket import SCHEMA, SocketControl, SocketControlError
+
+
+def main(argv=None):
+    parser = session.argument_parser(description=__doc__)
+    parser.add_argument("--socket", type=Path,
+                        help="new socket in a private directory (default: OUTPUT_DIR/control.sock)")
+    parser.add_argument("--lease-seconds", type=float, default=10.0,
+                        help="writer lease between heartbeats, from 1 to 60 seconds (default: 10)")
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.lease_seconds) or not 1 <= args.lease_seconds <= 60:
+        parser.error("--lease-seconds must be between 1 and 60")
+
+    control = owner = None
+    result = 1
+    try:
+        with Cancellation() as signals:
+            tracks, options = session.prepare_arguments(args, checkpoint=signals.check)
+            socket_path = (args.socket or args.output_dir / "control.sock").absolute()
+            # Constructor callbacks are inert until service() runs. Bind exactly
+            # one owner before exposing its first state or taking any command.
+            control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
+                                    result=lambda sequence: owner._result(sequence),
+                                    lease_seconds=args.lease_seconds)
+            owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
+                                    tracks, options, control, control, signals)
+            print(json.dumps({"schema": SCHEMA, "event": "service_ready",
+                              "session": control.incarnation, "socket": str(socket_path)},
+                             sort_keys=True, separators=(",", ":")), flush=True)
+            result = owner.run()
+            # Socket delivery is not receiver STOP proof. Preserve the owner's
+            # outcome, but give healthy clients a bounded chance to observe it.
+            signals.suspend()
+            control.drain(timeout=1.0)
+    except PlaybackCancelled as error:
+        result = 128 + error.signum
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result = 1
+        code = (error.code if isinstance(error, (session.SessionError, SocketControlError))
+                else "input_or_control_failed")
+        print(f"session service failed: {code}", file=sys.stderr)
+    finally:
+        if control is not None:
+            try:
+                control.close()
+            except (OSError, ValueError):
+                print("session service failed: control_cleanup_failed", file=sys.stderr)
+                result = 1
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())

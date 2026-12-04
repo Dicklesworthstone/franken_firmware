@@ -505,6 +505,28 @@ This controller operates the existing localhost software playback/capture
 path. Native provider sessions, physical speaker output and continuous
 arbitrary-length playback remain separate work.
 
+### Attach independent clients to a playback session
+
+The [local playback service](docs/PLAYBACK_SERVICE.md) keeps the same session
+owner alive behind a private Unix socket. A controlling application can connect,
+play, disconnect, reconnect and reconcile its command result without ending the
+audio session. Queue edits, group changes, mix controls and failure recovery use
+the same receiver observations as the stdin controller.
+
+```bash
+python3 scripts/playback/session_server.py --binary target/debug/franken-speaker \
+  --input program.wav --frames 192000 --members 2 \
+  --output-dir build/attachable-session-001
+```
+
+The service starts paused and prints its socket path and new instance ID.
+Filesystem permissions restrict access to the local owner. One renewable writer
+lease controls command submission; read-only observers can inspect state and
+retained results without consuming the session's command budget. A disconnected
+or slow client does not stop playback. Explicit `stop`, SIGINT or SIGTERM still
+uses the observed receiver shutdown. See the guide for the JSON protocol,
+reconnection rules and finite-session bounds.
+
 ## Finite-source host process path
 
 The normal `franken-speaker` executable includes opt-in

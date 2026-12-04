@@ -392,6 +392,22 @@ class Session:
                 "frame": self.frame if self.state != "playing" else None,
                 "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
 
+    def snapshot(self):
+        """Inspect the owner at a control checkpoint without consuming a command.
+
+        Transport adapters call this on the session's own thread. The result
+        contains no source paths, authority secrets or mutable internal state.
+        Playing positions remain unknown until receiver evidence qualifies one.
+        """
+        settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
+        if self.groups is not None:
+            settings["group"] = self.groups.metadata()
+        return {**self.position(), "attempt": self.attempt, "sequence": self.sequence,
+                "sources": len(self.tracks), "queue": self.queue.metadata(),
+                "failure_count": self.failure_count,
+                "last_failure": None if self.last_failure is None else dict(self.last_failure),
+                "done": self.done, "exit_code": self.exit_code, **settings}
+
     def _response(self, record, *, remember=True):
         sequence = record.get("seq")
         if remember and type(sequence) is int and sequence in self.results:
@@ -851,8 +867,9 @@ class Session:
         return self.exit_code
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def argument_parser(*, description=__doc__):
+    """Share source admission arguments between stdin and attachable sessions."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--binary", required=True, type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
@@ -868,31 +885,41 @@ def main(argv=None):
     parser.add_argument("--room-catalog", type=Path)
     parser.add_argument("--group")
     parser.add_argument("--mix", type=Path, help="static group and room gains/mutes/routing; no scheduled events")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def prepare_arguments(args, *, checkpoint=None):
+    """Admit and freeze the same source inventory for every session transport."""
+    if checkpoint is not None:
+        checkpoint()
+    if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
+        raise SessionError("binary_unavailable")
+    if args.decoder_binary is not None and not args.decode:
+        raise SessionError("explicit_decode_required")
+    if args.playlist is not None:
+        if args.frames is not None or args.start_frame != 0:
+            raise SessionError("queue_has_own_ranges")
+        tracks = read_queue(args.playlist)
+    elif args.decode:
+        if args.frames is None:
+            raise SessionError("decoded_frame_horizon_required")
+        tracks = (Track(args.input, args.start_frame, args.frames),)
+    else:
+        clip = read_wave(args.input, start_frame=args.start_frame, frame_count=args.frames)
+        tracks = (Track(args.input, args.start_frame, clip.frames),)
+    profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
+    return prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
+                   room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
+                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary)
+
+
+def main(argv=None):
+    args = argument_parser().parse_args(argv)
     commands = events = None
     result = 1
     try:
-        if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
-            raise SessionError("binary_unavailable")
-        if args.decoder_binary is not None and not args.decode:
-            raise SessionError("explicit_decode_required")
-        if args.playlist is not None:
-            if args.frames is not None or args.start_frame != 0:
-                raise SessionError("queue_has_own_ranges")
-            tracks = read_queue(args.playlist)
-        elif args.decode:
-            if args.frames is None:
-                raise SessionError("decoded_frame_horizon_required")
-            tracks = (Track(args.input, args.start_frame, args.frames),)
-        else:
-            clip = read_wave(args.input, start_frame=args.start_frame, frame_count=args.frames)
-            tracks = (Track(args.input, args.start_frame, clip.frames),)
-        profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
         with Cancellation() as signals:
-            tracks, options = prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
-                                      room_catalog=args.room_catalog, group_id=args.group,
-                                      mix_path=args.mix, checkpoint=signals.check, decode=args.decode,
-                                      decoder_binary=args.decoder_binary)
+            tracks, options = prepare_arguments(args, checkpoint=signals.check)
             # Keep cleanup ownership if event initialization fails.
             commands = Commands(sys.stdin.fileno())
             events = Events(sys.stdout.fileno())
