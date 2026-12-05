@@ -1,5 +1,4 @@
 """Offline payload composition, checked against independent newc byte fixtures."""
-import errno
 import gzip
 import hashlib
 import importlib.util
@@ -215,22 +214,62 @@ class PayloadTests(unittest.TestCase):
         os.mkfifo(fifo)
         with self.assertRaises(ValueError):
             M.read_regular_file(fifo, 100)
-        # With no reader, nonblocking open rejects before the descriptor check.
-        with self.assertRaises(OSError) as caught:
+        with self.assertRaisesRegex(ValueError, "ordinary regular file"):
             M.build(self.init, fifo)
-        self.assertEqual(caught.exception.errno, errno.ENXIO)
-        # With a reader, open succeeds but the ordinary-file check still refuses
-        # the FIFO before writing a single byte.
-        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            with self.assertRaisesRegex(ValueError, "ordinary regular file"):
-                M.build(self.init, fifo)
-            self.assertEqual(os.read(reader, 1), b"")
-        finally:
-            os.close(reader)
-        with self.assertRaises(OSError):
+        self.assertTrue(fifo.is_fifo())
+        with self.assertRaisesRegex(ValueError, "ordinary regular file"):
             M.build(self.init, link)
+        self.assertTrue(link.is_symlink())
         self.assertEqual(self.speaker.read_bytes(), b"synthetic speaker")
+
+    def test_replace_publishes_new_inode_and_preserves_ordinary_permissions(self):
+        self.compose()
+        old = self.out.read_bytes()
+        self.out.chmod(0o640)
+        old_link = self.root / "previous.cpio.gz"
+        os.link(self.out, old_link)
+        self.init.write_bytes(b"next generation")
+        with self.out.open("rb") as reader:
+            receipt = self.compose()
+            self.assertEqual(reader.read(), old)
+        self.assertEqual(old_link.read_bytes(), old)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(hashlib.sha256(self.out.read_bytes()).hexdigest(), receipt["archive_sha256"])
+        self.assertNotEqual(self.out.read_bytes(), old)
+
+    def test_stage_sync_failure_cannot_publish_partial_image(self):
+        self.out.write_bytes(b"retained generation")
+        for output, exclusive in ((self.out, False), (self.root / "new", True)):
+            with patch.object(os, "fsync", side_effect=OSError("storage fault")):
+                with self.assertRaisesRegex(OSError, "storage fault"):
+                    M.build(self.init, output, exclusive=exclusive)
+        self.assertEqual(self.out.read_bytes(), b"retained generation")
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual(list(self.root.glob(".ffw-initramfs-*")), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux POSIX ACLs")
+    def test_acl_copy_failure_preserves_previous_archive(self):
+        self.out.write_bytes(b"private prior archive")
+        with patch.object(os, "listxattr", return_value=["system.posix_acl_access"]), \
+             patch.object(os, "getxattr", return_value=b"synthetic ACL"), \
+             patch.object(os, "setxattr", side_effect=PermissionError("ACL copy denied")):
+            with self.assertRaisesRegex(PermissionError, "ACL copy denied"):
+                self.compose()
+        self.assertEqual(self.out.read_bytes(), b"private prior archive")
+
+    def test_racing_exclusive_publication_preserves_the_winner(self):
+        real_link = os.link
+
+        def competing_link(staged, output):
+            self.assertEqual(M.verify_initramfs_bytes(staged.read_bytes())["init_size"], len(self.init.read_bytes()))
+            with output.open("xb") as winner:
+                winner.write(b"other producer")
+            real_link(staged, output)
+
+        with patch.object(os, "link", side_effect=competing_link), self.assertRaises(FileExistsError):
+            self.compose(exclusive=True)
+        self.assertEqual(self.out.read_bytes(), b"other producer")
+        self.assertEqual(list(self.root.glob(".ffw-initramfs-*")), [])
 
     def test_manifest_rejects_unknown_duplicate_unsafe_and_unbounded_fields(self):
         invalid = [

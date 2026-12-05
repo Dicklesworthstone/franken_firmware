@@ -26,6 +26,7 @@ import pathlib
 import re
 import stat
 import sys
+import tempfile
 import zlib
 from typing import Any, Iterable
 
@@ -612,6 +613,57 @@ def verify_manifest_entries(
     return result
 
 
+def copy_output_access(path: pathlib.Path, target: int) -> None:
+    """Retain ownership, ordinary mode and Linux POSIX access ACL on replacement."""
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(existing.st_mode):
+        raise ValueError("output must be an ordinary regular file")
+    flags = os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "wb") as previous:
+        source = previous.fileno()
+        info = os.fstat(source)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("output must be an ordinary regular file")
+        staged = os.fstat(target)
+        if (info.st_uid, info.st_gid) != (staged.st_uid, staged.st_gid):
+            os.fchown(target, info.st_uid, info.st_gid)
+        os.fchmod(target, info.st_mode & 0o777)
+        if sys.platform.startswith("linux"):
+            acl = "system.posix_acl_access"
+            if acl in os.listxattr(source):
+                os.setxattr(target, acl, os.getxattr(source, acl))
+            elif acl in os.listxattr(target):
+                os.removexattr(target, acl)
+
+
+def publish_archive(path: pathlib.Path, archive: bytes, exclusive: bool) -> None:
+    """Publish a complete, synced inode under the requested image name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".ffw-initramfs-", dir=path.parent) as stage:
+        staged = pathlib.Path(stage) / "image"
+        # The private staging directory hides unfinished bytes even when the
+        # output mode is group/world readable. New images honor the caller's umask.
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as output:
+            if not exclusive:
+                copy_output_access(path, fd)
+            output.write(archive)
+            output.flush()
+            os.fsync(fd)
+        if exclusive:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def build(
     init_path: str | os.PathLike[str],
     out_path: str | os.PathLike[str],
@@ -650,18 +702,7 @@ def build(
     if extras:
         receipt["extra_files"] = verify_extra_files(gz_bytes, extras)
 
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-    if exclusive:
-        flags |= os.O_EXCL
-    descriptor = os.open(out_p, flags, 0o644)
-    with os.fdopen(descriptor, "wb") as output:
-        if not stat.S_ISREG(os.fstat(output.fileno()).st_mode):
-            raise ValueError("output must be an ordinary regular file")
-        if os.path.samefile(output.fileno(), init_p):
-            raise ValueError("output would overwrite the init input")
-        output.truncate(0)
-        output.write(gz_bytes)
+    publish_archive(out_p, gz_bytes, exclusive)
     receipt["init_path"] = str(init_p)
     receipt["out_path"] = str(out_p)
     return receipt

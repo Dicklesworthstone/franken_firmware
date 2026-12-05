@@ -73,9 +73,14 @@ change archive bytes. Gzip timestamps and filename metadata are fixed.
 file. Without it, historical replacement behavior remains available. Outputs
 must be ordinary files; leaf symlinks, FIFOs and devices are refused. The CLI
 rejects an output that aliases an input or the manifest, including existing
-hard links. Validation precedes output creation. An operating-system write
-failure may leave a partial output; independently verify before using or signing
-any archive.
+hard links. Composition writes and syncs the verified image in a private
+staging directory on the output filesystem. It publishes the complete image
+with an exclusive hard link or an atomic replacement, then syncs the output
+directory. A replacement preserves the prior owner, group, ordinary permission
+bits and Linux POSIX access ACL. Existing readers and hard links retain the
+previous complete image.
+An interruption before publication can leave a hidden staging directory.
+A directory sync error after publication leaves durability unconfirmed.
 
 ## Bounds and interpretation
 
