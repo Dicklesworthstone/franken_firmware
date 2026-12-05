@@ -16,6 +16,7 @@ MAX_TRACKS = 32
 MAX_ENTRY_ID = (1 << 53) - 1
 MAX_REVISION = (1 << 53) - 1
 MAX_SEQUENCE = (1 << 53) - 1
+STATE_SCHEMA = "ffw.playback-queue-state.v1"
 
 
 class QueueError(ValueError):
@@ -118,6 +119,56 @@ class PlaybackQueue:
         return {"revision": self._revision, "current_entry": self._current_id,
                 "entries": [{"entry": entry.entry, "track": entry.track}
                             for entry in self._entries]}
+
+    def export_state(self):
+        """Snapshot durable identity, including IDs of entries already removed.
+
+        The next-ID high-water mark is not derivable from visible entries: a
+        removed tail must not lend its identity to a different source after a
+        restart. This contains committed state only, never prepared edits or
+        the in-memory owner token. File publication belongs to the session.
+        """
+        return {"schema": STATE_SCHEMA, "track_count": self._track_count,
+                "next_entry": self._next_id, **self.metadata()}
+
+    @classmethod
+    def restore_state(cls, state, *, track_count):
+        """Rebuild one fully validated queue against the admitted source count.
+
+        A fresh owner token fences every edit prepared by the old instance.
+        Nothing on an existing queue is mutated, including on invalid input.
+        """
+        if type(track_count) is not int or not 1 <= track_count <= MAX_TRACKS:
+            raise QueueError("invalid_track_count")
+        if (type(state) is not dict or set(state) != {
+                "schema", "track_count", "revision", "current_entry", "next_entry", "entries"}
+                or state["schema"] != STATE_SCHEMA
+                or type(state["track_count"]) is not int
+                or state["track_count"] != track_count):
+            raise QueueError("invalid_queue_state")
+        revision, current, next_id = (state["revision"], state["current_entry"],
+                                      state["next_entry"])
+        entries = state["entries"]
+        if (type(revision) is not int or not 0 <= revision <= MAX_REVISION
+                or type(current) is not int or not 1 <= current <= MAX_ENTRY_ID
+                or type(next_id) is not int or not track_count < next_id <= MAX_ENTRY_ID + 1
+                or type(entries) is not list or not 1 <= len(entries) <= MAX_ENTRIES):
+            raise QueueError("invalid_queue_state")
+        admitted, seen = [], set()
+        for row in entries:
+            if (type(row) is not dict or set(row) != {"entry", "track"}
+                    or type(row["entry"]) is not int or not 1 <= row["entry"] < next_id
+                    or row["entry"] in seen or type(row["track"]) is not int
+                    or not 0 <= row["track"] < track_count):
+                raise QueueError("invalid_queue_state")
+            seen.add(row["entry"])
+            admitted.append(QueueEntry(row["entry"], row["track"]))
+        if current not in seen:
+            raise QueueError("invalid_queue_state")
+        restored = cls(track_count)
+        restored._entries, restored._current_id = tuple(admitted), current
+        restored._next_id, restored._revision = next_id, revision
+        return restored
 
     def neighbor(self, direction):
         if type(direction) is not str or direction not in {"next", "previous"}:

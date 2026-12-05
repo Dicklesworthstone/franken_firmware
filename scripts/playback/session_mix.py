@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
+import re
 
 from mix import MixError, normalize_event, parse_plan
 from pcm import MAX_FRAMES
@@ -15,6 +16,8 @@ from pcm import MAX_FRAMES
 MAX_PENDING = 16
 MAX_RECORD_BYTES = 2048
 MAX_RETAINED_MEMBERS = 64
+STATE_SCHEMA = "ffw.playback-session-mix-state.v1"
+_MEMBER_ID = re.compile(r"[1-9][0-9]{0,7}\Z", re.ASCII)
 
 
 class SessionMixError(ValueError):
@@ -37,6 +40,62 @@ class SessionMix:
 
     def metadata(self):
         return deepcopy(self.state)
+
+    def export_state(self):
+        """Snapshot settled targets for current and previously selected rooms.
+
+        A pending command is intent rather than an observed applied target. An
+        attached attempt also owns descriptors and potentially unfinished ramps;
+        neither belongs in a recoverable static configuration. The session must
+        settle the attempt and account for unapplied commands first.
+        """
+        if (self.reader is not None or self.writer is not None or self.frames is not None
+                or self.pending):
+            raise SessionMixError("mix_attempt_still_active")
+        return {"schema": STATE_SCHEMA, "members": list(self.members),
+                "plan": self.metadata(), "retained": deepcopy(self._retained)}
+
+    @classmethod
+    def restore_state(cls, state):
+        """Admit one bounded, complete saved target configuration.
+
+        The ordinary mix parser validates gains, mute and routing. Requiring its
+        complete normalized output prevents omitted mute fields from silently
+        falling back to unmuted defaults. Past ramps are not replayed, and no
+        pending command or live descriptor is recreated.
+        """
+        if (type(state) is not dict or set(state) != {"schema", "members", "plan", "retained"}
+                or state["schema"] != STATE_SCHEMA):
+            raise SessionMixError("invalid_mix_state")
+        members, plan, retained = state["members"], state["plan"], state["retained"]
+        if (type(members) is not list or not 1 <= len(members) <= 8
+                or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
+                or members != sorted(set(members))
+                or type(plan) is not dict or set(plan) != {"schema", "master", "members", "events"}
+                or type(plan["events"]) is not list or plan["events"]
+                or type(retained) is not dict or not 1 <= len(retained) <= MAX_RETAINED_MEMBERS
+                or any(type(member) is not str or not _MEMBER_ID.fullmatch(member)
+                       or int(member) > 0xffffff for member in retained)):
+            raise SessionMixError("invalid_mix_state")
+        try:
+            restored = cls(members, plan)
+            if restored.metadata() != plan:
+                raise SessionMixError("invalid_mix_state")
+            normalized = {}
+            for member, settings in retained.items():
+                admitted = parse_plan(
+                    {"schema": plan["schema"], "members": {member: settings}},
+                    members=(int(member),), frames=MAX_FRAMES).metadata()["members"][member]
+                if admitted != settings:
+                    raise SessionMixError("invalid_mix_state")
+                normalized[member] = admitted
+            if any(normalized.get(member) != settings
+                   for member, settings in restored.state["members"].items()):
+                raise SessionMixError("invalid_mix_state")
+        except MixError:
+            raise SessionMixError("invalid_mix_state") from None
+        restored._retained = normalized
+        return restored
 
     def normalize(self, command):
         try:
