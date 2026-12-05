@@ -64,6 +64,28 @@ class RouteSearch(unittest.TestCase):
             with self.assertRaisesRegex(RolloutError, "migration_search_limit"):
                 migration_order(routes)
 
+    def test_independent_routes_do_not_consume_the_backtracking_space(self):
+        routes = [
+            [image(1, 2, 1, 3), image(2, 1, 1, 3), image(3, 1, 1, 3)],
+            [image(1, 3, 1, 3), image(2, 3, 2, 3), image(3, 3, 1, 3)],
+        ]
+        # Member 1 can legally move first but doing so strands member 2.
+        # The 16 unrelated upgrades previously generated over 2^16 possible
+        # subsets of that dead end before the first move could be reconsidered.
+        routes.extend([[image(1, 2, 1, 3), image(2, 2, 1, 3)] for _ in range(16)])
+        steps = migration_order(routes)
+        self.assertTrue(check_schedule(routes, steps))
+        self.assertEqual([s for s in steps if s <= 2], [2, 2, 1, 1])
+        self.assertEqual(sorted(s for s in steps if s > 2), list(range(3, 19)))
+
+    def test_independent_components_share_one_budget(self):
+        routes = [[image(i, 1, 1, 1) for i in range(1, 4)] for _ in range(3)]
+        with patch("ffw_rollout.MAX_MIGRATION_STATES", 6):
+            self.assertTrue(check_schedule(routes, migration_order(routes)))
+        with patch("ffw_rollout.MAX_MIGRATION_STATES", 5):
+            with self.assertRaisesRegex(RolloutError, "migration_search_limit"):
+                migration_order(routes)
+
     def test_unschedulable_intermediate_and_held_peer(self):
         stable = image(1, 1, 1, 1)
         routes = [[stable, image(2, 2, 2, 2), image(3, 1, 1, 1)], [stable]]

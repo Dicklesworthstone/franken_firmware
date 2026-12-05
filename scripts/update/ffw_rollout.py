@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
 from typing import Any
@@ -130,6 +130,42 @@ def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
         if not wire_compatible(new_a, new_b):
             raise RolloutError("candidate_group_wire_incompatible", a, b)
 
+    budget = MAX_MIGRATION_STATES
+    order = []
+    for members in _coupled_members(routes):
+        local_routes = [routes[i] for i in members]
+        moves, examined = _interleave(local_routes, budget)
+        order.extend(members[i] + 1 for i in moves)
+        budget -= examined
+    return order
+
+
+def _coupled_members(routes: list[list[dict[str, Any]]]) -> Iterator[list[int]]:
+    """Group members that can constrain one another at any supplied release."""
+    remaining = set(range(len(routes)))
+    while remaining:
+        seed = min(remaining)
+        remaining.remove(seed)
+        members = [seed]
+        for index in members:
+            neighbors = [
+                peer for peer in sorted(remaining)
+                if any(
+                    not wire_compatible(left, right)
+                    for left in routes[index] for right in routes[peer]
+                )
+            ]
+            remaining.difference_update(neighbors)
+            members.extend(neighbors)
+        # Every combination across different components is wire-compatible.
+        # Concatenating their schedules therefore retains all valid transitions.
+        yield sorted(members)
+
+
+def _interleave(
+    routes: list[list[dict[str, Any]]], budget: int,
+) -> tuple[list[int], int]:
+    """Return zero-based moves in one component and its search cost."""
     # Each move advances one member and changes only its pairwise compatibility.
     # Two schedules reaching the same positions have identical possible futures.
     goal = tuple(len(route) - 1 for route in routes)
@@ -141,7 +177,7 @@ def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
             return True
         if positions in visited:
             return False
-        if len(visited) == MAX_MIGRATION_STATES:
+        if len(visited) == budget:
             raise RolloutError("migration_search_limit")
         visited.add(positions)
         for index, position in enumerate(positions):
@@ -154,7 +190,7 @@ def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
             ):
                 continue
             following = positions[:index] + (position + 1,) + positions[index + 1:]
-            order.append(index + 1)
+            order.append(index)
             if search(following):
                 return True
             order.pop()
@@ -162,7 +198,7 @@ def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
 
     if not search((0,) * len(routes)):
         raise RolloutError("no_serial_migration_order")
-    return order
+    return order, len(visited)
 
 
 def validate_recovery_policy(

@@ -374,7 +374,10 @@ leaves another member stranded. Every supplied intermediate is mandatory.
 
 The bounds are 32 members and four upgrades per member. Direct routes use the
 same dependency ordering as `plan-rollout`. For multi-hop routes the planner
-explores at most 16,384 distinct nonterminal group states. A
+schedules independent subsets of the group separately. Two subsets can be
+scheduled separately only when every combination of their members’ supplied
+releases is wire-compatible. The planner explores at most 16,384 nonterminal
+states across all searches combined. A
 `no_serial_migration_order` refusal means no valid ordering exists for the
 supplied routes. A `migration_search_limit` refusal leaves feasibility
 undetermined. Neither refusal emits a partial plan. The same installed-state
