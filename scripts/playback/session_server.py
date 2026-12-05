@@ -63,6 +63,8 @@ def main(argv=None):
                 finally:
                     if importer is not None:
                         importer.close()
+            if args.checkpoint_on_stop and owner.state == "stopped":
+                owner.save_stopped(importer)
     except PlaybackCancelled as error:
         result = 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

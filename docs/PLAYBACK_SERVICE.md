@@ -41,6 +41,13 @@ observed group cleanup as the stdin controller. The service gives healthy
 clients a bounded final delivery interval before closing its sockets. A client
 that did not receive the terminal result must retain an unknown outcome.
 
+To keep settled playback state across service restarts, add
+`--checkpoint-on-stop` to the server command. After the old process exits,
+start `session_server.py` with `--binary`, `--restore-session OLD_RUN` and
+`--output-dir NEW_RUN`. The fresh service starts paused at the saved entry
+and cursor. Discover its new instance ID and socket from `service_ready`.
+See the [checkpoint and restore guide](PLAYBACK_SESSION.md#restore-a-stopped-owner).
+
 ## Use the client
 
 `scripts/playback/session_client.py` provides both a standard-library Python API

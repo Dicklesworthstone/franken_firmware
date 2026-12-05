@@ -153,6 +153,13 @@ only settings and selections that actually took effect.
 
 ## Restore a stopped owner
 
+Start an owner with `--checkpoint-on-stop` to save its settled queue, room
+settings, source snapshots and excerpt-relative cursor on orderly shutdown.
+After `stop`, wait for the owner process to exit before using the saved run.
+The STOP receipt confirms receiver state. Checkpoint publication also requires
+clean importer retirement and file verification. If either fails, the process
+reports failure. An unconfirmed receiver STOP leaves no usable checkpoint.
+
 A run directory containing a published `checkpoint.json` and its frozen media
 can start a new paused owner. Supply a fresh output directory:
 

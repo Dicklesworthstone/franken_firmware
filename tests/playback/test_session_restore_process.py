@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import sys
 import unittest
@@ -12,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/playback"))
 sys.path.insert(0, str(ROOT / "tests/playback"))
 import session_checkpoint as checkpoint
+from session_client import SessionClient
 from session_mix import SessionMix
 from session_queue import PlaybackQueue
 from mix import SCHEMA as MIX_SCHEMA
@@ -106,6 +109,90 @@ class RestoreProcessTests(unittest.TestCase):
         self.assertEqual(stdout, b"")
         self.assertIn(b"artifact_digest_mismatch", stderr)
         self.assertFalse(self.run.exists())
+
+    def start_saving(self, fault):
+        self.process = subprocess.Popen(
+            [sys.executable, str(peer.SESSION), "--binary", str(self.binary),
+             "--input", str(self.source), "--room-catalog", str(self.catalog),
+             "--group", "selected", "--output-dir", str(self.run), "--checkpoint-on-stop"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, "FFW_SESSION_PROCESS_FAULT": fault})
+        self.wait_event("ready")
+
+    def test_stop_publishes_imports_and_reopens_without_original_media(self):
+        self.start_saving("no-hold")
+        self.send(1, "import", path=str(self.source), frames=2048, start_frame=101)
+        imported = self.wait_event("completed", seq=1)
+        self.send(2, "select", entry=imported["affected_entry"])
+        self.wait_event("completed", seq=2)
+        self.send(3, "seek", frame=17)
+        self.wait_event("completed", seq=3)
+        self.stop(4)
+        old = self.run
+        state = checkpoint.load_checkpoint(old)
+        self.assertEqual(len(state["tracks"]), 2)
+        self.assertEqual(state["storage"]["source_bytes"], 2 * self.source.stat().st_size)
+        self.assertEqual(state["frame"], 17)
+        self.retire()
+        self.source.write_bytes(b"original replaced")
+        self.run = self.root / "restored"
+        self.buffer.clear()
+        self.launch(old)
+        ready = self.wait_event("ready")
+        self.assertEqual((ready["track"], ready["frame"]), (1, 17))
+        self.send(1, "resume")
+        self.wait_event("queue_ended")
+        expected = self.pcm[(101 + 17) * 4:(101 + 2048) * 4]
+        for member in peer.MEMBERS:
+            with wave.open(str(self.run / "attempt-0001/audio" / f"member-{member}.wav"), "rb") as capture:
+                self.assertEqual(capture.readframes(2048), expected)
+        self.stop(2)
+
+    def test_service_shutdown_and_restore_fence_old_command_authority(self):
+        # Some host sandboxes permit loopback UDP and forbid Unix-domain bind.
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.bind(str(self.root / "socket-probe"))
+        except PermissionError:
+            self.skipTest("host denies Unix-domain socket binding")
+
+        def server(directory, source):
+            self.process = subprocess.Popen(
+                [sys.executable, str(ROOT / "scripts/playback/session_server.py"),
+                 "--binary", str(self.binary), "--output-dir", str(directory), *source],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertTrue(select.select([self.process.stdout], [], [], 8)[0])
+            record = self.process.stdout.readline()
+            if not record:
+                self.fail(f"server failed to start: {self.process.stderr.read().decode()}")
+            ready = json.loads(record)
+            self.assertEqual(ready["event"], "service_ready")
+            return ready
+
+        old = server(self.run, ["--input", str(self.source), "--checkpoint-on-stop"])
+        with SessionClient(old["socket"], expected_session=old["session"]) as client:
+            client.command({"command": "seek", "frame": 89})
+            self.assertTrue(client.command({"command": "stop"})["stop_confirmed"])
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.retire()
+        new = server(self.root / "restored", ["--restore-session", str(self.run)])
+        self.assertNotEqual(new["session"], old["session"])
+        with SessionClient(new["socket"], expected_session=new["session"]) as client:
+            status = client.status()
+            self.assertEqual(status["sequence"], 0)
+            self.assertEqual((status["state"], status["frame"]), ("paused", 89))
+            self.assertTrue(client.command({"command": "stop"})["stop_confirmed"])
+        self.assertEqual(self.process.wait(timeout=5), 0)
+
+    def test_unconfirmed_receiver_stop_never_publishes_checkpoint(self):
+        self.start_saving("unconfirmed")
+        self.send(1, "play")
+        self.wait_event("started")
+        peer.SessionProcessTests.held(self)
+        self.send(2, "stop")
+        self.assertFalse(self.wait_event("failed")["stop_confirmed"])
+        self.assertEqual(self.process.wait(timeout=5), 1)
+        self.assertFalse((self.run / checkpoint.CHECKPOINT_NAME).exists())
 
 
 if __name__ == "__main__":

@@ -389,6 +389,7 @@ class Session:
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
+        self.output_stop_confirmed = False
         self.failure_count = 0
         self.last_failure = None
         self.attempt_start = 0
@@ -825,7 +826,35 @@ class Session:
             self.state = "paused"
             self.complete(command, **details)
 
+    def save_stopped(self, importer):
+        """Publish settled intent after receiver STOP and verified producer retirement."""
+        if not self.done or self.state != "stopped" or not self.output_stop_confirmed:
+            raise SessionError("checkpoint_stop_unconfirmed")
+        storage = importer.storage_state()
+        profiles = self.source_profiles()
+        selection = {"members": len(profiles), "profiles": list(profiles.values()),
+                     "group_id": None, "catalog": None}
+        if self.groups is not None:
+            selection = {"members": None, "profiles": None, "group_id": self.groups.current.group_id,
+                         "catalog": {"path": str(self.groups.path.relative_to(self.directory)),
+                                     "sha256": self.groups.catalog_sha256}}
+        state = {"schema": session_checkpoint.SCHEMA, "frame": self.frame,
+                 "tracks": [{"path": str(track.path.relative_to(self.directory)),
+                             "start_frame": track.start_frame, "frames": track.frames,
+                             "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
+                            for track in self.tracks],
+                 "queue": self.queue.export_state(),
+                 "mix": None if self.mixer is None else self.mixer.export_state(),
+                 "selection": selection, "storage": storage,
+                 "history": {"failure_count": self.failure_count, "last_failure": self.last_failure,
+                             "exit_code": self.exit_code}}
+        try:
+            return session_checkpoint.save_checkpoint(self.directory, state)
+        except session_checkpoint.CheckpointError as error:
+            raise SessionError(error.code) from None
+
     def finish(self, command, *, stop_confirmed):
+        self.output_stop_confirmed = stop_confirmed is True
         self.state, self.done, self.want_play = "stopped", True, False
         self._reject_pending("session_stopped", stop_confirmed=stop_confirmed,
                              except_seq=command.get("seq"))
@@ -1036,6 +1065,8 @@ def argument_parser(*, description=__doc__):
     parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable; requires --decode")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
+    parser.add_argument("--checkpoint-on-stop", action="store_true",
+                        help="publish resumable state in the output directory after orderly shutdown")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--members", type=int)
     parser.add_argument("--profiles")
@@ -1098,7 +1129,7 @@ def prepare_arguments(args, *, checkpoint=None):
 
 def main(argv=None):
     args = argument_parser().parse_args(argv)
-    commands = events = importer = None
+    commands = events = importer = owner = None
     result = 1
     try:
         with Cancellation() as signals:
@@ -1109,14 +1140,17 @@ def main(argv=None):
                 # Keep cleanup ownership if event initialization fails.
                 commands = Commands(sys.stdin.fileno())
                 events = Events(sys.stdout.fileno())
-                result = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
-                                 commands, events, signals, source_importer=importer).run()
+                owner = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
+                                commands, events, signals, source_importer=importer)
+                result = owner.run()
             finally:
                 # Receiver cleanup precedes this bounded producer shutdown.
                 # Repeated signals must not interrupt owned child retirement.
                 signals.suspend()
                 if importer is not None:
                     importer.close()
+            if args.checkpoint_on_stop and owner.state == "stopped":
+                owner.save_stopped(importer)
     except PlaybackCancelled as error:
         result = 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:
