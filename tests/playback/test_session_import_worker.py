@@ -319,7 +319,9 @@ class ImportWorkerTests(unittest.TestCase):
             "emit(result)\n"
             f"{after_result}\n"
             "sys.stdin.read()\n"
-            + ("emit({'event':'stopped','clean':True})\n" if terminal else "")
+            + ("emit({'event':'stopped','clean':True,'attempts':result['attempts'],"
+               "'source_bytes':result['source_bytes'],'canonical_bytes':result['canonical_bytes']})\n"
+               if terminal else "")
         )
         original = subprocess.Popen
 

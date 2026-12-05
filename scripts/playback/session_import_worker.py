@@ -102,6 +102,7 @@ class SourceImportWorker:
         self._pending = self._retired = self._result = self._fault = None
         self._buffer = bytearray()
         self._ready = self._stopped = self._eof = self._closed = False
+        self._terminal_received = self._storage_confirmed = False
         self._stop_requested = self._cleanup_uncertain = self._ownership_lost = False
         self._process = None
         config = {"directory": str(self._directory), "source_bytes": source_bytes,
@@ -146,6 +147,19 @@ class SourceImportWorker:
     def busy(self):
         return self._pending is not None
 
+    def storage_state(self):
+        """Expose final charged storage only after verified producer retirement.
+
+        Retain reservations for failed or cancelled preparations. Recovered
+        sessions must not reset these budgets merely because unused encoded
+        snapshots remain in the previous run's directory.
+        """
+        if (not self._closed or not self._stopped or not self._storage_confirmed
+                or self._cleanup_uncertain
+                or self._ownership_lost):
+            raise SourceImportError("source_import_cleanup_unconfirmed")
+        return {"source_bytes": self._source_bytes, "canonical_bytes": self._canonical_bytes}
+
     def _fail(self, code, *, cleanup=False):
         if self._fault is None:
             self._fault = SourceImportError(code)
@@ -170,6 +184,8 @@ class SourceImportWorker:
         return attempt, source, canonical
 
     def _record(self, record):
+        if self._terminal_received:
+            raise SourceImportError("source_import_protocol_failed")
         kind = record.get("event")
         if kind == "ready":
             if (self._ready or self._pending is not None or set(record) != {
@@ -187,9 +203,32 @@ class SourceImportWorker:
                 raise SourceImportError("source_import_protocol_failed")
             self._fail(record["error"])
         elif kind == "stopped":
-            if (self._stopped or set(record) != {"event", "clean"}
+            if (set(record) != {"event", "clean", "attempts", "source_bytes", "canonical_bytes"}
                     or type(record["clean"]) is not bool):
                 raise SourceImportError("source_import_protocol_failed")
+            counters = tuple(record[key] for key in ("attempts", "source_bytes", "canonical_bytes"))
+            if not self._ready:
+                # Startup can fail before an importer exists. Its owned
+                # process may still retire cleanly, but it has no final
+                # storage inventory to export as recovery state.
+                if (self._fault is None or self._pending is not None or self._retired is not None
+                        or counters != (None, None, None)):
+                    raise SourceImportError("source_import_protocol_failed")
+            else:
+                pending = self._pending or self._retired
+                if pending is not None and self._result is None:
+                    # Cancellation can interrupt a reserved preparation before
+                    # its result record. Account for that one request using
+                    # the same bounded increments as an ordinary result.
+                    counters = self._counters(record, pending[0])
+                elif (any(type(count) is not int for count in counters)
+                      or counters != (self._attempts, self._source_bytes, self._canonical_bytes)):
+                    # A result already updated these counters, even when its
+                    # caller has not polled it yet. Never charge it twice.
+                    raise SourceImportError("source_import_protocol_failed")
+                self._attempts, self._source_bytes, self._canonical_bytes = counters
+                self._storage_confirmed = record["clean"]
+            self._terminal_received = True
             self._stopped = record["clean"]
             if not record["clean"]:
                 self._fail("source_import_cleanup_failed", cleanup=True)
@@ -489,7 +528,10 @@ def _worker_main(config):
         if importer is not None and importer._cleanup_failed:
             clean = False
         try:
-            _emit({"event": "stopped", "clean": clean})
+            _emit({"event": "stopped", "clean": clean,
+                   "attempts": None if importer is None else importer.attempts,
+                   "source_bytes": None if importer is None else importer.source_bytes,
+                   "canonical_bytes": None if importer is None else importer.canonical_bytes})
         except (OSError, SourceImportError):
             clean = False
     return 0 if clean else 1
