@@ -25,6 +25,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import group
+import session_checkpoint
 from cancellation import Cancellation, PlaybackCancelled
 from mix import SCHEMA as MIX_SCHEMA, parse_plan, read_plan
 from pcm import MAX_FRAMES
@@ -392,6 +393,15 @@ class Session:
         self.last_failure = None
         self.attempt_start = 0
         self.results = {}
+        restored = self.options.pop("_restored_state", None)
+        self.previous_exit_code = None
+        if restored is not None:
+            self.queue = PlaybackQueue.restore_state(restored["queue"], track_count=len(self.tracks))
+            self.mixer = None if restored["mix"] is None else SessionMix.restore_state(restored["mix"])
+            self.frame = restored["frame"]
+            history = restored["history"]
+            self.failure_count, self.last_failure = history["failure_count"], history["last_failure"]
+            self.previous_exit_code = history["exit_code"]
 
     def emit(self, event, **details):
         self.events.emit({"event": event, **details})
@@ -423,7 +433,8 @@ class Session:
                 "source_import": self.import_status(),
                 "failure_count": self.failure_count,
                 "last_failure": None if self.last_failure is None else dict(self.last_failure),
-                "done": self.done, "exit_code": self.exit_code, **settings}
+                "done": self.done, "exit_code": self.exit_code,
+                "previous_exit_code": self.previous_exit_code, **settings}
 
     def import_status(self):
         if self.pending_import is None:
@@ -1018,6 +1029,8 @@ def argument_parser(*, description=__doc__):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
     source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
+    source.add_argument("--restore-session", type=Path,
+                        help="start paused from the verified checkpoint in a previous run directory")
     parser.add_argument("--decode", action="store_true",
                         help="prepare all local WAV/FLAC/MP3/Ogg excerpts with FFmpeg before receivers start")
     parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable; requires --decode")
@@ -1038,6 +1051,32 @@ def prepare_arguments(args, *, checkpoint=None):
         checkpoint()
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         raise SessionError("binary_unavailable")
+    if getattr(args, "restore_session", None) is not None:
+        if (args.frames is not None or args.start_frame != 0 or args.decode or args.members is not None
+                or args.profiles is not None or args.room_catalog is not None or args.group is not None
+                or args.mix is not None):
+            raise SessionError("checkpoint_has_own_configuration")
+        directory = args.output_dir.absolute()
+        try:
+            state = session_checkpoint.restore_checkpoint(args.restore_session, directory, checkpoint=checkpoint)
+        except session_checkpoint.CheckpointError as error:
+            raise SessionError(error.code) from None
+        tracks = tuple(Track(directory / row["path"], row["start_frame"], row["frames"],
+                             row["source_sha256"], row["pcm_sha256"]) for row in state["tracks"])
+        selected = state["selection"]
+        options = {"members": selected["members"], "profiles": selected["profiles"],
+                   "group_id": selected["group_id"], "_restored_state": state,
+                   "_import_options": {**state["storage"], "decoder_binary": args.decoder_binary}}
+        if selected["catalog"] is not None:
+            catalog = selected["catalog"]
+            path = directory / catalog["path"]
+            groups = SessionGroups(path, tuple(track.frames for track in tracks))
+            if groups.catalog_sha256 != catalog["sha256"]:
+                raise SessionError("group_catalog_changed")
+            groups.commit(groups.prepare(selected["group_id"]))
+            options.update(room_catalog=path, _groups=groups,
+                           _snapshots=[(path, catalog["sha256"], MAX_MANIFEST_BYTES)])
+        return tracks, options
     if args.decoder_binary is not None and not args.decode:
         raise SessionError("explicit_decode_required")
     if args.playlist is not None:

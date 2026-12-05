@@ -151,6 +151,26 @@ process exit alone cannot satisfy the stop requirement. Unapplied mix changes
 and uncommitted queue or group transitions are rejected and cleared, preserving
 only settings and selections that actually took effect.
 
+## Restore a stopped owner
+
+A run directory containing a published `checkpoint.json` and its frozen media
+can start a new paused owner. Supply a fresh output directory:
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --restore-session build/saved-run --output-dir build/restored-run
+```
+
+The attachable `session_server.py` accepts the same options. The owner verifies
+the stored file hashes, exact PCM ranges, room catalog, queue and mix, then
+copies admitted files into its own private directory before reporting ready.
+The queue retains the selected entry and its ID high-water mark. The new owner
+uses the saved group, room controls and excerpt-relative cursor. An unknown
+cursor requires an explicit seek. A fresh command sequence starts at one, and
+a socket service generates a new instance identity. The owner starts no
+receiver until requested. Future source imports inherit the saved byte
+reservations. `--decoder-binary` may name the decoder for those future imports.
+
 ## Import new media into the owner
 
 A session can admit a new local file after startup, including while playing:
