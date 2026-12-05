@@ -85,6 +85,16 @@ Ordinary-file inputs only; leaf symlinks, FIFOs and devices are refused. Combine
 255 bytes per component and fewer than 4,096 bytes total. Archive inputs and gzip
 expansion are capped at 128 MiB. These host-tool bounds do not prove speaker fit.
 
+For a target with an allocated image budget, pass `--max-archive-bytes N`
+to limit the exact stored file and `--max-cpio-bytes M` to limit the entire
+uncompressed CPIO, including headers, device nodes and padding. Supply the
+same limits during composition and verification. Each limit accepts an
+inclusive byte count from 1 through 134217728. An over-budget composition
+fails before publishing its image. The JSON `image_budget` records measured
+sizes and effective limits alongside the hashes. For a raw CPIO input both
+limits apply to the same bytes. Runtime memory and boot-time allocations
+require separate measurement.
+
 The verifier rejects missing or late parents, hard-linked nondirectory entries,
 and malformed numeric headers. This prevents archive extraction semantics from
 invalidating apparently correct per-entry hashes. See the

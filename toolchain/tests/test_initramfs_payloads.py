@@ -263,6 +263,45 @@ class PayloadTests(unittest.TestCase):
         with patch.object(M, "MAX_ENTRIES", 15), self.assertRaisesRegex(ValueError, "including parent"):
             M.build_cpio_bytes(b"init", [("a/b/c/d", 0o100644, b"value", None)])
 
+    def test_compose_and_verify_against_exact_image_budgets(self):
+        self.compose()
+        image = self.out.read_bytes()
+        cpio = gzip.decompress(image)
+        budgets = ["--max-archive-bytes", len(image), "--max-cpio-bytes", len(cpio)]
+        compose = ["--init", self.init, "--out", self.out, "--files-manifest", self.manifest]
+        verify = ["--verify", self.out, "--files-manifest", self.manifest]
+        for args in (compose, verify):
+            result = self.cli(*args, *budgets)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["image_budget"], {
+                "archive_bytes": len(image), "max_archive_bytes": len(image),
+                "cpio_bytes": len(cpio), "max_cpio_bytes": len(cpio),
+            })
+        for field, limit in (("--max-archive-bytes", len(image)), ("--max-cpio-bytes", len(cpio))):
+            for args in (compose, verify):
+                with self.subTest(field=field, args=args):
+                    result = self.cli(*args, field, limit - 1)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("byte limit", result.stderr)
+                    self.assertEqual(self.out.read_bytes(), image)
+        self.out.write_bytes(cpio)
+        for field in ("--max-archive-bytes", "--max-cpio-bytes"):
+            result = self.cli(*verify, field, len(cpio) - 1)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("byte limit", result.stderr)
+
+    def test_cpio_limit_applies_across_members_and_cannot_raise_tool_ceiling(self):
+        compressed = gzip.compress(b"x" * 120) + gzip.compress(b"y" * 80)
+        self.assertEqual(len(M.decompress_archive(compressed, max_cpio_bytes=200)), 200)
+        with self.assertRaisesRegex(ValueError, "uncompressed archive"):
+            M.decompress_archive(compressed, max_cpio_bytes=199)
+        for field in ("--max-archive-bytes", "--max-cpio-bytes"):
+            for value in (0, -1, M.MAX_ARCHIVE_BYTES + 1):
+                with self.subTest(field=field, value=value):
+                    result = self.cli("--init", self.init, "--out", self.out, field, value)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(self.out.exists())
+
     def test_wrong_cli_mode_cannot_silently_ignore_manifest(self):
         result = self.cli("--files-manifest", self.manifest)
         self.assertEqual(result.returncode, 2)

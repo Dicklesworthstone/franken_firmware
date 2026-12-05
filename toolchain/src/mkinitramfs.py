@@ -26,6 +26,7 @@ import pathlib
 import re
 import stat
 import sys
+import zlib
 from typing import Any, Iterable
 
 S_IFMT = 0o170000
@@ -83,16 +84,28 @@ def read_regular_file(path: pathlib.Path, limit: int) -> bytes:
         return data
 
 
-def decompress_archive(archive_bytes: bytes) -> bytes:
-    """Bound gzip expansion, including concatenated gzip members."""
-    if len(archive_bytes) > MAX_ARCHIVE_BYTES:
-        raise ValueError("archive exceeds its byte limit")
-    if archive_bytes[:2] != b"\x1f\x8b":
-        return archive_bytes
-    with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes)) as source:
-        raw = source.read(MAX_ARCHIVE_BYTES + 1)
-    if len(raw) > MAX_ARCHIVE_BYTES:
-        raise ValueError("uncompressed archive exceeds its byte limit")
+def image_limit(requested: int | None) -> int:
+    if requested is None:
+        return MAX_ARCHIVE_BYTES
+    if type(requested) is not int or not 1 <= requested <= MAX_ARCHIVE_BYTES:
+        raise ValueError(f"image byte budgets must be in 1..{MAX_ARCHIVE_BYTES}")
+    return requested
+
+
+def decompress_archive(
+    archive_bytes: bytes, *, max_archive_bytes: int | None = None, max_cpio_bytes: int | None = None,
+) -> bytes:
+    """Apply the stored-image limit and bound the complete expanded CPIO, including padding."""
+    archive_limit = image_limit(max_archive_bytes)
+    cpio_limit = image_limit(max_cpio_bytes)
+    if len(archive_bytes) > archive_limit:
+        raise ValueError(f"archive exceeds its byte limit of {archive_limit}")
+    raw = archive_bytes
+    if archive_bytes[:2] == b"\x1f\x8b":
+        with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes)) as source:
+            raw = source.read(cpio_limit + 1)
+    if len(raw) > cpio_limit:
+        raise ValueError(f"uncompressed archive exceeds its byte limit of {cpio_limit}")
     return raw
 
 
@@ -360,17 +373,20 @@ def verify_initramfs_bytes(
     expected_init_sha256: str | None = None,
     *,
     require_legacy_random: bool = False,
+    max_archive_bytes: int | None = None,
+    max_cpio_bytes: int | None = None,
+    files_manifest: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Verify the archive, optionally requiring the selected legacy entropy device.
 
     Historical archives without that provider remain verifiable. When present,
     its node is always checked; new builds require it explicitly.
     """
-    raw = decompress_archive(archive_bytes)
+    raw = decompress_archive(archive_bytes, max_archive_bytes=max_archive_bytes, max_cpio_bytes=max_cpio_bytes)
 
     entries = parse_cpio_bytes(raw)
     by_name = verify_boot_entries(entries, expected_init_sha256, require_legacy_random)
-    return {
+    receipt = {
         "uncompressed_bytes": len(raw),
         "compressed_bytes": len(archive_bytes) if archive_bytes[:2] == b"\x1f\x8b" else None,
         "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
@@ -384,6 +400,14 @@ def verify_initramfs_bytes(
             if dev_name in by_name
         },
     }
+    if max_archive_bytes is not None or max_cpio_bytes is not None:
+        receipt["image_budget"] = {
+            "archive_bytes": len(archive_bytes), "max_archive_bytes": image_limit(max_archive_bytes),
+            "cpio_bytes": len(raw), "max_cpio_bytes": image_limit(max_cpio_bytes),
+        }
+    if files_manifest is not None:
+        receipt["extra_files"] = verify_manifest_entries(by_name, files_manifest)
+    return receipt
 
 
 def verify_boot_entries(
@@ -595,6 +619,8 @@ def build(
     *,
     exclusive: bool = False,
     expected_init_sha256: str | None = None,
+    max_archive_bytes: int | None = None,
+    max_cpio_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic `.cpio.gz` initramfs from `init_path` and verify it independently.
 
@@ -615,9 +641,12 @@ def build(
         raise ValueError("init input does not match its pinned sha256")
 
     raw_cpio = build_cpio_bytes(init_bytes, extra_entries=[(name, mode, data, None) for name, mode, data in extras])
+    if len(raw_cpio) > image_limit(max_cpio_bytes):
+        raise ValueError(f"uncompressed archive exceeds its byte limit of {max_cpio_bytes}")
     gz_bytes = compress_deterministic_gzip(raw_cpio)
     receipt = verify_initramfs_bytes(gz_bytes, expected_init_sha256=init_sha256,
-                                     require_legacy_random=True)
+                                     require_legacy_random=True, max_archive_bytes=max_archive_bytes,
+                                     max_cpio_bytes=max_cpio_bytes)
     if extras:
         receipt["extra_files"] = verify_extra_files(gz_bytes, extras)
 
@@ -722,7 +751,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--files-manifest", help="Pinned JSON payload manifest for composition or verification")
     parser.add_argument("--exclusive", action="store_true", help="Refuse to replace an existing output archive")
     parser.add_argument("--build-dir", type=str, default=None, help="Build root containing hello-init-target and initramfs/")
+    parser.add_argument("--max-archive-bytes", type=int, help="Maximum stored image size in bytes")
+    parser.add_argument("--max-cpio-bytes", type=int, help="Maximum expanded CPIO size, including padding")
     args = parser.parse_args(argv)
+    budgets = {"max_archive_bytes": args.max_archive_bytes, "max_cpio_bytes": args.max_cpio_bytes}
+    if args.self_test and any(limit is not None for limit in budgets.values()):
+        parser.error("image byte budgets require composition or verification")
+    for limit in budgets.values():
+        image_limit(limit)
 
     if bool(args.init) != bool(args.out):
         parser.error("--init and --out must be supplied together")
@@ -739,11 +775,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.verify:
-        data = read_regular_file(pathlib.Path(args.verify), MAX_ARCHIVE_BYTES)
+        data = read_regular_file(pathlib.Path(args.verify), image_limit(args.max_archive_bytes))
+        files = load_files_manifest(args.files_manifest) if args.files_manifest else None
         res = verify_initramfs_bytes(data, expected_init_sha256=args.expected_init_sha256,
-                                    require_legacy_random=args.require_legacy_random)
-        if args.files_manifest:
-            res["extra_files"] = verify_manifest_payloads(data, load_files_manifest(args.files_manifest))
+                                    require_legacy_random=args.require_legacy_random, files_manifest=files, **budgets)
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
@@ -757,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
             if output.resolve() == source.resolve() or (output.exists() and os.path.samefile(output, source)):
                 raise ValueError("output would overwrite a payload input or manifest")
         res = build(args.init, args.out, read_manifest_payloads(files), exclusive=args.exclusive,
-                    expected_init_sha256=args.expected_init_sha256)
+                    expected_init_sha256=args.expected_init_sha256, **budgets)
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
@@ -774,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
         binary = target_root / triple / "release" / "ffw-hello-init"
         out_path = out_root / f"initramfs-{arch}.cpio.gz"
         receipts[arch] = build(binary, out_path, exclusive=args.exclusive,
-                               expected_init_sha256=args.expected_init_sha256)
+                               expected_init_sha256=args.expected_init_sha256, **budgets)
 
     print(json.dumps({"status": "PASS", "archives": receipts}, indent=2, sort_keys=True))
     return 0
@@ -786,6 +821,6 @@ if __name__ == "__main__":
     except ValueError as exc:
         print(f"error[archive]: {exc}", file=sys.stderr)
         sys.exit(2)
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         print(f"error[archive_io]: input/output operation failed ({type(exc).__name__})", file=sys.stderr)
         sys.exit(2)
