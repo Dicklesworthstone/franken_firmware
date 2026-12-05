@@ -275,7 +275,7 @@ raw PCM pipes support mixing, including the existing protected receiver path.
 This is a finite host processing option; interactive native controls remain
 part of the runtime work.
 
-To decode a local FLAC, WAV, MP3 or Ogg file through an owned FFmpeg process,
+To decode a local WAV, FLAC, MP3, Ogg, ADTS AAC or AAC/ALAC M4A file through an owned FFmpeg process,
 use `--decode-frames`. The coordinator converts mono/stereo audio and other
 supported input rates to 48 kHz stereo PCM16, then selects the requested range.
 Frame offsets always refer to that converted timeline. This example decodes
@@ -289,7 +289,9 @@ python3 scripts/playback/group.py --binary target/debug/franken-speaker \
 
 Install FFmpeg on the host or select its executable with `--decoder-binary`.
 The coordinator snapshots at most 32 MiB of local input, forces the detected
-demuxer, and permits only pipe input/output in the decoder. It sends samples
+demuxer, and feeds it the open input descriptor. M4A needs FFmpeg with the
+`fd` protocol so the decoder can seek to a trailing index. Output uses a pipe.
+External MOV track references are disabled. The coordinator sends samples
 while decoding, with bounded stderr handling and process cleanup. Before any
 successful or recovered member output is published, the decoder must supply
 exactly the declared samples, reach EOF and exit successfully. A short, surplus,

@@ -181,8 +181,8 @@ A session can admit a new local file after startup, including while playing:
 
 `frames` is required. Ranges use 48 kHz stereo frames; `start_frame` defaults to
 zero. Without `decode`, the input must already be stereo PCM16 at 48 kHz. Add
-`"decode": true` for a locally installed FFmpeg to prepare a WAV, FLAC, MP3 or
-Ogg excerpt using the same managed decoder as startup admission. The decoder
+`"decode": true` for a locally installed FFmpeg to prepare a WAV, FLAC, MP3, Ogg,
+ADTS AAC or AAC/ALAC M4A excerpt using the same managed decoder as startup admission. The decoder
 executable is controlled by the owner's startup configuration. Commands cannot
 choose an executable or fetch a URL. Source paths must be absolute, at most
 1,024 UTF-8 bytes, and refer to ordinary files; final-component symlinks are
@@ -318,12 +318,15 @@ source remains available for later enqueue even after all of its queue entries
 are removed. Identical sequence retries replay the retained result, including
 the assigned entry ID, without inserting, moving or removing anything twice.
 
-## Decode local FLAC, MP3, Ogg or WAV sources
+## Decode local audio sources
 
 Add `--decode` to prepare local files through the existing supervised FFmpeg
 decoder. A single-file selection requires an explicit `--frames` horizon;
 `--start-frame` and all queue ranges refer to the converted 48 kHz stereo PCM16
-timeline. For example, select four seconds beginning one minute into a FLAC:
+timeline. AAC and Apple Lossless in M4A use the FFmpeg `fd` input protocol
+to seek in the snapshotted file. This also supports indexes written at the end
+of the container. Raw AAC input must begin with an ADTS frame header.
+For example, select four seconds beginning one minute into a FLAC:
 
 ```bash
 python3 scripts/playback/session.py \

@@ -1,8 +1,8 @@
 """Supervise a local FFmpeg excerpt producer for the host PCM transport.
 
 The source is a pinned ordinary file, passed as stdin to an explicitly selected
-demuxer. FFmpeg can open only pipe protocols. This is an optional host decoder,
-not an admitted native firmware codec or a provider session.
+demuxer. Input uses the inherited descriptor and output uses a pipe. This host decoder is
+separate from native firmware codecs and provider sessions.
 """
 from __future__ import annotations
 
@@ -45,6 +45,20 @@ def _demuxer(header: bytes) -> str:
         return "flac"
     if header[:4] == b"OggS":
         return "ogg"
+    # A complete, bounded ftyp header with an audio or MP4 family brand.
+    # Filename extensions are never used to choose a parser.
+    box_size = int.from_bytes(header[:4], "big")
+    if (header[4:8] == b"ftyp" and 16 <= box_size <= len(header) and box_size % 4 == 0
+            and any(header[offset:offset + 4] in {b"M4A ", b"M4B ", b"isom", b"iso2",
+                                                  b"mp41", b"mp42"}
+                    for offset in (8, *range(16, box_size, 4)))):
+        return "mov"
+    if (len(header) >= 7 and header[0] == 0xff and header[1] & 0xf6 == 0xf0
+            and ((header[2] >> 2) & 0x0f) < 13):
+        # ADTS frames include a seven-byte header, with two more bytes for CRC.
+        length = (header[3] & 3) << 11 | header[4] << 3 | header[5] >> 5
+        if length > (7 if header[1] & 1 else 9):
+            return "aac"
     if header[:3] == b"ID3":
         return "mp3"
     if (len(header) >= 4 and header[0] == 0xff and header[1] & 0xe0 == 0xe0
@@ -144,9 +158,16 @@ class DecodedSource:
             filters = (f"aresample={RATE},aformat=sample_fmts=s16:channel_layouts=stereo,"
                        f"atrim=start_sample={start_frame}:end_sample={start_frame + frames},"
                        "asetpts=N/SR/TB")
+            input_args = ["-protocol_whitelist", "pipe", "-f", self.demuxer, "-i", "pipe:0"]
+            if self.demuxer == "mov":
+                # A trailing moov box requires backward seeks into the pinned
+                # ordinary file. fd: uses stdin here, without reopening its path.
+                input_args = ["-protocol_whitelist", "fd", "-f", "mov", "-enable_drefs", "0",
+                              "-use_absolute_path", "0", "-codec_whitelist", "aac,alac",
+                              "-fd", "0", "-i", "fd:"]
             command = [os.fspath(executable), "-hide_banner", "-nostdin", "-loglevel", "error",
                        "-nostats", "-xerror", "-threads", "1", "-filter_threads", "1",
-                       "-protocol_whitelist", "pipe", "-f", self.demuxer, "-i", "pipe:0",
+                       *input_args,
                        "-map", "0:a:0", "-vn", "-sn", "-dn", "-af", filters,
                        "-ac", str(CHANNELS), "-ar", str(RATE), "-c:a", "pcm_s16le",
                        "-threads", "1", "-f", "s16le", "pipe:1"]

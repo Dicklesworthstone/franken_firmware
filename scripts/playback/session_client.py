@@ -661,7 +661,7 @@ def main(argv=None):
     source.add_argument("path")
     source.add_argument("--frames", required=True, type=int, help="finite length in 48 kHz stereo frames")
     source.add_argument("--start-frame", type=int, default=0)
-    source.add_argument("--decode", action="store_true", help="use the owner's FFmpeg decoder for WAV/FLAC/MP3/Ogg")
+    source.add_argument("--decode", action="store_true", help="use the owner's FFmpeg decoder for WAV/FLAC/MP3/Ogg/AAC/M4A")
     source.add_argument("--after", type=int, help="insert after this stable queue entry ID (default append)")
     source.add_argument("--seq", type=int, help="retry the exact import in the expected session")
     source.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")

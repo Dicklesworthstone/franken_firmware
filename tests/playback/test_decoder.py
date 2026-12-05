@@ -204,6 +204,33 @@ class DecoderTests(unittest.TestCase):
             self.assertEqual(source.finish()["demuxer"], "flac")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires the optional FFmpeg host decoder")
+    def test_m4a_and_adts_excerpts_from_pinned_file(self):
+        protocols = subprocess.check_output(["ffmpeg", "-hide_banner", "-protocols"], timeout=10)
+        for codec, container in (("alac", "ipod"), ("aac", "ipod"), ("aac", "adts")):
+            with self.subTest(codec=codec, container=container):
+                if container == "ipod" and b"fd" not in protocols.split():
+                    self.skipTest("M4A requires FFmpeg with the fd protocol")
+                path = self.directory / f"{codec}-{container}.container"
+                command = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+                subprocess.run([*command, "-i", str(self.source), "-c:a", codec,
+                                "-f", container, str(path)], check=True, timeout=10)
+                if container == "ipod":
+                    content = path.read_bytes()
+                    self.assertLess(content.index(b"mdat"), content.rindex(b"moov"))
+                expected = self.original if codec == "alac" else subprocess.run(
+                    [*command, "-i", str(path), "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"],
+                    check=True, capture_output=True, timeout=10).stdout
+                with DecodedSource(path, start_frame=2183, frames=7419) as source:
+                    self.assertEqual(self.read(source), expected[2183 * 4:9602 * 4])
+                    self.assertEqual(source.finish()["demuxer"], "aac" if container == "adts" else "mov")
+
+    def test_unsupported_or_truncated_container_headers(self):
+        for header in (b"\x00\x00\x00\x18ftypM4A ", b"\x00\x00\x00\x10ftypavif" + bytes(4),
+                       bytes.fromhex("fff1fc80001ffc"), bytes.fromhex("fff15080001ffc")):
+            with self.subTest(header=header), self.assertRaisesRegex(DecoderError, "unsupported_local_format"):
+                decoder._demuxer(header)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires the optional FFmpeg host decoder")
     def test_real_mono_44100_is_resampled_before_canonical_frame_trim(self):
         # The independent oracle is the generated 1 kHz analytic signal. A
         # wrong source-rate trim shifts phase; relabelling the rate changes pitch.

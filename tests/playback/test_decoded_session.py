@@ -73,6 +73,19 @@ class DecodedSessionProcessTests(unittest.TestCase):
         self.assertFalse(list(self.run.glob("attempt-*")))
         return result
 
+    def test_alac_excerpt_reaches_both_room_receivers(self):
+        protocols = subprocess.check_output([FFMPEG, "-hide_banner", "-protocols"], timeout=10)
+        if b"fd" not in protocols.split():
+            self.skipTest("M4A requires FFmpeg with the fd protocol")
+        path = self.root / "program.m4a"
+        subprocess.run([FFMPEG, "-nostdin", "-loglevel", "error", "-i", str(self.source),
+                        "-c:a", "alac", str(path)], check=True, timeout=10)
+        self.start_decoded(source=path, start=91, frames=8001, fault="no-hold")
+        self.send(1, "play")
+        self.wait_event("queue_ended")
+        self.assert_capture(1, self.pcm[91 * 4:8092 * 4])
+        self.stop(2)
+
     def test_flac_pause_resume_uses_observed_canonical_cursor_and_frozen_source(self):
         source = self.flac()
         original_digest = hashlib.sha256(source.read_bytes()).hexdigest()

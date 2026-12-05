@@ -1032,7 +1032,7 @@ def argument_parser(*, description=__doc__):
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
     parser.add_argument("--decode", action="store_true",
-                        help="prepare all local WAV/FLAC/MP3/Ogg excerpts with FFmpeg before receivers start")
+                        help="prepare all local WAV/FLAC/MP3/Ogg/AAC/M4A excerpts with FFmpeg before receivers start")
     parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable; requires --decode")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
