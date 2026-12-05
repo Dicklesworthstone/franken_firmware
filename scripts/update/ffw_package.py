@@ -18,7 +18,7 @@ import select
 import stat
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -33,7 +33,8 @@ from ffw_manifest import (
 )
 
 from ffw_rollout import (
-    MAX_MEMBERS, RolloutError, recovery_order, upgrade_order, validate_recovery_policy,
+    MAX_MEMBERS, RolloutError, migration_order, recovery_order, upgrade_order,
+    validate_recovery_policy, validate_routes,
 )
 from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
@@ -523,9 +524,9 @@ def _verify_bundle(
         ), **image}
 
 
-def _verified_pairs(
-    members: list[tuple[str, str]], trust_store: str,
-) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
+def _verified_routes(
+    members: Sequence[Sequence[str]], trust_store: str,
+) -> tuple[str, list[list[dict[str, Any]]]]:
     """Verify every package against one independently pinned trust snapshot."""
     if not 1 <= len(members) <= MAX_MEMBERS:
         raise RolloutError("invalid_member_count")
@@ -533,9 +534,9 @@ def _verified_pairs(
     try:
         with _regular(trust_store, MAX_TRUST_STORE) as (fd, info):
             digest = hashlib.sha256(_read_exact(fd, info.st_size)).hexdigest()
-            pairs = []
-            for member, (before, after) in enumerate(members, 1):
-                for path in (before, after):
+            routes = []
+            for member, paths in enumerate(members, 1):
+                for path in paths:
                     if path not in verified:
                         try:
                             receipt = verify_bundle(path, trust_store_path=trust_store)
@@ -544,10 +545,35 @@ def _verified_pairs(
                         if receipt["trust_store_sha256"] != digest:
                             raise PackageError("input_changed")
                         verified[path] = receipt
-                pairs.append((verified[before], verified[after]))
+                routes.append([verified[path] for path in paths])
     except OSError:
         raise PackageError("file_io") from None
-    return digest, pairs
+    return digest, routes
+
+
+def _verified_pairs(
+    members: list[tuple[str, str]], trust_store: str,
+) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
+    digest, routes = _verified_routes(members, trust_store)
+    return digest, [(before, after) for before, after in routes]
+
+
+def plan_migration(
+    routes: list[list[str]], trust_store: str,
+) -> dict[str, Any]:
+    """Bind every supplied release to one trust snapshot and one group schedule."""
+    validate_routes(routes)
+    digest, verified = _verified_routes(routes, trust_store)
+    order = migration_order(verified)
+    return {
+        "schema": "ffw.u02.migration.v1", "status": "planned",
+        "trust_store_sha256": digest, "upgrade_order": order,
+        "members": [
+            {"member": member, "route_manifest_sha256": [r["manifest_sha256"] for r in route]}
+            for member, route in enumerate(verified, 1)
+        ],
+        "device_admission": "not_evaluated",
+    }
 
 
 def plan_rollout(
@@ -692,6 +718,12 @@ def main(argv: list[str] | None = None) -> int:
         "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "CANDIDATE"),
         help="Package pair in member order. Repeat the current path to hold a member.",
     )
+    migration = commands.add_parser("plan-migration", allow_abbrev=False)
+    migration.add_argument("--trust-store", required=True)
+    migration.add_argument(
+        "--route", required=True, action="append", nargs="+", metavar="PACKAGE",
+        help="One member's current package followed by up to four successive upgrades.",
+    )
     recovery = commands.add_parser("plan-recovery", allow_abbrev=False)
     recovery.add_argument("--trust-store", required=True)
     recovery.add_argument(
@@ -714,6 +746,9 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.command == "plan-rollout":
             print(_json_bytes(plan_rollout(args.member, args.trust_store)).decode("ascii"), end="")
+            return 0
+        if args.command == "plan-migration":
+            print(_json_bytes(plan_migration(args.route, args.trust_store)).decode("ascii"), end="")
             return 0
         if args.command == "plan-recovery":
             backups = {}

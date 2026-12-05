@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from ffw_errors import PackageError
 
 MAX_MEMBERS = 32
+MAX_ROUTE_IMAGES = 5  # installed release plus up to four signed upgrades
+MAX_MIGRATION_STATES = 16_384
 
 
 class RolloutError(PackageError):
@@ -96,6 +99,70 @@ def upgrade_order(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> list[in
     return _serial_order(
         pairs, target_name="candidate", cycle_code="no_serial_upgrade_order",
     )
+
+
+def validate_routes(routes: Sequence[Sequence[Any]]) -> None:
+    if not 1 <= len(routes) <= MAX_MEMBERS:
+        raise RolloutError("invalid_member_count")
+    for member, route in enumerate(routes, 1):
+        if not 1 <= len(route) <= MAX_ROUTE_IMAGES:
+            raise RolloutError("invalid_route_length", member)
+
+
+def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
+    """Find a compatible interleaving of the caller's ordered forward upgrades."""
+    validate_routes(routes)
+    endpoints = [(route[0], route[-1]) for route in routes]
+    _check_group(endpoints, "candidate")
+    for member, route in enumerate(routes, 1):
+        for current, target in zip(route, route[1:]):
+            if len(routes) > 1 and "synchronized_groups" not in target["features"]:
+                raise RolloutError("route_group_feature_missing", member)
+            _check_upgrade(member, current, target)
+
+    if all(len(route) <= 2 for route in routes):
+        return _serial_order(
+            endpoints, target_name="candidate", cycle_code="no_serial_migration_order",
+        )
+    for (a, (old_a, new_a)), (b, (old_b, new_b)) in combinations(enumerate(endpoints, 1), 2):
+        if not wire_compatible(old_a, old_b):
+            raise RolloutError("current_group_wire_incompatible", a, b)
+        if not wire_compatible(new_a, new_b):
+            raise RolloutError("candidate_group_wire_incompatible", a, b)
+
+    # Each move advances one member and changes only its pairwise compatibility.
+    # Two schedules reaching the same positions have identical possible futures.
+    goal = tuple(len(route) - 1 for route in routes)
+    visited: set[tuple[int, ...]] = set()
+    order: list[int] = []
+
+    def search(positions: tuple[int, ...]) -> bool:
+        if positions == goal:
+            return True
+        if positions in visited:
+            return False
+        if len(visited) == MAX_MIGRATION_STATES:
+            raise RolloutError("migration_search_limit")
+        visited.add(positions)
+        for index, position in enumerate(positions):
+            if position == goal[index]:
+                continue
+            candidate = routes[index][position + 1]
+            if any(
+                other != index and not wire_compatible(candidate, routes[other][other_position])
+                for other, other_position in enumerate(positions)
+            ):
+                continue
+            following = positions[:index] + (position + 1,) + positions[index + 1:]
+            order.append(index + 1)
+            if search(following):
+                return True
+            order.pop()
+        return False
+
+    if not search((0,) * len(routes)):
+        raise RolloutError("no_serial_migration_order")
+    return order
 
 
 def validate_recovery_policy(

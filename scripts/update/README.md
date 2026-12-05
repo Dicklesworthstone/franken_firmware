@@ -342,6 +342,44 @@ cannot establish the complete group input. The result records
 `device_admission: "not_evaluated"`. Each device's current trust, floors,
 settings, capacity, staging and trial-boot decisions still apply.
 
+## Cross a wire or settings transition with intermediate releases
+
+When the current and final packages cannot be installed one member at a time,
+supply signed compatibility releases with `plan-migration`. For example, an old
+group that speaks and reads only wire schema 1 cannot move directly to releases
+that speak and read only schema 2. In the example below the PPC bridge emits
+schema 1 and reads either version. The MIPS bridge emits schema 2 and also
+reads either version.
+
+```bash
+scripts/update/ffw-package plan-migration --trust-store .local-real/release-trust.json \
+  --route build/ppc-current build/ppc-bridge build/ppc-final \
+  --route build/mips-current build/mips-bridge build/mips-final
+```
+
+An order of `[1, 2, 1, 2]` moves PPC to its bridge, MIPS to its bridge, then
+PPC and MIPS to their final releases. Each occurrence advances that member
+exactly one position in its supplied route. A one-package route holds the
+member at its current release throughout. The JSON receipt lists the verified
+manifest hashes for every route in order and the digest of the external trust
+store. Each unique supplied path undergoes full package verification under the
+same trust snapshot, including intermediate and held releases.
+
+The planner checks the forward-upgrade policy for every adjacent release,
+including board identity, security version and the settings schema written by
+its immediate predecessor. Each multi-member group state must support synchronized
+playback and bidirectional wire communication, including every held member.
+The tool can interleave routes and reconsider a locally compatible step that
+leaves another member stranded. Every supplied intermediate is mandatory.
+
+The bounds are 32 members and four upgrades per member. Direct routes use the
+same dependency ordering as `plan-rollout`. For multi-hop routes the planner
+explores at most 16,384 distinct nonterminal group states. A
+`no_serial_migration_order` refusal means no valid ordering exists for the
+supplied routes. A `migration_search_limit` refusal leaves feasibility
+undetermined. Neither refusal emits a partial plan. The same installed-state
+assumptions and device-admission boundaries as `plan-rollout` apply.
+
 ## Plan group recovery
 
 Use `plan-recovery` when a partially or fully updated group needs to move to
