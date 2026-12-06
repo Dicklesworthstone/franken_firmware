@@ -674,16 +674,16 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          wav_start_frame=None, wav_frames=None, profiles=None, pcm_input=None, pcm_frames=None,
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
-         expected_source_sha256=None, expected_catalog_sha256=None,
+         expected_source_sha256=None, expected_catalog_sha256=None, room_ids=None,
          rtp_path=None, rtp_rate=None, rtp_payload_type=None,
          on_mix_applied=None, on_mix_rejected=None) -> dict:
     group = None
     if expected_catalog_sha256 is not None and room_catalog is None:
         raise ValueError("an admitted catalog digest requires a room catalog")
-    if room_catalog is not None or group_id is not None:
+    if room_catalog is not None or group_id is not None or room_ids is not None:
         if room_catalog is None or group_id is None or members is not None or profiles is not None:
             raise ValueError("--room-catalog and --group go together and supply the members and profiles")
-        group = read_group(room_catalog, group_id, expected_sha256=expected_catalog_sha256)
+        group = read_group(room_catalog, group_id, expected_sha256=expected_catalog_sha256, room_ids=room_ids)
         by_member = {room.id: room.profile for room in group.rooms}
     else:
         if members is None:

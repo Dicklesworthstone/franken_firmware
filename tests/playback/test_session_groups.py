@@ -92,6 +92,14 @@ class SessionGroupTests(unittest.TestCase):
         owner.metadata()["members"].clear()
         self.assertEqual(len(owner.metadata()["members"]), 2)
 
+    def test_custom_rooms_are_unique_bounded_and_admitted_against_all_sources(self):
+        owner = SessionGroups(self.path, (MAX_FRAMES,))
+        for ids in ([], [True], [999], [19, 19], list(range(9)), ["19"], [[]]):
+            with self.subTest(ids=ids), self.assertRaisesRegex(SessionGroupError, "invalid_group_rooms"):
+                owner.prepare("pair", ids)
+        with self.assertRaisesRegex(SessionGroupError, "receiver_frame_limit"):
+            owner.prepare("pair", [19])
+
     def test_foreign_or_superseded_proposal_cannot_rewrite_the_current_group(self):
         owner = SessionGroups(self.path, (1000,))
         foreign = SessionGroups(self.path, (1000,))

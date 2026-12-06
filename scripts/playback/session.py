@@ -57,7 +57,7 @@ COMMAND_FIELDS = {
     "mix": {"ramp_frames", "master", "members"},
     "enqueue": {"track", "after"}, "remove": {"entry"},
     "move": {"entry", "before"}, "select": {"entry"},
-    "group": {"group_id"},
+    "group": {"group_id", "rooms"},
     "import": {"path", "frames", "start_frame", "decode", "after"},
 }
 
@@ -588,7 +588,9 @@ class Session:
                 self.reject(command, "group_catalog_required")
                 return
             try:
-                group_selection = self.groups.prepare(command.get("group_id"))
+                if "rooms" in command and type(command["rooms"]) is not list:
+                    raise SessionGroupError("invalid_group_rooms")
+                group_selection = self.groups.prepare(command.get("group_id"), command.get("rooms"))
             except SessionGroupError as error:
                 self.reject(command, error.code)
                 return
@@ -612,7 +614,7 @@ class Session:
                 and kind not in {"status", "queue", "result", "stop", "pause", "mix"}
                 and (queue_plan is None or queue_plan.changes_current)
                 and (group_selection is None
-                     or group_selection.group_id != self.options.get("group_id"))):
+                     or not self.groups.is_current(group_selection))):
             self.reject(command, "start_pending")
             return
         self._response({"event": "accepted", "seq": command["seq"], "command": kind})
@@ -636,7 +638,7 @@ class Session:
                 self.mixer.update(mix_record)
                 self.complete(command, effect="stored_for_next_start")
         elif group_selection is not None:
-            if group_selection.group_id == self.options.get("group_id"):
+            if self.groups.is_current(group_selection):
                 self.complete(command, effect="group_unchanged")
             else:
                 self.pending_group = group_selection
@@ -850,6 +852,8 @@ class Session:
             selection = {"members": None, "profiles": None, "group_id": self.groups.current.group_id,
                          "catalog": {"path": str(self.groups.path.relative_to(self.directory)),
                                      "sha256": self.groups.catalog_sha256}}
+            if self.groups.room_override is not None:
+                selection["room_ids"] = list(self.groups.room_override)
         state = {"schema": session_checkpoint.SCHEMA, "frame": self.frame,
                  "tracks": [{"path": str(track.path.relative_to(self.directory)),
                              "start_frame": track.start_frame, "frames": track.frames,
@@ -995,6 +999,8 @@ class Session:
         options = dict(self.options)
         if self.groups is not None:
             options["expected_catalog_sha256"] = self.groups.catalog_sha256
+            if self.groups.room_override is not None:
+                options["room_ids"] = self.groups.room_override
         members = options.pop("members", None)
         context = (nullcontext({}) if self.mixer is None else
                    self.mixer.attempt(self.directory, self.attempt, track.frames - self.frame))
@@ -1117,7 +1123,7 @@ def prepare_arguments(args, *, checkpoint=None):
             groups = SessionGroups(path, tuple(track.frames for track in tracks))
             if groups.catalog_sha256 != catalog["sha256"]:
                 raise SessionError("group_catalog_changed")
-            groups.commit(groups.prepare(selected["group_id"]))
+            groups.commit(groups.prepare(selected["group_id"], selected.get("room_ids")))
             options.update(room_catalog=path, _groups=groups,
                            _snapshots=[(path, catalog["sha256"], MAX_MANIFEST_BYTES)])
         return tracks, options

@@ -320,9 +320,16 @@ def _state(value):
         raise CheckpointError("invalid_checkpoint_frame")
 
     selection = value["selection"]
-    if not _fields(selection, {"members", "profiles", "group_id", "catalog"}):
+    fields = {"members", "profiles", "group_id", "catalog"}
+    if type(selection) is not dict or set(selection) not in (fields, fields | {"room_ids"}):
         raise CheckpointError("invalid_checkpoint_selection")
     catalog = selection["catalog"]
+    if "room_ids" in selection:
+        ids = selection["room_ids"]
+        if (catalog is None or type(ids) is not list or not 1 <= len(ids) <= 8
+                or any(not _integer(room, 1, 0xffffff) for room in ids)
+                or ids != sorted(set(ids))):
+            raise CheckpointError("invalid_checkpoint_selection")
     if catalog is None:
         if (not _integer(selection["members"], 1, 8) or selection["group_id"] is not None
                 or type(selection["profiles"]) is not list
@@ -367,7 +374,7 @@ def _selection(state, catalog):
         known_rooms = set(profiles)
     else:
         try:
-            chosen = select_group(catalog, selection["group_id"])
+            chosen = select_group(catalog, selection["group_id"], room_ids=selection.get("room_ids"))
         except (ValueError, TypeError, KeyError):
             raise CheckpointError("invalid_checkpoint_catalog") from None
         profiles = {room.id: room.profile for room in chosen.rooms}

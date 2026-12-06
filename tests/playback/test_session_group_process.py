@@ -53,11 +53,12 @@ class SessionGroupProcessTests(unittest.TestCase):
                 {"id": "upstairs", "label": "Upstairs", "rooms": [701, 900]},
                 {"id": "solo19", "label": "Solo", "rooms": [19]}]}))
 
-    def start(self, *, fault=""):
+    def start(self, *, fault="", checkpoint=False):
         self.process = subprocess.Popen(
             [sys.executable, str(fixture.SESSION), "--binary", str(self.binary),
              "--input", str(self.source), "--room-catalog", str(self.catalog),
-             "--group", "downstairs", "--output-dir", str(self.run)],
+             "--group", "downstairs", "--output-dir", str(self.run),
+             *(["--checkpoint-on-stop"] if checkpoint else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "FFW_SESSION_PROCESS_FAULT": fault})
         ready = self.wait_event("ready")
@@ -135,6 +136,48 @@ class SessionGroupProcessTests(unittest.TestCase):
         self.assertEqual(status["group"]["members"], started["members"])
         self.assertFalse((self.run / "attempt-0003").exists())
         self.stop(6)
+
+    def test_pick_rooms_during_play_and_restore_exact_membership(self):
+        self.start(checkpoint=True)
+        self.send(1, "play")
+        self.wait_event("completed", seq=1)
+        self.held()
+        self.send(2, "group", group_id="downstairs", rooms=[19, 999])
+        self.assertEqual(self.wait_event("rejected", seq=2)["reason"], "invalid_group_rooms")
+        self.assert_no_handoff()
+
+        # Neither saved preset contains this pair. Keep the group identity.
+        self.send(3, "group", group_id="downstairs", rooms=[900, 19])
+        started = self.wait_event("started", seq=3)
+        self.assertEqual([room["id"] for room in started["members"]], [19, 900])
+        self.assertEqual((started["group_id"], started["source_frame"]), ("downstairs", 256))
+        self.assertTrue(self.wait_event("completed", seq=3)["stop_confirmed"])
+        self.wait_event("queue_ended")
+        self.assert_old_group_stopped()
+        self.assert_captures(2, {room: self.pcm[256 * 4:] for room in (19, 900)})
+        self.send(4, "group", group_id="downstairs", rooms=[19, 900])
+        self.assertEqual(self.wait_event("completed", seq=4)["effect"], "group_unchanged")
+        self.stop(5)
+
+        old = self.run
+        self.retire()
+        self.run = self.root / "restored"
+        self.process = subprocess.Popen(
+            [sys.executable, str(fixture.SESSION), "--binary", str(self.binary),
+             "--restore-session", str(old), "--output-dir", str(self.run)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.wait_event("ready")
+        self.send(1, "status")
+        restored = self.wait_event("completed", seq=1)
+        self.assertEqual(restored["group"]["members"], started["members"])
+        self.assertEqual(set(restored["mix"]["members"]), {"19", "900"})
+        self.assertEqual(restored["state"], "paused")
+        self.send(2, "group", group_id="downstairs")
+        self.assertEqual(self.wait_event("completed", seq=2)["effect"], "group_selected")
+        self.send(3, "status")
+        self.assertEqual([r["id"] for r in self.wait_event("completed", seq=3)["group"]["members"]],
+                         [19, 701])
+        self.stop(4)
 
     def test_divergent_old_positions_require_seek_before_new_group_starts(self):
         self.start(fault="divergent")

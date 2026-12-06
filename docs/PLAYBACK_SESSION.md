@@ -444,6 +444,20 @@ A session started with `--room-catalog` can select any group in that catalog:
 {"seq":21,"command":"status"}
 ```
 
+To choose the individual rooms for this session, include their stable catalog IDs.
+For example, this keeps the `downstairs` group name and sends its program to
+rooms 19 and 900, even if that combination has no saved preset.
+
+```json
+{"seq":22,"command":"group","group_id":"downstairs","rooms":[19,900]}
+```
+
+Supply one to eight distinct IDs. The owner reads each room's receiver profile
+from its frozen catalog and applies the same STOP and resume rules as a preset
+switch. Reordering the same IDs leaves playback running. Status shows the
+active membership, and a clean-stop checkpoint restores it. Send the group ID
+alone to select the catalog preset again.
+
 The catalog is frozen at session preparation. The controller checks the target
 group and every admitted source's receiver horizon before disturbing playback.
 This admission uses the bounded catalog already in memory, so a group command

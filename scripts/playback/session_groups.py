@@ -17,7 +17,7 @@ import stat
 import group
 from mix import MixError, decode_json
 from pcm import MAX_FRAMES
-from rooms import GROUP_ID, MAX_BYTES, Group, Room, select_group
+from rooms import GROUP_ID, MAX_BYTES, Group, parse_catalog, resolve_rooms
 
 
 MAX_TRACKS = 32
@@ -106,22 +106,11 @@ class SessionGroups:
         data = _read_catalog(self.path)
         try:
             catalog = decode_json(data)
-            definitions = catalog.get("groups") if isinstance(catalog, dict) else None
-            if (not isinstance(definitions, list) or not definitions
-                    or not isinstance(definitions[0], dict)):
-                raise SessionGroupError("invalid_group_catalog")
-            # select_group validates ALL rooms and group definitions, including
-            # definitions other than the first or currently selected group.
-            select_group(catalog, definitions[0].get("id"))
-            rooms = {row["id"]: Room(**row) for row in catalog["rooms"]}
-            groups = {row["id"]: Group(row["id"], row["label"],
-                                      tuple(rooms[member] for member in sorted(row["rooms"])))
-                      for row in definitions}
+            self._rooms, self._groups = parse_catalog(catalog)
         except (MixError, ValueError, TypeError):
             raise SessionGroupError("invalid_group_catalog") from None
         self.frames = tuple(frames)
         self._digest = hashlib.sha256(data).hexdigest()
-        self._groups = groups
         self._owner, self._revision = object(), 0
         self.current = None
 
@@ -129,7 +118,7 @@ class SessionGroups:
         if hashlib.sha256(_read_catalog(self.path)).hexdigest() != self._digest:
             raise SessionGroupError("group_catalog_changed")
 
-    def prepare(self, group_id):
+    def prepare(self, group_id, room_ids=None):
         """Validate a replacement entirely in memory, leaving selection intact.
 
         Every immutable source horizon must fit. A protected-only group can
@@ -144,6 +133,11 @@ class SessionGroups:
         selected = self._groups.get(group_id)
         if selected is None:
             raise SessionGroupError("group_unavailable")
+        if room_ids is not None:
+            try:
+                selected = Group(selected.id, selected.label, resolve_rooms(room_ids, self._rooms))
+            except ValueError:
+                raise SessionGroupError("invalid_group_rooms") from None
         profiles = {room.id: room.profile for room in selected.rooms}
         try:
             for count in self.frames:
@@ -155,13 +149,26 @@ class SessionGroups:
     def commit(self, selection):
         """Install an admitted selection after the caller's output-stop fence."""
         if (not isinstance(selection, GroupSelection) or selection._owner is not self._owner
-                or self._groups.get(selection.group_id) != selection._group):
+                or not isinstance(selection._group, Group)):
             raise SessionGroupError("invalid_group_selection")
         if selection._revision != self._revision:
             raise SessionGroupError("stale_group_selection")
+        # Re-admit the proposal against immutable profiles before installation.
+        admitted = self.prepare(selection.group_id, selection.member_ids)
+        if selection._group != admitted._group:
+            raise SessionGroupError("invalid_group_selection")
         self._verify_catalog()
         self.current = selection
         self._revision += 1
+
+    def is_current(self, selection):
+        return self.current is not None and self.current._group == selection._group
+
+    @property
+    def room_override(self):
+        if self.current is None or self.current._group == self._groups[self.current.group_id]:
+            return None
+        return self.current.member_ids
 
     def prepare_source(self, frames):
         """Admit a frozen source's horizon without disk or receiver operations.

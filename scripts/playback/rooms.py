@@ -43,7 +43,15 @@ def _room_id(value):
     return type(value) is int and 1 <= value <= 0xffffff
 
 
-def select_group(catalog, group_id):
+def resolve_rooms(ids, by_room):
+    if (not isinstance(ids, (list, tuple)) or not 1 <= len(ids) <= 8
+            or any(not _room_id(room) or room not in by_room for room in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("invalid, unknown or repeated room in group")
+    return tuple(by_room[i] for i in sorted(ids))
+
+
+def parse_catalog(catalog):
     if (not isinstance(catalog, dict) or set(catalog) != {"schema", "rooms", "groups"}
             or catalog["schema"] != "ffw.room-catalog.v1"):
         raise ValueError("invalid room catalog schema")
@@ -66,15 +74,18 @@ def select_group(catalog, group_id):
                 or not isinstance(row["id"], str) or not GROUP_ID.fullmatch(row["id"])
                 or row["id"] in by_group or not _label(row["label"])):
             raise ValueError("invalid or duplicate group in catalog")
-        ids = row["rooms"]
-        if (not isinstance(ids, list) or not 1 <= len(ids) <= 8
-                or any(not _room_id(room) or room not in by_room for room in ids)
-                or len(set(ids)) != len(ids)):
-            raise ValueError("invalid, unknown or repeated room in group")
-        by_group[row["id"]] = Group(row["id"], row["label"], tuple(by_room[i] for i in sorted(ids)))
+        by_group[row["id"]] = Group(row["id"], row["label"], resolve_rooms(row["rooms"], by_room))
+    return by_room, by_group
+
+
+def select_group(catalog, group_id, *, room_ids=None):
+    by_room, by_group = parse_catalog(catalog)
     if group_id not in by_group:
         raise ValueError("group ID is absent from room catalog")
-    return by_group[group_id]
+    preset = by_group[group_id]
+    if room_ids is None:
+        return preset
+    return Group(preset.id, preset.label, resolve_rooms(room_ids, by_room))
 
 
 def _unique(pairs):
@@ -84,7 +95,7 @@ def _unique(pairs):
     return row
 
 
-def read_group(path, group_id, *, expected_sha256=None):
+def read_group(path, group_id, *, expected_sha256=None, room_ids=None):
     """Resolve only the bytes bound to an optional admitted catalog identity.
 
     The digest and JSON parser consume the same bounded read. A caller's
@@ -108,4 +119,4 @@ def read_group(path, group_id, *, expected_sha256=None):
         catalog = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ValueError("invalid room catalog JSON") from error
-    return select_group(catalog, group_id)
+    return select_group(catalog, group_id, room_ids=room_ids)
