@@ -110,6 +110,7 @@ the queue after the original file moves or changes.
 | `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
+| `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
@@ -289,6 +290,48 @@ successful process exit. Missing cleanup evidence makes the CLI exit nonzero;
 killing the worker alone does not establish decoder cleanup. The service still
 gives healthy clients a bounded opportunity to receive its observed receiver
 STOP and import-rejection receipts.
+
+### Import an entire program while the owner keeps running
+
+Use `import_program` when the entire local file should enter the queue:
+
+```json
+{"seq":9,"command":"import_program","path":"/absolute/path/next-song.flac","decode":true}
+```
+
+Omit `decode` for an existing 48 kHz stereo PCM16 WAV. The same local formats
+and pinned-input checks as startup program admission apply. This command takes
+no frame range. FFmpeg runs once for a decoded program and must reach verified
+EOF with a successful exit before any segment enters the queue.
+
+The worker prepares consecutive ten-second canonical WAV segments, with a
+shorter final segment when needed. All segments are published in one queue
+revision after rechecking the insertion target, available source/entry slots,
+and the current group's receiver limits. Optional `after` inserts the entire
+program after that stable entry; omission appends it. Rejection leaves the
+queue and admitted source inventory unchanged. Preparation shares the one
+worker slot with excerpt imports, so playback, pause, seek, mix, group and
+status commands remain available.
+
+The terminal receipt reports `effect: "program_imported"`, `imported_tracks`
+(source indices), `imported_entries` (stable queue IDs), `imported_sources`
+(segment count), and `imported_frames` (the complete 48 kHz frame count).
+It preserves the currently selected entry and its cursor. A paused or ended
+owner does not start automatically; select a returned entry and issue `play`,
+or let an already-playing queue advance normally. The ordinary `seek_queue`
+command can locate positions across the new segments.
+
+Both the source inventory and queue remain bounded at 32 entries, including
+existing entries. The worker receives the capacity available at submission
+and rejects an oversized program instead of publishing a prefix. Canonical
+bytes are reserved before each segment write; failed or canceled preparation
+keeps those charges, without charging unused capacity for the rest of a short
+program. Accepted segments and the complete accounting survive an orderly
+checkpoint/restore even if the original media moves or changes.
+
+Each segment still uses a separate receiver run and presentation anchor, with
+a rebuffer interval. Whole-program import does not make this host capture path
+gapless or replace the pending continuous receiver implementation.
 
 ## Queue local excerpts
 

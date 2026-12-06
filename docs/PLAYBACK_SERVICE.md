@@ -179,6 +179,22 @@ timeout after a possible write is an unknown outcome, not a reason to allocate
 a new sequence. See [source admission limits](PLAYBACK_SESSION.md#import-new-media-into-the-owner)
 for finite ranges, snapshot budgets and failure behavior.
 
+For a complete music file, use `import-program` without frame arguments:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  --timeout 60 import-program next-song.flac --decode
+```
+
+The Python API is `client.import_program(path, decode=True, after=None,
+seq=None, wait=True)`. It prepares the complete file once and publishes all
+ten-second segments together. The receipt contains `imported_tracks`,
+`imported_entries`, `imported_sources` and the total `imported_frames`.
+Current playback and selection remain in place. The same writer lease,
+instance fence, `--no-wait`, result reconciliation, and source/queue capacity
+rules apply. Each segment remains a finite receiver run with rebuffering;
+see [whole-program admission](PLAYBACK_SESSION.md#import-an-entire-program-while-the-owner-keeps-running).
+
 ## The control protocol
 
 Each request is one UTF-8 JSON object followed by a newline. Requests carry a

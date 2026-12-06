@@ -538,6 +538,12 @@ sequence. A possible write followed by a lost connection produces an explicit
 `events --after CURSOR --wait 5` can wait for a live playback observation without
 claiming writer authority; an idle deadline returns an empty batch.
 
+`session_client.py --socket SOCKET --timeout 60 import-program next-song.flac --decode`
+prepares an entire local music file in the running owner and enqueues all of its
+bounded segments together. Playback and controls continue during preparation;
+the completion receipt supplies stable entry IDs without changing the current
+selection. Segments retain the finite receiver path's rebuffer intervals.
+
 Filesystem permissions restrict access to the local owner. One renewable writer
 lease controls command submission; read-only observers can inspect state and
 retained results without consuming the session's command budget. A disconnected

@@ -589,6 +589,28 @@ class SessionClient:
             payload["after"] = after
         return self.command(payload, seq=seq, wait=wait)
 
+    def import_program(self, path, *, decode=False, after=None, seq=None, wait=True):
+        """Prepare and enqueue an entire local program in the existing owner.
+
+        The owner decodes once when requested, then publishes all bounded
+        segments together. Completion does not select the program or start
+        playback. An unknown command outcome requires normal reconciliation.
+        """
+        try:
+            path = os.fspath(path)
+            if not isinstance(path, str) or not path or "\x00" in path or "://" in path:
+                raise ValueError("invalid path")
+            path = os.path.abspath(path)
+            if (len(path.encode("utf-8")) > 1024 or type(decode) is not bool
+                    or after is not None and not _integer(after)):
+                raise ValueError("invalid program import")
+        except (OSError, TypeError, ValueError, UnicodeError):
+            raise ClientError("invalid_program_import", session=self.session) from None
+        payload = {"command": "import_program", "path": path, "decode": decode}
+        if after is not None:
+            payload["after"] = after
+        return self.command(payload, seq=seq, wait=wait)
+
     def command(self, payload, *, seq=None, wait=True):
         """Submit once; return observed completion/rejection, or explicit admission.
 
@@ -686,6 +708,12 @@ def main(argv=None):
     source.add_argument("--after", type=int, help="insert after this stable queue entry ID (default append)")
     source.add_argument("--seq", type=int, help="retry the exact import in the expected session")
     source.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
+    program = commands.add_parser("import-program", help="prepare and enqueue a complete local music file")
+    program.add_argument("path")
+    program.add_argument("--decode", action="store_true", help="decode once through verified EOF with the owner's FFmpeg")
+    program.add_argument("--after", type=int, help="insert the complete program after this stable queue entry")
+    program.add_argument("--seq", type=int, help="retry the exact request in the expected session")
+    program.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
     args = parser.parse_args(argv)
     status = 0
     try:
@@ -708,6 +736,11 @@ def main(argv=None):
                 output = client.import_source(args.path, frames=args.frames, start_frame=args.start_frame,
                                               decode=args.decode, after=args.after, seq=args.seq,
                                               wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "import-program":
+                output = client.import_program(args.path, decode=args.decode, after=args.after,
+                                               seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             else:

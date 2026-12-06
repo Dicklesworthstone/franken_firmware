@@ -31,11 +31,12 @@ from mix import SCHEMA as MIX_SCHEMA, parse_plan, read_plan
 from pcm import MAX_FRAMES
 from rooms import read_group
 from session_sources import SessionSourceError, prepare_tracks
-from session_program import prepare_program
+from session_program import SEGMENT_FRAMES, prepare_program
 from session_mix import SessionMix, SessionMixError
-from session_queue import PlaybackQueue, QueueError
+from session_queue import MAX_ENTRIES, PlaybackQueue, QueueError
 from session_groups import SessionGroups, SessionGroupError
-from session_imports import LocalSourceImporter, PreparedImport, SourceImportError, validate_import
+from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram,
+                             SourceImportError, validate_import)
 from session_import_worker import SourceImportWorker
 from wave_source import read_wave
 
@@ -59,6 +60,7 @@ COMMAND_FIELDS = {
     "move": {"entry", "before"}, "select": {"entry"},
     "group": {"group_id", "rooms"},
     "import": {"path", "frames", "start_frame", "decode", "after"},
+    "import_program": {"path", "decode", "after"},
 }
 
 
@@ -542,7 +544,8 @@ class Session:
                   "reason", "outcome", "stop_confirmed", "attempt",
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
                   "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
-                  "group_id", "imported_track", "imported_frames", "track_count"}
+                  "group_id", "imported_track", "imported_frames", "track_count",
+                  "imported_tracks", "imported_entries", "imported_sources"}
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -598,7 +601,7 @@ class Session:
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
             return
-        if kind == "import":
+        if kind in {"import", "import_program"}:
             self.import_source(command, active=active)
             return
         mix_record = None
@@ -703,9 +706,27 @@ class Session:
             return self.groups.current.profiles
         return _selection(self.options.get("members"), self.options.get("profiles"), None, None)
 
-    def source_plans(self, command):
+    def source_plans(self, command, *, frames=None):
         """Validate both publications before any source or queue state changes."""
         queue_command = {key: command[key] for key in ("command", "seq", "after") if key in command}
+        if command["command"] == "import_program":
+            # Before preparation, admit one slot and the insertion target. The
+            # worker receives the remaining capacity; all actual horizons and
+            # the possibly changed owner state are checked again at publication.
+            horizons = (1,) if frames is None else frames
+            queue_plan = self.queue.prepare_imports(queue_command, len(horizons))
+            if queue_plan.details["imported_tracks"][0] != len(self.tracks):
+                raise SessionError("source_inventory_mismatch")
+            if self.groups is not None:
+                group_plan = self.groups.prepare_sources(horizons)
+            else:
+                group_plan = None
+                try:
+                    for count in horizons:
+                        group.validate_session(count, 2_000_000_000, self.source_profiles())
+                except ValueError:
+                    raise SourceImportError("receiver_frame_limit") from None
+            return queue_plan, group_plan
         queue_plan = self.queue.prepare_import(queue_command)
         if queue_plan.details["imported_track"] != len(self.tracks):
             raise SessionError("source_inventory_mismatch")
@@ -720,6 +741,8 @@ class Session:
         return queue_plan, group_plan
 
     def publish_source(self, command, prepared):
+        if command["command"] == "import_program":
+            return self.publish_program(command, prepared)
         if (type(prepared) is not PreparedImport or not isinstance(prepared.path, Path)
                 or not prepared.path.is_absolute() or type(prepared.frames) is not int
                 or prepared.frames != command["frames"] or type(prepared.start_frame) is not int
@@ -743,6 +766,44 @@ class Session:
         self.complete(command, effect="source_imported", imported_frames=prepared.frames,
                       **queue_plan.details)
 
+    def publish_program(self, command, prepared):
+        """Install every prepared segment in one owner-thread transaction."""
+        if (type(prepared) is not PreparedProgram or type(prepared.tracks) is not tuple
+                or not 1 <= len(prepared.tracks) <= MAX_TRACKS):
+            raise SourceImportError("invalid_prepared_import")
+        paths = set()
+        for index, source in enumerate(prepared.tracks):
+            if (type(source) is not PreparedImport or not isinstance(source.path, Path)
+                    or not source.path.is_absolute() or source.path in paths
+                    or type(source.start_frame) is not int or source.start_frame != 0
+                    or type(source.frames) is not int or not 1 <= source.frames <= SEGMENT_FRAMES
+                    or index < len(prepared.tracks) - 1 and source.frames != SEGMENT_FRAMES
+                    or any(type(digest) is not str or len(digest) != 64
+                           or any(character not in "0123456789abcdef" for character in digest)
+                           for digest in (source.source_sha256, source.pcm_sha256))):
+                raise SourceImportError("invalid_prepared_import")
+            try:
+                relative = source.path.relative_to(self.directory)
+            except ValueError:
+                raise SourceImportError("invalid_prepared_import") from None
+            if ".." in relative.parts:
+                raise SourceImportError("invalid_prepared_import")
+            paths.add(source.path)
+        horizons = tuple(source.frames for source in prepared.tracks)
+        queue_plan, group_plan = self.source_plans(command, frames=horizons)
+        tracks = (*self.tracks, *(Track(source.path, source.start_frame, source.frames,
+                                       source.source_sha256, source.pcm_sha256)
+                                  for source in prepared.tracks))
+        # Preparation/validation above cannot expose a prefix. These commits
+        # perform no callbacks or file I/O, so observers see one complete import
+        # with the existing playback entry, cursor and room intent unchanged.
+        if group_plan is not None:
+            self.groups.commit_sources(group_plan)
+        self.queue.commit_imports(queue_plan)
+        self.tracks = tracks
+        self.complete(command, effect="program_imported", imported_sources=len(horizons),
+                      imported_frames=sum(horizons), **queue_plan.details)
+
     def import_source(self, command, *, active):
         try:
             normalized = validate_import(command)
@@ -754,16 +815,20 @@ class Session:
             if active and not asynchronous:
                 raise SourceImportError("source_import_requires_pause")
             self.source_plans(normalized)
+            limits = ({"max_tracks": min(MAX_TRACKS - len(self.tracks),
+                                         MAX_ENTRIES - len(self.queue.entries))}
+                      if normalized["command"] == "import_program" else {})
             if asynchronous:
-                self.importer.submit(normalized, self.source_profiles())
+                self.importer.submit(normalized, self.source_profiles(), **limits)
                 self.pending_import = normalized
-                self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
+                self._response({"event": "accepted", "seq": command["seq"], "command": command["command"]})
             else:
-                self._response({"event": "accepted", "seq": command["seq"], "command": "import"})
+                self._response({"event": "accepted", "seq": command["seq"], "command": command["command"]})
                 def checkpoint():
                     self.signals.check()
                     self.events.service()
-                prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint)
+                prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint,
+                                                 **limits)
                 self.publish_source(normalized, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
             if getattr(error, "cleanup_failed", False):
