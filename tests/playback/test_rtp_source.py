@@ -1,0 +1,106 @@
+"""Synthetic RTP wire records and independent localhost receiver PCM checks."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+
+from test_wave_group import ROOT
+import test_wave_group
+
+sys.path.insert(0, str(ROOT / "scripts/playback"))
+from rtp_source import MAX_PACKETS, read_l16
+
+
+def packet(seq, stamp, pcm, *, ssrc=13, pt=97, flags=0x80, extra=b"", padding=b""):
+    return struct.pack(">BBHII", flags, pt, seq, stamp, ssrc) + extra + pcm + padding
+
+
+def dump(*packets):
+    # rtpdump records store packet size, original wire size and arrival offset.
+    return (b"#!rtpplay1.0 0.0.0.0/0\n" + bytes(16)
+            + b"".join(struct.pack(">HHI", len(p) + 8, len(p), i) + p for i, p in enumerate(packets)))
+
+
+class RtpSourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "input.rtpdump"
+
+    def read(self, wire, **options):
+        self.path.write_bytes(wire)
+        return read_l16(self.path, **{"payload_type": 97, "rate": 48000, **options})
+
+    def test_wrap_reorder_padding_extensions_and_duplicate(self):
+        a = packet(65535, 0xffffffff, b"\x01\x02\xff\x00")
+        # One CSRC, one extension word and a two-byte RTP pad, marker set.
+        b = packet(0, 0, b"\x00\x03\x00\x04", flags=0xb1, pt=225,
+                   extra=bytes(4) + struct.pack(">HHI", 123, 1, 45), padding=b"\x00\x02")
+        clip, clock = self.read(dump(b, a, b))
+        self.assertEqual(clip.pcm, b"\x02\x01\x00\xff\x03\x00\x04\x00")
+        self.assertEqual(clock["first_sequence"], 65535)
+        self.assertEqual(clock["first_timestamp"], 0xffffffff)
+        self.assertEqual(clock["reordered_packets"], 1)
+        self.assertEqual(clock["duplicate_packets"], 1)
+        self.assertEqual(clock["unique_packets"], 2)
+
+    def test_incomplete_or_mixed_timeline_fails(self):
+        a = packet(1, 10, bytes(4))
+        for wire, error in [
+                (dump(), "empty"), (dump(a)[:-1], "complete RTP"),
+                (dump(a, packet(3, 11, bytes(4))), "sequence"),
+                (dump(a, packet(2, 12, bytes(4))), "timestamp"),
+                (dump(a, packet(1, 10, b'abcd')), "conflicting"),
+                (dump(a, packet(2, 11, bytes(4), ssrc=12)), "source changed"),
+                (dump(packet(1, 0, bytes(4), pt=98)), "payload type"),
+                (dump(packet(1, 0, bytes(4), flags=0xa0)), "padding"),
+                (dump(packet(1, 0, bytes(2), flags=0x90)), "extension"),
+                (dump(a, packet(19, 29, bytes(4)), packet(2, 11, bytes(4))), "reorder window")]:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.read(wire)
+        with self.assertRaisesRegex(ValueError, "packet count"):
+            self.read(dump(*([a] * (MAX_PACKETS + 1))))
+        with self.assertRaisesRegex(ValueError, "payload type"):
+            self.read(dump(a), payload_type=10)
+
+    def test_group_cli_publishes_timestamp_ordered_samples_for_every_room(self):
+        # Independent peer from the WAV end-to-end suite, consuming signed packets.
+        peer = self.root / "receiver"
+        peer.write_text(f"#!{sys.executable}\nimport runpy\n"
+                        f"runpy.run_path({test_wave_group.__file__!r}, run_name='__receiver__')\n")
+        peer.chmod(0o700)
+        blocks = []
+        little = bytearray()
+        frames = 0
+        for seq, n in enumerate((141, 263, 21), 22):
+            samples = [(frame - 300, 700 - frame) for frame in range(frames, frames + n)]
+            blocks.append(packet(seq, 135 + frames, b"".join(struct.pack(">hh", *lr) for lr in samples)))
+            little.extend(b"".join(struct.pack("<hh", *lr) for lr in samples))
+            frames += n
+        self.path.write_bytes(dump(blocks[1], blocks[0], blocks[2]))
+        out = self.root / "group"
+        args = [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(peer),
+                "--rtp-l16", str(self.path), "--rtp-rate", "48000", "--rtp-payload-type", "97",
+                "--members", "2", "--output-dir", str(out)]
+        result = subprocess.run(args, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = json.loads(result.stdout)
+        self.assertEqual(info["frames"], frames)
+        self.assertEqual(info["source_pcm_sha256"], hashlib.sha256(little).hexdigest())
+        self.assertEqual(info["rtp"]["first_timestamp"], 135)
+        self.assertEqual(set(info["members"]), {"member-1", "member-2"})
+        for row in info["members"].values():
+            with wave.open(str(out / "audio" / row["file"]), "rb") as audio:
+                self.assertEqual(audio.readframes(frames + 1), little)
+        self.path.write_bytes(dump(blocks[0], blocks[2]))
+        args[-1] = str(self.root / "invalid-group")
+        result = subprocess.run(args, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"sequence", result.stderr)
+        self.assertFalse(Path(args[-1]).exists())

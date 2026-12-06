@@ -592,6 +592,30 @@ This checks two- and three-member local groups and wrong-key member
 isolation. It neither discovers Sonos devices nor establishes physical
 output synchronization, native service support, or production group control.
 
+### Replay offline stereo RTP audio into a group
+
+A finite `rtpdump` 1.0 recording of clear RTP/L16 media can supply the
+samples for the same host group. Use the payload type and clock rate from
+the source's negotiated profile. For a dynamic payload type of 97:
+
+```bash
+python3 scripts/playback/group.py --binary target/debug/franken-speaker \
+  --rtp-l16 build/synthetic.rtpdump --rtp-rate 48000 --rtp-payload-type 97 \
+  --members 2 --output-dir build/rtp-group-run
+```
+
+The input profile is stereo, signed big-endian 16-bit PCM at 48 kHz. A run
+accepts one SSRC, 8 MiB of input, 16,384 records and up to 16 sequence
+positions of reordering. The coordinator restores sample order across sequence
+and timestamp wrap, removes byte-identical duplicates, and checks the RTP
+timestamp increment against every packet's frame count before starting any
+renderer. Gaps, source changes, truncated captures and conflicting duplicates
+fail admission. The first RTP sample maps to the group's new presentation
+anchor. The receipt records the source clock, sequence and packet counts.
+Only sanitized synthetic captures belong in tests. This path exercises the
+media portion of a receiver offline. AirPlay discovery, pairing, encryption
+and physical output qualification remain separate work.
+
 ### Protected output through the retained HAL model
 
 An explicit build with the `harness` feature also provides

@@ -31,6 +31,7 @@ from live_mix import LiveMix, control_pipe
 from mix import read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from rooms import read_group
+from rtp_source import read_l16
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, publish_stream, read_wave
 
@@ -674,6 +675,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
          expected_source_sha256=None, expected_catalog_sha256=None,
+         rtp_path=None, rtp_rate=None, rtp_payload_type=None,
          on_mix_applied=None, on_mix_rejected=None) -> dict:
     group = None
     if expected_catalog_sha256 is not None and room_catalog is None:
@@ -695,8 +697,12 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     session.group = group
     session.profiles = by_member
     session.check()
-    if sum(value is not None for value in (source, pcm_input, playlist_path)) != 1:
-        raise ValueError("choose a source file, PCM pipe or playlist")
+    if sum(value is not None for value in (source, pcm_input, playlist_path, rtp_path)) != 1:
+        raise ValueError("choose a source file, PCM pipe, RTP capture or playlist")
+    if rtp_path is None and (rtp_rate is not None or rtp_payload_type is not None):
+        raise ValueError("RTP profile options require --rtp-l16")
+    if rtp_path is not None and (wav_start_frame is not None or wav_frames is not None):
+        raise ValueError("RTP captures supply a complete packet timeline")
     if playlist_path is not None and any(value is not None for value in (
             wav_start_frame, wav_frames, pcm_frames, decode_frames, decode_start_frame)):
         raise ValueError("a playlist declares its own track ranges; no WAV, PCM or decode range flags")
@@ -729,16 +735,20 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
                   wav_start_frame is not None or wav_frames is not None)
     if expected_source_sha256 is not None and not wave_input:
         raise ValueError("an admitted source digest requires WAV input")
-    if ((mix_path is not None or mix_control_fd is not None)
-            and pcm_input is None and not wave_input and not decoded and playlist_path is None):
+    pcm_source = wave_input or decoded or any(value is not None for value in (pcm_input, playlist_path, rtp_path))
+    if not pcm_source and (mix_path is not None or mix_control_fd is not None):
         raise ValueError("--mix requires PCM input; use --decode-frames for a compressed source")
-    if pcm_copies != 1 and pcm_input is None and not wave_input and not decoded and playlist_path is None:
-        raise ValueError("--pcm-copies requires a WAV source, --decode-frames, --pcm-stdin or --playlist")
+    if not pcm_source and pcm_copies != 1:
+        raise ValueError("--pcm-copies requires a WAV source, --rtp-l16, --decode-frames, --pcm-stdin or --playlist")
     if playlist_path is not None:
         specification = playlist.read_manifest(playlist_path)
         # Reject a playlist that cannot fit every selected receiver before any
         # decoder is launched or private run directory is created.
         validate_session(specification.frames, time.time_ns() + 2_000_000_000, by_member)
+    if rtp_path is not None:
+        rtp_clip, rtp_clock = read_l16(rtp_path, rate=rtp_rate, payload_type=rtp_payload_type,
+                                       checkpoint=session.check)
+        validate_session(rtp_clip.frames, time.time_ns() + 2_000_000_000, by_member)
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
@@ -756,6 +766,11 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         frames = clip.frames
         details = {"codec": "pcm-s16le", "input": "playlist", "source_pcm_sha256": clip.sha256,
                    "playlist": prepared.metadata()}
+    elif rtp_path is not None:
+        clip = rtp_clip
+        frames = clip.frames
+        details = {"codec": "pcm-s16le", "input": "rtpdump-l16", "source_pcm_sha256": clip.sha256,
+                   "rtp": rtp_clock}
     elif pcm_input is not None:
         frames = pcm_frames
         details = {"codec": "pcm-s16le", "input": "stdin"}
@@ -855,6 +870,9 @@ def main(argv=None):
     inputs.add_argument("--input", type=Path, help="finite MP3, Ogg Vorbis, or PCM WAV")
     inputs.add_argument("--pcm-stdin", action="store_true", help="stream headerless 48 kHz stereo S16LE from a pipe")
     inputs.add_argument("--playlist", type=Path, help="local JSON playlist of exact excerpts on one gapless timeline")
+    inputs.add_argument("--rtp-l16", type=Path, help="finite offline rtpdump with stereo L16 media")
+    parser.add_argument("--rtp-rate", type=int, help="negotiated RTP L16 sample rate")
+    parser.add_argument("--rtp-payload-type", type=int, help="negotiated RTP L16 payload type")
     parser.add_argument("--pcm-frames", type=int, help="exact finite frame horizon for --pcm-stdin")
     parser.add_argument("--decode-frames", type=int,
                         help="decode this exact number of 48 kHz stereo frames from a local file with FFmpeg")
@@ -884,6 +902,7 @@ def main(argv=None):
                           pcm_input=sys.stdin.buffer if args.pcm_stdin else None, pcm_frames=args.pcm_frames,
                           pcm_copies=args.pcm_copies, decode_frames=args.decode_frames,
                           decode_start_frame=args.decode_start_frame, decoder_binary=args.decoder_binary,
+                          rtp_path=args.rtp_l16, rtp_rate=args.rtp_rate, rtp_payload_type=args.rtp_payload_type,
                           playlist_path=args.playlist, mix_path=args.mix, mix_control_fd=args.mix_control_fd,
                           cancellation=cancellation)
     except PlaybackCancelled as error:
