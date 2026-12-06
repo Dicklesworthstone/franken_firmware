@@ -24,8 +24,10 @@ python3 scripts/playback/session_server.py \
 
 `--playlist`, `--decode`, `--decoder-binary`, `--room-catalog`, `--group`,
 `--profiles`, and `--mix` retain the existing admission rules. Sources and
-configuration are frozen before the listener is exposed. The service starts
-paused. It prints one startup JSON record with `event: "service_ready"`, its
+configuration are frozen before the listener is exposed. For a full local track, use `--program music.flac --decode` or
+`--program music.wav` in place of `--input` and `--frames`. The owner
+queues consecutive ten-second segments and starts a new receiver run per
+segment. The service starts paused. It prints one startup JSON record with `event: "service_ready"`, its
 `socket` path and a newly generated `session` instance ID. Subsequent playback
 events travel over the control socket.
 

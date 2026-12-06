@@ -1,9 +1,12 @@
 """Admit whole local music programs as consecutive finite receiver runs."""
+from contextlib import ExitStack, closing
 import hashlib
 import os
+import select
 import stat
 import time
 
+from decoder import DecodedSource, DecoderError, MAX_READ_BYTES
 import group
 from pcm import FRAME_BYTES, RATE
 import playlist
@@ -41,23 +44,56 @@ def _wave_segments(path, deadline):
             raise SessionSourceError("program_source_changed")
 
 
-def prepare_program(directory, path, by_member, *, checkpoint=None):
+def _decoded_segments(source, deadline):
+    size = SEGMENT_FRAMES * FRAME_BYTES
+    pcm = bytearray()
+    while True:
+        remaining = playlist._remaining(deadline)
+        source.service()
+        chunk = source.pipe.read(min(MAX_READ_BYTES, size - len(pcm)))
+        if chunk is None:
+            select.select([source.pipe.fileno()], [], [], min(remaining, 0.01))
+            continue
+        if not chunk:
+            break
+        pcm.extend(chunk)
+        if len(pcm) == size:
+            yield pcm
+            pcm = bytearray()
+    source.finish(timeout=min(2.0, playlist._remaining(deadline)))
+    if pcm:
+        yield pcm
+
+
+def prepare_program(directory, path, by_member, *, checkpoint=None, decoder=None):
     """Copy a pinned program once, retaining only canonical, individually bounded WAVs."""
     deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
     tracks, rows = [], []
     start = 0
     try:
-        for index, pcm in enumerate(_wave_segments(path, deadline)):
-            frames = len(pcm) // FRAME_BYTES
-            group.validate_session(frames, 1 << 61, by_member)
-            destination = directory / f"source-{index:03}.wav"
-            wav_hash = _write_wave(destination, pcm, deadline, index)
-            pcm_hash = hashlib.sha256(pcm).hexdigest()
-            tracks.append(PreparedTrack(destination, frames, wav_hash, pcm_hash))
-            rows.append({"index": index, "input": "whole-program", "start_frame": 0,
-                         "source_start_frame": start, "frames": frames,
-                         "wav_sha256": wav_hash, "pcm_sha256": pcm_hash})
-            start += frames
-    except playlist.PlaylistError as error:
-        raise SessionSourceError(error.code) from None
+        with ExitStack() as owned:
+            if decoder is None:
+                chunks = owned.enter_context(closing(_wave_segments(path, deadline)))
+            else:
+                limit = min(SEGMENT_FRAMES * MAX_TRACKS,
+                            (MAX_CANONICAL_BYTES - MAX_TRACKS * WAVE_HEADER_BYTES) // FRAME_BYTES)
+                source = owned.enter_context(DecodedSource(
+                    path, frames=None, program_limit=limit, executable=decoder, checkpoint=checkpoint))
+                chunks = _decoded_segments(source, deadline)
+            for index, pcm in enumerate(chunks):
+                frames = len(pcm) // FRAME_BYTES
+                group.validate_session(frames, 1 << 61, by_member)
+                destination = directory / f"source-{index:03}.wav"
+                wav_hash = _write_wave(destination, pcm, deadline, index)
+                pcm_hash = hashlib.sha256(pcm).hexdigest()
+                tracks.append(PreparedTrack(destination, frames, wav_hash, pcm_hash))
+                rows.append({"index": index, "input": "whole-program", "start_frame": 0,
+                             "source_start_frame": start, "frames": frames,
+                             "wav_sha256": wav_hash, "pcm_sha256": pcm_hash})
+                start += frames
+    except (playlist.PlaylistError, DecoderError) as error:
+        failure = SessionSourceError(error.code)
+        failure.cleanup_failed = (getattr(error, "cleanup_failed", False)
+                                  or error.code in {"cleanup_failed", "process_ownership_lost"})
+        raise failure from None
     return tuple(tracks), rows

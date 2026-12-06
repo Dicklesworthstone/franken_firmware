@@ -153,7 +153,7 @@ def _selection(members, profiles, room_catalog, group_id):
 def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
             group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None, program=None):
     """Freeze every source and selected room/mix setting before any renderer starts."""
-    if program is not None and (tracks or decode):
+    if program is not None and tracks:
         raise SessionError("conflicting_program_selection")
     if program is None and not 1 <= len(tracks) <= MAX_TRACKS:
         raise SessionError("invalid_queue")
@@ -167,7 +167,9 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     if decode or program is not None:
         try:
             if program is not None:
-                prepared, prepared_metadata = prepare_program(directory, program, by_member, checkpoint=checkpoint)
+                prepared, prepared_metadata = prepare_program(
+                    directory, program, by_member, checkpoint=checkpoint,
+                    decoder=(decoder_binary or "ffmpeg") if decode else None)
             else:
                 prepared, prepared_metadata = prepare_tracks(
                     directory, tracks, by_member, decode=True,
@@ -176,7 +178,9 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
                                    for index in range(len(prepared)))
             canonical_bytes = sum(track.path.stat().st_size for track in prepared)
         except SessionSourceError as error:
-            raise SessionError(error.code) from None
+            failure = SessionError(error.code)
+            failure.cleanup_failed = getattr(error, "cleanup_failed", False)
+            raise failure from None
         admitted = [Track(track.path, 0, track.frames, track.wav_sha256, track.pcm_sha256)
                     for track in prepared]
     else:
@@ -1065,7 +1069,7 @@ def argument_parser(*, description=__doc__):
     parser.add_argument("--binary", required=True, type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
-    source.add_argument("--program", type=Path, help="split a whole 48 kHz stereo PCM16 WAV into finite queue entries")
+    source.add_argument("--program", type=Path, help="queue a whole local program in bounded segments (PCM WAV or --decode)")
     source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")

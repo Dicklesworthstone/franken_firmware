@@ -75,6 +75,13 @@ python3 scripts/playback/session.py --binary target/debug/franken-speaker \
   --program music.wav --members 2 --output-dir build/program-session
 ```
 
+Add `--decode` for a complete WAV, FLAC, MP3, Ogg, ADTS AAC or supported
+M4A source. FFmpeg opens the pinned source once, converts it to 48 kHz
+stereo PCM16, and decodes through EOF. Use `--program` without `--frames`;
+container duration metadata is optional. Decoded input files have a 32 MiB limit.
+Empty audio, incomplete sample frames, excess duration and decoder failures
+abort startup before any room receives START.
+
 The owner starts paused. Send `{"seq":1,"command":"play"}` to play from the
 first sample through the final sample. The same option works with
 `session_server.py`. A program occupies one queue entry per ten seconds,
@@ -86,8 +93,8 @@ the selected entry. The startup `session.json` records each entry's
 
 Admission opens the source once and copies consecutive PCM ranges into
 immutable WAV snapshots. It checks the source for concurrent changes before
-advertising readiness. The input and retained canonical files each have a
-64 MiB ceiling. Once ready, the owner can play, edit, checkpoint and restore
+advertising readiness. Direct PCM WAV input and retained canonical files
+each have a 64 MiB ceiling. Once ready, the owner can play, edit, checkpoint and restore
 the queue after the original file moves or changes.
 
 ## Command behavior
@@ -352,7 +359,7 @@ the assigned entry ID, without inserting, moving or removing anything twice.
 ## Decode local audio sources
 
 Add `--decode` to prepare local files through the existing supervised FFmpeg
-decoder. A single-file selection requires an explicit `--frames` horizon;
+decoder. An `--input` selection requires an explicit `--frames` horizon;
 `--start-frame` and all queue ranges refer to the converted 48 kHz stereo PCM16
 timeline. AAC and Apple Lossless in M4A use the FFmpeg `fd` input protocol
 to seek in the snapshotted file. This also supports indexes written at the end

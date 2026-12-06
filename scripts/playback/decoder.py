@@ -20,6 +20,7 @@ RATE = 48_000
 CHANNELS = 2
 FRAME_BYTES = CHANNELS * 2
 MAX_FRAMES = 1_000_000
+MAX_PROGRAM_FRAMES = 64 * 1024 * 1024 // FRAME_BYTES
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 MAX_READ_BYTES = 64 * 1024
@@ -94,13 +95,13 @@ class _CountedOutput:
             raise DecoderError("bounded_output_read_required")
         if size == 0:
             return b""
-        remaining = self._owner.frames * FRAME_BYTES - self.bytes_read
+        remaining = self._owner.output_limit_bytes - self.bytes_read
         # Even a consumer requesting beyond the horizon reads at most one
         # surplus byte. No unbounded read-all or allocation is exposed.
         data = self._stream.read(min(size, remaining + 1))
         if data:
             if len(data) > remaining:
-                self._owner._fail("output_surplus")
+                self._owner._fail("program_frame_limit" if self._owner.frames is None else "output_surplus")
             self.bytes_read += len(data)
         elif data == b"":
             self.eof = True
@@ -116,15 +117,25 @@ class DecodedSource:
     then call ``finish`` before acknowledging successful playback. The pipe is
     nonblocking. Neither all expected bytes nor a zero exit alone establishes
     completion: both pipes must reach EOF and the declared byte count must match.
+    For a whole program, pass frames=None and a positive program_limit. Drain
+    to EOF within that ceiling; finish reports the observed number of complete
+    canonical frames. Empty, partial-frame and excess output fail admission.
     ``finish`` does not consume an unread audio tail to manufacture that match.
     """
 
-    def __init__(self, source: Path, *, frames: int, start_frame: int = 0,
-                 executable: Path | str = "ffmpeg", checkpoint=None):
-        if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+    def __init__(self, source: Path, *, frames: int | None, start_frame: int = 0,
+                 executable: Path | str = "ffmpeg", checkpoint=None, program_limit=None):
+        if frames is None:
+            if (type(program_limit) is not int or not 1 <= program_limit <= MAX_PROGRAM_FRAMES
+                    or type(start_frame) is not int or start_frame != 0):
+                raise DecoderError("invalid_frame_range")
+            self.output_limit_bytes = program_limit * FRAME_BYTES
+        elif (program_limit is not None or type(frames) is not int or not 1 <= frames <= MAX_FRAMES
                 or type(start_frame) is not int or start_frame < 0
                 or start_frame > (1 << 63) - 1 - frames):
             raise DecoderError("invalid_frame_range")
+        else:
+            self.output_limit_bytes = frames * FRAME_BYTES
         if checkpoint is not None and not callable(checkpoint):
             raise DecoderError("invalid_checkpoint")
         if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
@@ -155,9 +166,10 @@ class DecodedSource:
             self._source.seek(0)
             # Conversion precedes trimming: start/count always refer to the
             # canonical 48 kHz output timeline, including mono/rate conversion.
-            filters = (f"aresample={RATE},aformat=sample_fmts=s16:channel_layouts=stereo,"
-                       f"atrim=start_sample={start_frame}:end_sample={start_frame + frames},"
-                       "asetpts=N/SR/TB")
+            filters = f"aresample={RATE},aformat=sample_fmts=s16:channel_layouts=stereo"
+            if frames is not None:
+                filters += f",atrim=start_sample={start_frame}:end_sample={start_frame + frames}"
+            filters += ",asetpts=N/SR/TB"
             input_args = ["-protocol_whitelist", "pipe", "-f", self.demuxer, "-i", "pipe:0"]
             if self.demuxer == "mov":
                 # A trailing moov box requires backward seeks into the pinned
@@ -259,7 +271,12 @@ class DecodedSource:
         if self._finished:
             return self.metadata()
         self.service()
-        if self.pipe.bytes_read != self.frames * FRAME_BYTES:
+        if self.frames is None:
+            if not self.pipe.eof:
+                self._fail("program_output_not_drained")
+            if not self.pipe.bytes_read or self.pipe.bytes_read % FRAME_BYTES:
+                self._fail("invalid_program_output")
+        elif self.pipe.bytes_read != self.frames * FRAME_BYTES:
             self._fail("output_short")
         deadline = min(self._started + MAX_RUNTIME_SECONDS, time.monotonic() + timeout)
         while True:
@@ -278,6 +295,8 @@ class DecodedSource:
             if self.pipe.eof and self._stderr_eof and self._returncode == 0:
                 if _stamp(os.fstat(self._source.fileno())) != self._source_stamp:
                     self._fail("source_changed")
+                if self.frames is None:
+                    self.frames = self.pipe.bytes_read // FRAME_BYTES
                 self._finished = True
                 return self.metadata()
             remaining = deadline - time.monotonic()

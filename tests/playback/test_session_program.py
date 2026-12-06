@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 from unittest import mock
@@ -57,6 +58,49 @@ class ProgramTests(unittest.TestCase):
         saved = json.loads((self.run / "checkpoint.json").read_text())
         self.assertEqual([row["frames"] for row in saved["tracks"]], counts)
         self.assertEqual(saved["storage"], {"source_bytes": 0, "canonical_bytes": len(pcm) + 44 * 3})
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg for FLAC")
+    def test_complete_flac_decodes_once_and_preserves_every_sample(self):
+        frames = 1_000_013
+        pcm = random.Random(47).randbytes(frames * 4)
+        self.write_wave(self.source, pcm)
+        encoded = self.root / "program.flac"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(self.source),
+                        "-c:a", "flac", str(encoded)], check=True, timeout=15)
+        self.source = encoded
+        args = session.argument_parser().parse_args(self.arguments("--decode"))
+        with mock.patch.object(program, "DecodedSource", wraps=program.DecodedSource) as decoder:
+            tracks, options = session.prepare_arguments(args)
+        self.assertEqual(decoder.call_count, 1)
+        self.assertEqual([track.frames for track in tracks], [480_000, 480_000, 40_013])
+        position = 0
+        for track in tracks:
+            with wave.open(str(track.path), "rb") as source:
+                self.assertEqual(source.readframes(track.frames), pcm[position * 4:(position + track.frames) * 4])
+            position += track.frames
+        self.assertEqual(options["_import_options"]["canonical_bytes"], len(pcm) + 3 * 44)
+
+    def test_decoded_program_limits_cleanup_and_frame_alignment(self):
+        decoder = self.root / "synthetic-decoder"
+        for index, (count, exit_code, reason) in enumerate((
+                (0, 0, "invalid_program_output"), (5, 0, "invalid_program_output"),
+                (17, 0, "program_frame_limit"), (16, 7, "decoder_exit"),
+                (16, 0, None))):
+            with self.subTest(count=count, exit_code=exit_code):
+                decoder.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                                   f"os.write(1, bytes({count}))\nsys.exit({exit_code})\n")
+                decoder.chmod(0o700)
+                self.run = self.root / f"test-{index}"
+                args = session.argument_parser().parse_args(
+                    self.arguments("--decode", "--decoder-binary", str(decoder)))
+                with mock.patch.object(program, "SEGMENT_FRAMES", 2), mock.patch.object(program, "MAX_TRACKS", 2):
+                    if reason is None:
+                        tracks, _ = session.prepare_arguments(args)
+                        self.assertEqual([track.frames for track in tracks], [2, 2])
+                    else:
+                        with self.assertRaisesRegex(session.SessionError, reason):
+                            session.prepare_arguments(args)
+                        self.assertFalse((self.run / "session.json").exists())
 
     def test_segment_offsets_and_storage_budgets_precede_publication(self):
         with mock.patch.object(program, "SEGMENT_FRAMES", 500), mock.patch.object(program, "MAX_TRACKS", 2):
