@@ -34,38 +34,50 @@ def main(argv=None):
 
     control = owner = importer = None
     result = 1
+    cleanup_succeeded = False
     try:
         with Cancellation() as signals:
             try:
-                tracks, options = session.prepare_arguments(args, checkpoint=signals.check)
-                importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
-                                              **options.pop("_import_options"))
-                socket_path = (args.socket or args.output_dir / "control.sock").absolute()
-                # Constructor callbacks are inert until service() runs. Bind exactly
-                # one owner before exposing its first state or taking any command.
-                groups = options.get("_groups")
-                control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
-                                        result=lambda sequence: owner._result(sequence),
-                                        catalog=groups.catalog_page if groups is not None else None,
-                                        lease_seconds=args.lease_seconds)
-                owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
-                                        tracks, options, control, control, signals, source_importer=importer)
-                print(json.dumps({"schema": SCHEMA, "event": "service_ready",
-                                  "session": control.incarnation, "socket": str(socket_path)},
-                                 sort_keys=True, separators=(",", ":")), flush=True)
-                result = owner.run()
-            finally:
-                signals.suspend()
                 try:
-                    # Flush observed STOP and pending-import rejections even
-                    # if the following producer cleanup cannot be confirmed.
-                    # Delivery itself does not establish receiver STOP proof.
-                    if control is not None and owner is not None:
-                        control.drain(timeout=1.0)
+                    tracks, options = session.prepare_arguments(args, checkpoint=signals.check)
+                    importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
+                                                  **options.pop("_import_options"))
+                    socket_path = (args.socket or args.output_dir / "control.sock").absolute()
+                    # Constructor callbacks are inert until service() runs. Bind exactly
+                    # one owner before exposing its first state or taking any command.
+                    groups = options.get("_groups")
+                    control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
+                                            result=lambda sequence: owner._result(sequence),
+                                            catalog=groups.catalog_page if groups is not None else None,
+                                            lease_seconds=args.lease_seconds)
+                    owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
+                                            tracks, options, control, control, signals, source_importer=importer)
+                    print(json.dumps({"schema": SCHEMA, "event": "service_ready",
+                                      "session": control.incarnation, "socket": str(socket_path)},
+                                     sort_keys=True, separators=(",", ":")), flush=True)
+                    result = owner.run()
                 finally:
-                    if importer is not None:
-                        importer.close()
-            if args.checkpoint_on_stop and owner.state == "stopped":
+                    signals.suspend()
+                    try:
+                        # Flush observed STOP and pending-import rejections even
+                        # if the following producer cleanup cannot be confirmed.
+                        # Delivery itself does not establish receiver STOP proof.
+                        if control is not None and owner is not None:
+                            control.drain(timeout=1.0)
+                    finally:
+                        if importer is not None:
+                            importer.close()
+                cleanup_succeeded = True
+            finally:
+                if control is not None:
+                    try:
+                        control.close()
+                    except (OSError, ValueError):
+                        print("session service failed: control_cleanup_failed", file=sys.stderr)
+                        cleanup_succeeded, result = False, 1
+            # The retired control endpoint cannot accept work after the saved
+            # outcome. Suspended signal handling covers this final publication.
+            if args.checkpoint_on_stop and cleanup_succeeded and owner.state == "stopped":
                 owner.save_stopped(importer)
     except PlaybackCancelled as error:
         result = 128 + error.signum
@@ -74,13 +86,6 @@ def main(argv=None):
         code = (error.code if isinstance(error, (session.SessionError, SocketControlError, SourceImportError))
                 else "input_or_control_failed")
         print(f"session service failed: {code}", file=sys.stderr)
-    finally:
-        if control is not None:
-            try:
-                control.close()
-            except (OSError, ValueError):
-                print("session service failed: control_cleanup_failed", file=sys.stderr)
-                result = 1
     return result
 
 

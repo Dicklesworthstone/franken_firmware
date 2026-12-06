@@ -1191,25 +1191,48 @@ def main(argv=None):
     args = argument_parser().parse_args(argv)
     commands = events = importer = owner = None
     result = 1
+    cleanup_succeeded = False
     try:
         with Cancellation() as signals:
             try:
-                tracks, options = prepare_arguments(args, checkpoint=signals.check)
-                importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
-                                              **options.pop("_import_options"))
-                # Keep cleanup ownership if event initialization fails.
-                commands = Commands(sys.stdin.fileno())
-                events = Events(sys.stdout.fileno())
-                owner = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
-                                commands, events, signals, source_importer=importer)
-                result = owner.run()
+                try:
+                    tracks, options = prepare_arguments(args, checkpoint=signals.check)
+                    importer = SourceImportWorker(args.output_dir.absolute(), checkpoint=signals.check,
+                                                  **options.pop("_import_options"))
+                    # Keep cleanup ownership if event initialization fails.
+                    commands = Commands(sys.stdin.fileno())
+                    events = Events(sys.stdout.fileno())
+                    owner = Session(args.binary.resolve(), args.output_dir.absolute(), tracks, options,
+                                    commands, events, signals, source_importer=importer)
+                    result = owner.run()
+                finally:
+                    # Receiver cleanup precedes this bounded producer shutdown.
+                    # Repeated signals must not interrupt owned child retirement.
+                    signals.suspend()
+                    if importer is not None:
+                        importer.close()
+                cleanup_succeeded = True
             finally:
-                # Receiver cleanup precedes this bounded producer shutdown.
-                # Repeated signals must not interrupt owned child retirement.
-                signals.suspend()
-                if importer is not None:
-                    importer.close()
-            if args.checkpoint_on_stop and owner.state == "stopped":
+                # stdin/stdout may share an open-file description (a terminal or a
+                # duplicated socket). Drain events before restoring command flags.
+                try:
+                    if events is not None:
+                        try:
+                            events.close()
+                        except (OSError, ValueError):
+                            print("session failed: event_consumer_unavailable", file=sys.stderr)
+                            cleanup_succeeded, result = False, 1
+                finally:
+                    if commands is not None:
+                        try:
+                            commands.close()
+                        except (OSError, ValueError):
+                            print("session failed: command_consumer_unavailable", file=sys.stderr)
+                            cleanup_succeeded, result = False, 1
+            # Publication is a final outcome, after every owned producer and
+            # controller has retired. Keep first-signal handling suspended until
+            # the checkpoint is durable, including for a signalled orderly stop.
+            if args.checkpoint_on_stop and cleanup_succeeded and owner.state == "stopped":
                 owner.save_stopped(importer)
     except PlaybackCancelled as error:
         result = 128 + error.signum
@@ -1217,24 +1240,6 @@ def main(argv=None):
         result = 1
         code = error.code if isinstance(error, (SessionError, SourceImportError)) else "input_or_playback_failed"
         print(f"session failed: {code}", file=sys.stderr)
-    finally:
-        # stdin/stdout may share an open-file description (a terminal or a
-        # duplicated socket). Unwind in reverse order so event draining stays
-        # nonblocking and the original shared flags are restored last.
-        try:
-            if events is not None:
-                try:
-                    events.close()
-                except (OSError, ValueError):
-                    print("session failed: event_consumer_unavailable", file=sys.stderr)
-                    result = 1
-        finally:
-            if commands is not None:
-                try:
-                    commands.close()
-                except (OSError, ValueError):
-                    print("session failed: command_consumer_unavailable", file=sys.stderr)
-                    result = 1
     return result
 
 
