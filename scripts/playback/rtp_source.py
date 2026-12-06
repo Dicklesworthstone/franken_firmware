@@ -1,10 +1,13 @@
 """Read a finite, clear stereo L16 RTP stream from an offline rtpdump 1.0 file."""
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import re
 import stat
 import struct
+import wave
 
 from pcm import FRAME_BYTES, MAX_FRAMES
 from wave_source import WaveClip
@@ -132,10 +135,11 @@ def _clock_mapping(reports, ssrc, first_stamp, rate, frames):
 
 def read_l16(path, *, rate, payload_type, checkpoint=None):
     """Validate the complete finite timeline before any renderer starts."""
-    if type(rate) is not int or rate != 48_000:
-        raise ValueError("select a 48000 Hz stereo L16 capture")
-    if type(payload_type) is not int or not 96 <= payload_type <= 127:
-        raise ValueError("48 kHz L16 requires a negotiated dynamic RTP payload type")
+    if type(rate) is not int or rate not in (44_100, 48_000):
+        raise ValueError("select a 44100 or 48000 Hz stereo L16 capture")
+    if type(payload_type) is not int or not (
+            96 <= payload_type <= 127 or (rate == 44_100 and payload_type == 10)):
+        raise ValueError("invalid RTP payload type for the stereo L16 clock rate")
     data = _snapshot(path)
     line = data.find(b"\n", 0, 256)
     if (line < 0 or not re.fullmatch(rb"#!rtpplay1\.0 [!-~]+/[0-9]{1,5}\r?", data[:line])
@@ -201,3 +205,17 @@ def read_l16(path, *, rate, payload_type, checkpoint=None):
     if mapping is not None:
         clock["sender_clock"] = mapping
     return WaveClip(bytes(little), 0, frames), clock
+
+
+def stage_rate_conversion(path, clip, rate):
+    """Create the supervised converter's private input from the already admitted samples."""
+    with io.BytesIO() as image:
+        with wave.open(image, "wb") as writer:
+            writer.setparams((2, 2, rate, 0, "NONE", ""))
+            writer.writeframesraw(clip.pcm)
+            # Give the resampling filter right-side context even for one-frame
+            # captures. The output horizon includes only the original duration.
+            writer.writeframesraw(bytes(64 * FRAME_BYTES))
+        with image.getbuffer() as data, path.open("xb") as output:
+            output.write(data)
+            return hashlib.sha256(data).hexdigest()

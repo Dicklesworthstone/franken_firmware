@@ -1,19 +1,22 @@
 """Synthetic RTP wire records and independent localhost receiver PCM checks."""
 import hashlib
 import json
+import shutil
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 
 from test_wave_group import ROOT
 import test_wave_group
 
 sys.path.insert(0, str(ROOT / "scripts/playback"))
-from rtp_source import MAX_PACKETS, read_l16
+from rtp_source import MAX_PACKETS, read_l16, stage_rate_conversion
+from decoder import DecodedSource, DecoderError
 
 
 def packet(seq, stamp, pcm, *, ssrc=13, pt=97, flags=0x80, extra=b"", padding=b""):
@@ -109,12 +112,66 @@ class RtpSourceTests(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 self.read(wire + control(body))
 
-    def test_group_cli_publishes_timestamp_ordered_samples_for_every_room(self):
-        # Independent peer from the WAV end-to-end suite, consuming signed packets.
+    def cli(self, out, rate, pt):
         peer = self.root / "receiver"
-        peer.write_text(f"#!{sys.executable}\nimport runpy\n"
-                        f"runpy.run_path({test_wave_group.__file__!r}, run_name='__receiver__')\n")
-        peer.chmod(0o700)
+        if not peer.exists():
+            # Independent peer from the WAV end-to-end suite, consuming signed packets.
+            peer.write_text(f"#!{sys.executable}\nimport runpy\n"
+                            f"runpy.run_path({test_wave_group.__file__!r}, run_name='__receiver__')\n")
+            peer.chmod(0o700)
+        return [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(peer),
+                "--rtp-l16", str(self.path), "--rtp-rate", str(rate), "--rtp-payload-type", str(pt),
+                "--members", "2", "--output-dir", str(out)]
+
+    def test_converter_binds_the_snapshot_of_the_admitted_packets(self):
+        clip, _ = self.read(dump(packet(41, 0, b"abcd", pt=10)), rate=44100, payload_type=10)
+        staged = self.root / "capture.wav"
+        digest = stage_rate_conversion(staged, clip, 44100)
+        self.assertEqual(hashlib.sha256(staged.read_bytes()).hexdigest(), digest)
+        data = bytearray(staged.read_bytes())
+        data[-1] ^= 1
+        staged.write_bytes(data)
+        with patch("subprocess.Popen") as spawn:
+            with self.assertRaisesRegex(DecoderError, "admitted_source_mismatch"):
+                DecodedSource(staged, frames=2, expected_sha256=digest)
+            spawn.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "host FFmpeg required")
+    def test_44100_clock_uses_one_attested_converter_for_both_rooms(self):
+        for frames, pt in ((1, 10), (4411, 100)):
+            with self.subTest(frames=frames, pt=pt):
+                samples = [(100 + i, 4000 - i) for i in range(frames)]
+                native = b"".join(struct.pack(">hh", *lr) for lr in samples)
+                self.path.write_bytes(dump(packet(41, 123, native, pt=pt)) + control(report(123, 1 << 42)))
+                out = self.root / str(frames)
+                result = subprocess.run(self.cli(out, 44100, pt), capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                row = json.loads(result.stdout)
+                wanted = (frames * 160 + 146) // 147
+                # Independent raw BE input and unrestricted output, trimmed by this
+                # oracle at the end of the actual source interval.
+                oracle = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                                         "-f", "s16be", "-ar", "44100", "-ac", "2", "-i", "pipe:0",
+                                         "-ar", "48000", "-f", "s16le", "pipe:1"], check=True,
+                                        input=native + bytes(256), capture_output=True, timeout=5)
+                canonical = oracle.stdout[:wanted * 4]
+                self.assertEqual(len(canonical), wanted * 4)
+                self.assertTrue(any(canonical))
+                self.assertEqual(row["frames"], wanted)
+                self.assertEqual(row["rtp"]["source_frames"], frames)
+                self.assertEqual(row["rtp"]["clock_rate_hz"], 44100)
+                self.assertEqual(row["rtp"]["native_pcm_sha256"], hashlib.sha256(
+                    b"".join(struct.pack("<hh", *lr) for lr in samples)).hexdigest())
+                self.assertEqual(row["source_pcm_sha256"], hashlib.sha256(canonical).hexdigest())
+                self.assertTrue(row["decoder"]["complete"])
+                self.assertEqual(row["decoder"]["frames"], wanted)
+                self.assertEqual(len(row["members"]), 2)
+                for member in row["members"].values():
+                    with wave.open(str(out / "audio" / member["file"]), "rb") as audio:
+                        self.assertEqual(audio.getframerate(), 48000)
+                        self.assertEqual(audio.readframes(wanted + 1), canonical)
+
+    def test_group_cli_publishes_timestamp_ordered_samples_for_every_room(self):
         blocks = []
         little = bytearray()
         frames = 0
@@ -125,9 +182,7 @@ class RtpSourceTests(unittest.TestCase):
             frames += n
         self.path.write_bytes(dump(blocks[1], blocks[0], blocks[2]) + control(report(135, 1 << 40)))
         out = self.root / "group"
-        args = [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(peer),
-                "--rtp-l16", str(self.path), "--rtp-rate", "48000", "--rtp-payload-type", "97",
-                "--members", "2", "--output-dir", str(out)]
+        args = self.cli(out, 48000, 97)
         result = subprocess.run(args, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         info = json.loads(result.stdout)

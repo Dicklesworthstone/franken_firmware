@@ -31,7 +31,7 @@ from live_mix import LiveMix, control_pipe
 from mix import read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from rooms import read_group
-from rtp_source import read_l16
+from rtp_source import read_l16, stage_rate_conversion
 from source import MAX_SOURCE_BYTES, inspect_source
 from wave_source import WaveTransferError, publish, publish_stream, read_wave
 
@@ -711,6 +711,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         raise ValueError("a PCM pipe requires --pcm-frames and accepts no WAV range")
     if pcm_input is None and pcm_frames is not None:
         raise ValueError("--pcm-frames requires --pcm-stdin")
+    convert_rtp = rtp_path is not None and rtp_rate == 44_100
     decoded = decode_frames is not None
     if decoded:
         if (source is None or pcm_input is not None or wav_start_frame is not None
@@ -723,7 +724,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         if (type(decode_start_frame) is not int or decode_start_frame < 0
                 or decode_start_frame > (1 << 63) - 1 - decode_frames):
             raise ValueError("decoded source start outside supported range")
-    elif decode_start_frame is not None or (decoder_binary is not None and playlist_path is None):
+    elif decode_start_frame is not None or (decoder_binary is not None and playlist_path is None and not convert_rtp):
         raise ValueError("--decode-start-frame requires --decode-frames; --decoder-binary requires decoding or a playlist")
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("PCM delivery requires one or two copies")
@@ -748,7 +749,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     if rtp_path is not None:
         rtp_clip, rtp_clock = read_l16(rtp_path, rate=rtp_rate, payload_type=rtp_payload_type,
                                        checkpoint=session.check)
-        validate_session(rtp_clip.frames, time.time_ns() + 2_000_000_000, by_member)
+        rtp_frames = (rtp_clip.frames * RATE + rtp_rate - 1) // rtp_rate
+        validate_session(rtp_frames, time.time_ns() + 2_000_000_000, by_member)
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("expected an executable franken-speaker binary")
@@ -767,10 +769,15 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         details = {"codec": "pcm-s16le", "input": "playlist", "source_pcm_sha256": clip.sha256,
                    "playlist": prepared.metadata()}
     elif rtp_path is not None:
-        clip = rtp_clip
-        frames = clip.frames
-        details = {"codec": "pcm-s16le", "input": "rtpdump-l16", "source_pcm_sha256": clip.sha256,
-                   "rtp": rtp_clock}
+        frames = rtp_frames
+        details = {"codec": "pcm-s16le", "input": "rtpdump-l16", "rtp": rtp_clock}
+        if convert_rtp:
+            owned = directory / "capture-input.wav"
+            rtp_clock["conversion_input_sha256"] = stage_rate_conversion(owned, rtp_clip, rtp_rate)
+            rtp_clock["native_pcm_sha256"] = rtp_clip.sha256
+        else:
+            clip = rtp_clip
+            details["source_pcm_sha256"] = clip.sha256
     elif pcm_input is not None:
         frames = pcm_frames
         details = {"codec": "pcm-s16le", "input": "stdin"}
@@ -813,10 +820,11 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     with session.children(directory) as children:
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options,
                                               session=session)
-        if decoded:
-            with DecodedSource(owned, frames=frames, start_frame=decode_start_frame,
+        if decoded or convert_rtp:
+            expected = rtp_clock["conversion_input_sha256"] if convert_rtp else details["source_sha256"]
+            with DecodedSource(owned, frames=frames, start_frame=0 if convert_rtp else decode_start_frame,
                                executable="ffmpeg" if decoder_binary is None else decoder_binary,
-                               checkpoint=session.check) as decoder:
+                               checkpoint=session.check, expected_sha256=expected) as decoder:
                 anchor = send_pcm(children, None, decoder.pipe, frames, peers, receivers, by_member,
                                   key, stream, directory, details, copies=pcm_copies,
                                   service=decoder.service, complete_source=decoder.finish, session=session, mix=plan)

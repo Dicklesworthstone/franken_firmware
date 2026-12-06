@@ -604,7 +604,18 @@ python3 scripts/playback/group.py --binary target/debug/franken-speaker \
   --members 2 --output-dir build/rtp-group-run
 ```
 
-The input profile is stereo, signed big-endian 16-bit PCM at 48 kHz. A run
+The input is stereo, signed big-endian 16-bit PCM at 48 or 44.1 kHz. For
+the 44.1 kHz stereo profile use `--rtp-rate 44100` and either static payload
+type 10 or the negotiated dynamic value. The supervised host FFmpeg process
+converts the admitted PCM once for all rooms. The output has
+`ceil(source_frames × 48000 / 44100)` frames. The private converter input
+has 64 trailing zero frames for filter context, including on very short
+captures. The published output ends at the source duration. The receipt
+includes separate native and canonical PCM digests, the source clock rate
+and the converter's completion record. The 48 kHz path copies samples
+directly into the group transport.
+
+A run
 accepts one SSRC, 8 MiB of input, 16,384 records and up to 16 sequence
 positions of reordering. The coordinator restores sample order across sequence
 and timestamp wrap, removes byte-identical duplicates, and checks the RTP

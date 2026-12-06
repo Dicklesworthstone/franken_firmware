@@ -6,6 +6,7 @@ separate from native firmware codecs and provider sessions.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -124,7 +125,8 @@ class DecodedSource:
     """
 
     def __init__(self, source: Path, *, frames: int | None, start_frame: int = 0,
-                 executable: Path | str = "ffmpeg", checkpoint=None, program_limit=None):
+                 executable: Path | str = "ffmpeg", checkpoint=None, program_limit=None,
+                 expected_sha256: str | None = None):
         if frames is None:
             if (type(program_limit) is not int or not 1 <= program_limit <= MAX_PROGRAM_FRAMES
                     or type(start_frame) is not int or start_frame != 0):
@@ -162,6 +164,21 @@ class DecodedSource:
             if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
                 self._fail("invalid_local_source")
             self._source_stamp = _stamp(info)
+            if expected_sha256 is not None:
+                digest = hashlib.sha256()
+                remaining = info.st_size
+                while remaining:
+                    chunk = self._source.read(min(remaining, MAX_READ_BYTES))
+                    if not chunk:
+                        self._fail("admitted_source_mismatch")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                    if checkpoint is not None:
+                        checkpoint()
+                if (digest.hexdigest() != expected_sha256
+                        or self._source_stamp != _stamp(os.fstat(self._source.fileno()))):
+                    self._fail("admitted_source_mismatch")
+                self._source.seek(0)
             self.demuxer = _demuxer(self._source.read(128))
             self._source.seek(0)
             # Conversion precedes trimming: start/count always refer to the
