@@ -31,6 +31,7 @@ from mix import SCHEMA as MIX_SCHEMA, parse_plan, read_plan
 from pcm import MAX_FRAMES
 from rooms import read_group
 from session_sources import SessionSourceError, prepare_tracks
+from session_program import prepare_program
 from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
 from session_groups import SessionGroups, SessionGroupError
@@ -150,35 +151,44 @@ def _selection(members, profiles, room_catalog, group_id):
 
 
 def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
-            group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None):
+            group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None, program=None):
     """Freeze every source and selected room/mix setting before any renderer starts."""
-    if not 1 <= len(tracks) <= MAX_TRACKS:
+    if program is not None and (tracks or decode):
+        raise SessionError("conflicting_program_selection")
+    if program is None and not 1 <= len(tracks) <= MAX_TRACKS:
         raise SessionError("invalid_queue")
     if type(decode) is not bool or decoder_binary is not None and not decode:
         raise SessionError("explicit_decode_required")
     by_member = _selection(members, profiles, room_catalog, group_id)
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    decoded_metadata = None
-    if decode:
+    prepared_metadata = None
+    source_bytes = canonical_bytes = 0
+    if decode or program is not None:
         try:
-            prepared, decoded_metadata = prepare_tracks(
-                directory, tracks, by_member, decode=True,
-                decoder_binary=decoder_binary, checkpoint=checkpoint)
+            if program is not None:
+                prepared, prepared_metadata = prepare_program(directory, program, by_member, checkpoint=checkpoint)
+            else:
+                prepared, prepared_metadata = prepare_tracks(
+                    directory, tracks, by_member, decode=True,
+                    decoder_binary=decoder_binary, checkpoint=checkpoint)
+                source_bytes = sum((directory / "decoded-sources" / f"track-{index:03}.container").stat().st_size
+                                   for index in range(len(prepared)))
+            canonical_bytes = sum(track.path.stat().st_size for track in prepared)
         except SessionSourceError as error:
             raise SessionError(error.code) from None
         admitted = [Track(track.path, 0, track.frames, track.wav_sha256, track.pcm_sha256)
                     for track in prepared]
     else:
-        total, admitted = 0, []
+        admitted = []
         for index, track in enumerate(tracks):
             if checkpoint:
                 checkpoint()
             # A separate immutable snapshot is retained for every queue entry, even
             # when the input paths repeat. No later path lookup can change the program.
             data = _read_file(track.path, group.MAX_SOURCE_BYTES)
-            total += len(data)
-            if total > MAX_SNAPSHOT_BYTES:
+            source_bytes += len(data)
+            if source_bytes > MAX_SNAPSHOT_BYTES:
                 raise SessionError("snapshot_byte_limit")
             path = directory / f"source-{index:03}.wav"
             with path.open("xb") as target:
@@ -192,9 +202,7 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     # Runtime admission shares the startup snapshot ceilings. Count only owned
     # files while stopped; no original path is consulted by an active owner.
     options["_import_options"] = {
-        "source_bytes": (sum((directory / "decoded-sources" / f"track-{index:03}.container").stat().st_size
-                             for index in range(len(admitted))) if decode else total),
-        "canonical_bytes": sum(track.path.stat().st_size for track in admitted) if decode else 0,
+        "source_bytes": source_bytes, "canonical_bytes": canonical_bytes,
         "decoder_binary": decoder_binary,
     }
     for name, source in (("room_catalog", room_catalog), ("mix_path", mix_path)):
@@ -222,7 +230,7 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
         groups = SessionGroups(options["room_catalog"], tuple(track.frames for track in admitted))
         groups.commit(groups.prepare(group_id))
         options["_groups"] = groups
-    metadata = {"schema": SCHEMA, "tracks": decoded_metadata if decode else [
+    metadata = {"schema": SCHEMA, "tracks": prepared_metadata if prepared_metadata is not None else [
         {"index": index, "start_frame": track.start_frame, "frames": track.frames,
          "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
         for index, track in enumerate(admitted)],
@@ -1057,6 +1065,7 @@ def argument_parser(*, description=__doc__):
     parser.add_argument("--binary", required=True, type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
+    source.add_argument("--program", type=Path, help="split a whole 48 kHz stereo PCM16 WAV into finite queue entries")
     source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
@@ -1110,7 +1119,12 @@ def prepare_arguments(args, *, checkpoint=None):
         return tracks, options
     if args.decoder_binary is not None and not args.decode:
         raise SessionError("explicit_decode_required")
-    if args.playlist is not None:
+    program = getattr(args, "program", None)
+    if program is not None:
+        if args.start_frame != 0 or args.frames is not None:
+            raise SessionError("program_has_own_ranges")
+        tracks = ()
+    elif args.playlist is not None:
         if args.frames is not None or args.start_frame != 0:
             raise SessionError("queue_has_own_ranges")
         tracks = read_queue(args.playlist)
@@ -1124,7 +1138,7 @@ def prepare_arguments(args, *, checkpoint=None):
     profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
     return prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
                    room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
-                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary)
+                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary, program=program)
 
 
 def main(argv=None):

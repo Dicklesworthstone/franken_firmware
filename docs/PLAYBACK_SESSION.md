@@ -66,6 +66,30 @@ sequences remain stale and cannot execute again; an unavailable query is rejecte
 as `result_unavailable`. This cache belongs to the running controller and does
 not restore authority or command results across process restarts.
 
+## Play a whole local program
+
+Use `--program` to load a complete 48 kHz stereo PCM16 WAV into the queue:
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --program music.wav --members 2 --output-dir build/program-session
+```
+
+The owner starts paused. Send `{"seq":1,"command":"play"}` to play from the
+first sample through the final sample. The same option works with
+`session_server.py`. A program occupies one queue entry per ten seconds,
+up to 32 entries (5 minutes 20 seconds). The last entry can be shorter.
+Each entry starts a new receiver run with a fresh presentation anchor, so
+listeners can hear a gap at each boundary. Seek positions are relative to
+the selected entry. The startup `session.json` records each entry's
+`source_start_frame` in the original program.
+
+Admission opens the source once and copies consecutive PCM ranges into
+immutable WAV snapshots. It checks the source for concurrent changes before
+advertising readiness. The input and retained canonical files each have a
+64 MiB ceiling. Once ready, the owner can play, edit, checkpoint and restore
+the queue after the original file moves or changes.
+
 ## Command behavior
 
 | Command | Effect |
