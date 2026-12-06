@@ -712,6 +712,9 @@ def main(argv: list[str] | None = None) -> int:
         "--require-static-elf", action="store_true",
         help="Require a bounded static ELF executable matching the signed ISA.",
     )
+    prepare = commands.add_parser("prepare-kit", allow_abbrev=False)
+    for name in ("previous", "candidate", "output-dir", "trust-store"):
+        prepare.add_argument("--" + name, required=True)
     rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
     rollout.add_argument("--trust-store", required=True)
     rollout.add_argument(
@@ -744,6 +747,12 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
     try:
         args = parser.parse_args(argv)
+        if args.command == "prepare-kit":
+            from ffw_kit import prepare_kit
+
+            result = prepare_kit(args.previous, args.candidate, args.output_dir, args.trust_store)
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
         if args.command == "plan-rollout":
             print(_json_bytes(plan_rollout(args.member, args.trust_store)).decode("ascii"), end="")
             return 0

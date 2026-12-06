@@ -297,6 +297,32 @@ the separately authorized daemon/guest qualification remains external.
 The producer always encodes the **userspace** stage and zero vendor/bypass/A/B
 claim flags. It cannot manufacture factory trust or two-slot capacity.
 
+## Prepare an offline recovery kit
+
+Keep verified copies of the installed package and its proposed replacement
+together before the original release files go offline.
+
+```bash
+scripts/update/ffw-package prepare-kit \
+  --previous build/installed-release --candidate build/proposed-release \
+  --trust-store .local-real/release-trust.json --output-dir build/recovery-kit
+```
+
+Supply the package known to be installed. The candidate must pass the single-member
+forward-upgrade checks, including board identity, settings compatibility and
+security version. This command copies both complete signed bundles to ordinary
+files under `previous/` and `candidate/`. It streams each payload, independently
+verifies the copied bundles under the same external trust snapshot, and synchronizes
+them before publishing `kit.json`. Keep the returned `kit_sha256` independently.
+The output directory must be new. A failed preparation can leave partial files.
+Retry into a fresh directory. Both the kit and source directories must be under
+the cooperating release owner's control.
+
+Each archived bundle can be verified with the normal `verify` command after
+restart, under the then-current trust store. The kit occupies both bundles'
+combined size on the host. It grants no device capacity, activation or rollback
+authority. The real update engine owns device state and trial reservations.
+
 ## Plan a rolling group update
 
 Use `plan-rollout` to find an order in which a group can take signed updates
