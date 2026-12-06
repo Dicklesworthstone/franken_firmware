@@ -81,6 +81,24 @@ class QueueImportPlan(QueuePlan):
                 "track_count": self.track_count}
 
 
+@dataclass(frozen=True, slots=True)
+class QueueImportsPlan(QueuePlan):
+    """Publish every segment of one admitted program in a single revision."""
+
+    _before_track_count: int = field(repr=False)
+    imported_tracks: tuple[int, ...]
+    imported_entries: tuple[int, ...]
+    track_count: int
+
+    @property
+    def details(self):
+        return {"queue_revision": self.base_revision + int(self.changed),
+                "imported_tracks": list(self.imported_tracks),
+                "imported_entries": list(self.imported_entries),
+                "target_entry": self.after_id, "target_track": self.target_track,
+                "queue_changed": self.changed, "track_count": self.track_count}
+
+
 class PlaybackQueue:
     """A fixed-capacity queue referencing independently frozen source snapshots."""
 
@@ -339,6 +357,77 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         # Reconstruct before publishing either half: normal enqueue must never
         # observe an admitted index whose first queue entry failed to install.
+        self._track_count = expected.track_count
+        self._entries = expected.entries
+        self._next_id = expected.next_id
+        self._revision += 1
+        return self.metadata()
+
+    def prepare_imports(self, command, count):
+        """Reserve a whole program's contiguous sources and entries together.
+
+        The owner has already frozen each finite segment before publication.
+        This model never inserts a partial program, changes the current entry,
+        or consumes one revision per segment. Omitted after appends the batch.
+        """
+        if (type(command) is not dict or type(command.get("command")) is not str
+                or command["command"] != "import_program"
+                or command.keys() - {"command", "seq", "after"}
+                or "seq" in command and (type(command["seq"]) is not int
+                                         or not 1 <= command["seq"] <= MAX_SEQUENCE)):
+            raise QueueError("invalid_queue_command")
+        if type(count) is not int or not 1 <= count <= MAX_TRACKS:
+            raise QueueError("invalid_import_count")
+        if self._track_count + count > MAX_TRACKS:
+            raise QueueError("queue_source_limit")
+        index = (self._find(command["after"]) + 1
+                 if "after" in command else len(self._entries))
+        if len(self._entries) + count > MAX_ENTRIES:
+            raise QueueError("queue_full")
+        if self._next_id + count - 1 > MAX_ENTRY_ID:
+            raise QueueError("queue_entry_id_limit")
+        if self._revision >= MAX_REVISION:
+            raise QueueError("queue_revision_limit")
+        tracks = tuple(range(self._track_count, self._track_count + count))
+        identities = tuple(range(self._next_id, self._next_id + count))
+        added = tuple(QueueEntry(entry, track) for entry, track in zip(identities, tracks))
+        entries = self._entries[:index] + added + self._entries[index:]
+        return QueueImportsPlan(
+            self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
+            self._entries, self._next_id, self._revision, self._current_id, self._current_id,
+            self._next_id, self.current_track, entries, self._next_id + count, True,
+            self._track_count, tracks, identities, self._track_count + count)
+
+    def commit_imports(self, plan):
+        """Publish a complete prepared program, refusing stale or forged plans."""
+        if type(plan) is not QueueImportsPlan or plan._owner is not self._owner:
+            raise QueueError("invalid_queue_plan")
+        if (type(plan.changed) is not bool
+                or any(type(value) is not int for value in (
+                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
+                    plan.target_track, plan.next_id, plan._before_next_id,
+                    plan._before_track_count, plan.track_count))
+                or any(type(entries) is not tuple or not 1 <= len(entries) <= MAX_ENTRIES
+                       or any(type(entry) is not QueueEntry or type(entry.entry) is not int
+                              or type(entry.track) is not int for entry in entries)
+                       for entries in (plan._before_entries, plan.entries))
+                or any(type(values) is not tuple or not 1 <= len(values) <= MAX_TRACKS
+                       or any(type(value) is not int for value in values)
+                       for values in (plan.imported_tracks, plan.imported_entries))
+                or type(plan._command) is not tuple or not 1 <= len(plan._command) <= 2
+                or any(type(item) is not tuple or len(item) != 2 or type(item[0]) is not str
+                       or type(item[1]) not in {str, int} for item in plan._command)):
+            raise QueueError("invalid_queue_plan")
+        if (plan.base_revision != self._revision or plan.before_id != self._current_id
+                or plan._before_entries != self._entries or plan._before_next_id != self._next_id
+                or plan._before_track_count != self._track_count):
+            raise QueueError("stale_queue_plan")
+        try:
+            expected = self.prepare_imports(dict(plan._command), len(plan.imported_tracks))
+        except (QueueError, TypeError, ValueError):
+            raise QueueError("invalid_queue_plan") from None
+        if plan != expected:
+            raise QueueError("invalid_queue_plan")
         self._track_count = expected.track_count
         self._entries = expected.entries
         self._next_id = expected.next_id

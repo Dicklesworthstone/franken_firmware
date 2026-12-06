@@ -94,6 +94,18 @@ class SourceAdmission:
     horizons: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class SourcesAdmission:
+    """An entire program's horizons admitted against one exact group state."""
+
+    _owner: object = field(repr=False)
+    _revision: int = field(repr=False)
+    _before_frames: tuple[int, ...] = field(repr=False)
+    _current: GroupSelection | None = field(repr=False)
+    frames: tuple[int, ...]
+    horizons: tuple[int, ...]
+
+
 class SessionGroups:
     """Keep one bounded catalog and independently admit each intended handoff."""
 
@@ -217,6 +229,45 @@ class SessionGroups:
             raise SessionGroupError("stale_group_source_plan")
         try:
             expected = self.prepare_source(plan.frames)
+        except (SessionGroupError, TypeError, ValueError):
+            raise SessionGroupError("invalid_group_source_plan") from None
+        if plan != expected:
+            raise SessionGroupError("invalid_group_source_plan")
+        self.frames = expected.horizons
+        self._revision += 1
+
+    def prepare_sources(self, frames):
+        """Admit all program segments without changing current group or horizons."""
+        if (type(frames) is not tuple or not 1 <= len(frames) <= MAX_TRACKS
+                or any(type(count) is not int or not 1 <= count <= MAX_FRAMES
+                       for count in frames)):
+            raise SessionGroupError("invalid_group_track_horizons")
+        if len(self.frames) + len(frames) > MAX_TRACKS:
+            raise SessionGroupError("group_source_limit")
+        if self.current is not None:
+            profiles = self.current.profiles
+            try:
+                for count in frames:
+                    group.validate_session(count, ADMISSION_ANCHOR_NS, profiles)
+            except ValueError:
+                raise SessionGroupError("receiver_frame_limit") from None
+        return SourcesAdmission(self._owner, self._revision, self.frames, self.current,
+                                frames, self.frames + frames)
+
+    def commit_sources(self, plan):
+        """Publish the complete horizon batch in memory, advancing one revision."""
+        if type(plan) is not SourcesAdmission or plan._owner is not self._owner:
+            raise SessionGroupError("invalid_group_source_plan")
+        if (type(plan._revision) is not int
+                or any(type(counts) is not tuple or not 1 <= len(counts) <= MAX_TRACKS
+                       or any(type(count) is not int for count in counts)
+                       for counts in (plan._before_frames, plan.frames, plan.horizons))):
+            raise SessionGroupError("invalid_group_source_plan")
+        if (plan._revision != self._revision or plan._before_frames != self.frames
+                or plan._current is not self.current):
+            raise SessionGroupError("stale_group_source_plan")
+        try:
+            expected = self.prepare_sources(plan.frames)
         except (SessionGroupError, TypeError, ValueError):
             raise SessionGroupError("invalid_group_source_plan") from None
         if plan != expected:
