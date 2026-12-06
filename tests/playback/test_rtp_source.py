@@ -26,6 +26,14 @@ def dump(*packets):
             + b"".join(struct.pack(">HHI", len(p) + 8, len(p), i) + p for i, p in enumerate(packets)))
 
 
+def report(stamp, ntp, *, source=13):
+    return struct.pack(">BBHIQIII", 0x80, 200, 6, source, ntp, stamp, 2, 8)
+
+
+def control(record):
+    return struct.pack(">HHI", 8 + len(record), 0, 1) + record
+
+
 class RtpSourceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -69,6 +77,38 @@ class RtpSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "payload type"):
             self.read(dump(a), payload_type=10)
 
+    def test_sender_clock_interpolation_crosses_both_counter_wraps(self):
+        stamp = 0xfffffff0
+        tick = 1 << 32
+        ntp = (1 << 64) - 3 * tick // 4
+        first = report((stamp - 24_000) & 0xffffffff, ntp)
+        last = report((stamp + 24_000) & 0xffffffff, tick // 4)
+        rr = struct.pack(">BBHI", 0x80, 201, 1, 25)
+        wire = dump(packet(12, stamp, bytes(8))) + control(last + rr) + control(first) + control(first)
+        clip, meta = self.read(wire)
+        self.assertEqual(clip.frames, 2)
+        clock = meta["sender_clock"]
+        self.assertEqual(clock["basis"], "observed_sender_rate")
+        self.assertEqual(clock["unique_anchors"], 2)
+        self.assertEqual(clock["reference_frame"], -24_000)
+        self.assertEqual(clock["span_frames"], 48_000)
+        self.assertEqual(clock["span_ntp_ticks"], str(1 << 32))
+        self.assertEqual(clock["first_frame_ntp64"], "ffffffffc0000000")
+
+    def test_absent_unrelated_and_invalid_sender_reports(self):
+        wire = dump(packet(12, 99, bytes(4)))
+        _, meta = self.read(wire + control(report(99, 0)) + control(report(99, 2, source=99)))
+        self.assertNotIn("sender_clock", meta)
+        for body, reason in [
+                (report(99, 1) + report(99, 2), "conflicting"),
+                (report(99, 1000) + report(104, 900), "discontinuous"),
+                (report(4_000_000, 1), "horizon"),
+                (report(99, 42)[:-4], "compound member"),
+                (struct.pack(">BBH", 0x81, 200, 0), "sender report length"),
+                (struct.pack(">BBHI", 0xa0, 201, 1, 7), "padding")]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.read(wire + control(body))
+
     def test_group_cli_publishes_timestamp_ordered_samples_for_every_room(self):
         # Independent peer from the WAV end-to-end suite, consuming signed packets.
         peer = self.root / "receiver"
@@ -83,7 +123,7 @@ class RtpSourceTests(unittest.TestCase):
             blocks.append(packet(seq, 135 + frames, b"".join(struct.pack(">hh", *lr) for lr in samples)))
             little.extend(b"".join(struct.pack("<hh", *lr) for lr in samples))
             frames += n
-        self.path.write_bytes(dump(blocks[1], blocks[0], blocks[2]))
+        self.path.write_bytes(dump(blocks[1], blocks[0], blocks[2]) + control(report(135, 1 << 40)))
         out = self.root / "group"
         args = [sys.executable, str(ROOT / "scripts/playback/group.py"), "--binary", str(peer),
                 "--rtp-l16", str(self.path), "--rtp-rate", "48000", "--rtp-payload-type", "97",
@@ -94,6 +134,9 @@ class RtpSourceTests(unittest.TestCase):
         self.assertEqual(info["frames"], frames)
         self.assertEqual(info["source_pcm_sha256"], hashlib.sha256(little).hexdigest())
         self.assertEqual(info["rtp"]["first_timestamp"], 135)
+        self.assertEqual(info["rtp"]["sender_clock"]["first_frame_ntp64"], "0000010000000000")
+        self.assertEqual(info["rtp"]["sender_clock"]["basis"], "single_report_nominal_rate")
+        self.assertGreater(info["anchor_ns"], 256_000_000_000)
         self.assertEqual(set(info["members"]), {"member-1", "member-2"})
         for row in info["members"].values():
             with wave.open(str(out / "audio" / row["file"]), "rb") as audio:

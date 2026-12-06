@@ -612,6 +612,14 @@ timestamp increment against every packet's frame count before starting any
 renderer. Gaps, source changes, truncated captures and conflicting duplicates
 fail admission. The first RTP sample maps to the group's new presentation
 anchor. The receipt records the source clock, sequence and packet counts.
+An interleaved RTCP Sender Report for the media SSRC also supplies an NTP
+anchor. With one report the coordinator projects frame zero at the nominal
+rate. With multiple reports it uses the slope of the adjacent pair nearest
+frame zero, handling RTP and NTP wrap. The receipt retains the full 64-bit
+sender time as hexadecimal alongside the independently chosen local group
+anchor. The replay profile admits reports within 60 seconds of the captured
+media and requires successive clock rates to agree within 1% of nominal.
+Zero sender times and unrelated senders supply no clock mapping.
 Only sanitized synthetic captures belong in tests. This path exercises the
 media portion of a receiver offline. AirPlay discovery, pairing, encryption
 and physical output qualification remain separate work.
