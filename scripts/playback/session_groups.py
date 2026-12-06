@@ -114,6 +114,21 @@ class SessionGroups:
         self._owner, self._revision = object(), 0
         self.current = None
 
+    def catalog_page(self, offset):
+        """Return preset definitions and rooms from the frozen catalog, in file order."""
+        # Four of each leaves room for worst-case escaped 80-character labels
+        # in the 16 KiB control reply. The catalog is immutable across pages.
+        if type(offset) is not int or not 0 <= offset < 64 or offset % 4:
+            raise SessionGroupError("invalid_catalog_offset")
+        end = offset + 4
+        rooms = list(self._rooms.values())[offset:end]
+        groups = list(self._groups.values())[offset:end]
+        return {"offset": offset,
+                "next_offset": end if end < max(len(self._groups), len(self._rooms)) else None,
+                "rooms": [{"id": r.id, "label": r.label, "profile": r.profile} for r in rooms],
+                "groups": [{"id": g.id, "label": g.label, "rooms": [r.id for r in g.rooms]}
+                           for g in groups]}
+
     def _verify_catalog(self):
         if hashlib.sha256(_read_catalog(self.path)).hexdigest() != self._digest:
             raise SessionGroupError("group_catalog_changed")

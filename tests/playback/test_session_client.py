@@ -188,6 +188,26 @@ class SessionClientTests(unittest.TestCase):
         self.assertEqual([row["op"] for row in peer.requests], ["hello", "state", "state", "result", "subscribe"])
         self.assertTrue(peer.closed)
 
+    def test_catalog_pages_are_read_under_one_session_without_claiming_a_sequence(self):
+        def handler(peer, request):
+            if request["op"] != "catalog":
+                return False
+            offset = request["offset"]
+            count = 4 if offset == 0 else 1
+            rooms = [{"id": i + 1, "label": str(i), "profile": "prepared"}
+                     for i in range(offset, offset + count)]
+            groups = [] if offset else [{"id": "pair", "label": "Pair", "rooms": [1, 5]}]
+            peer.reply(request, "catalog", offset=offset, next_offset=4 if not offset else None,
+                       rooms=rooms, groups=groups)
+            return True
+        peer = Peer(handler, next_seq=41)
+        with simulated(peer), self.make() as controller:
+            catalog = controller.catalog()
+            self.assertEqual([r["id"] for r in catalog["rooms"]], [1, 2, 3, 4, 5])
+            self.assertEqual(catalog["groups"][0]["rooms"], [1, 5])
+            self.assertEqual(controller.next_seq, 41)
+        self.assertEqual([row["op"] for row in peer.requests], ["hello", "catalog", "catalog"])
+
     def test_event_wait_returns_retained_prefix_without_waiting(self):
         peer = Peer(next_seq=9)
         peer.event("ready", publish=False)

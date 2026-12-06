@@ -41,6 +41,7 @@ WAIT_SECONDS = 0.05
 _FIELDS = {
     "hello": {"op", "id"},
     "state": {"op", "id", "session"},
+    "catalog": {"op", "id", "session", "offset"},
     "claim": {"op", "id", "session"},
     "heartbeat": {"op", "id", "session", "lease"},
     "release": {"op", "id", "session", "lease"},
@@ -116,9 +117,10 @@ class _Client:
 class SocketControl:
     """Commands + Events adapter; all methods run on the Session owner thread."""
 
-    def __init__(self, path, *, snapshot, result, lease_seconds=10,
+    def __init__(self, path, *, snapshot, result, catalog=None, lease_seconds=10,
                  clock=time.monotonic, incarnation=None):
         if (not callable(snapshot) or not callable(result) or not callable(clock)
+                or catalog is not None and not callable(catalog)
                 or type(lease_seconds) not in (int, float)
                 or not 1 <= lease_seconds <= 60 or not math.isfinite(lease_seconds)):
             raise SocketControlError("invalid_control_configuration")
@@ -129,6 +131,7 @@ class SocketControl:
             raise SocketControlError("invalid_session_incarnation")
         self.incarnation = incarnation
         self._snapshot, self._result, self._clock = snapshot, result, clock
+        self._catalog = catalog
         self.lease_seconds = float(lease_seconds)
         self._last_time = float("-inf")
         self._clients = []
@@ -255,6 +258,14 @@ class SocketControl:
             if operation == "state":
                 fields["state"] = state
             self._reply(client, request_id, operation, **fields)
+        elif operation == "catalog":
+            offset = request["offset"]
+            if type(offset) is not int or not 0 <= offset < 64 or offset % 4:
+                self._error(client, request_id, "invalid_catalog_offset")
+            elif self._catalog is None:
+                self._error(client, request_id, "group_catalog_required")
+            else:
+                self._reply(client, request_id, "catalog", **self._catalog(offset))
         elif operation == "claim":
             if self._holder is not None and self._holder is not client:
                 self._error(client, request_id, "writer_busy")

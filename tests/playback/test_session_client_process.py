@@ -69,6 +69,16 @@ class SessionClientProcessTests(unittest.TestCase):
         self.assertTrue(completed["stop_confirmed"])
         self.assertEqual(self.process.wait(timeout=5), 0)
 
+    def test_cli_lists_catalog_then_selects_unlisted_combination(self):
+        self.start_service(fault="no-hold", lease_seconds=60)
+        visible = self.cli("catalog")["catalog"]
+        self.assertEqual({r["id"] for r in visible["rooms"]}, {19, 701, 900})
+        self.assertIn("downstairs", {g["id"] for g in visible["groups"]})
+        result = self.command({"command": "group", "group_id": "downstairs", "rooms": [19, 900]})
+        self.assertEqual((result["seq"], result["effect"]), (1, "group_selected"))
+        self.assertEqual([r["id"] for r in self.cli("status")["state"]["group"]["members"]], [19, 900])
+        self.stop_cli(2)
+
     def test_no_wait_client_exit_preserves_audio_and_readonly_reconnect_observes_completion(self):
         self.start_service(fault="no-hold", lease_seconds=60)
         queued = self.command({"command": "play"}, no_wait=True)

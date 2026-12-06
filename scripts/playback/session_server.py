@@ -43,8 +43,10 @@ def main(argv=None):
                 socket_path = (args.socket or args.output_dir / "control.sock").absolute()
                 # Constructor callbacks are inert until service() runs. Bind exactly
                 # one owner before exposing its first state or taking any command.
+                groups = options.get("_groups")
                 control = SocketControl(socket_path, snapshot=lambda: owner.snapshot(),
                                         result=lambda sequence: owner._result(sequence),
+                                        catalog=groups.catalog_page if groups is not None else None,
                                         lease_seconds=args.lease_seconds)
                 owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
                                         tracks, options, control, control, signals, source_importer=importer)

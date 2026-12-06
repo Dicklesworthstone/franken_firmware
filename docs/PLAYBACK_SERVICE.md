@@ -126,6 +126,25 @@ Explicit reconnects through the same client instance retain its original
 service identity. Calls are synchronous and admit one caller at a time. Each
 operation has a finite deadline, configurable above zero and at most 60 seconds.
 
+### Pick rooms from a running owner's catalog
+
+`catalog` lists the frozen room IDs, labels, receiver profiles and saved group
+presets. It is available to readers while another client holds the writer
+lease. `status` reports the current selection. For example, these commands
+inspect the choices, then move the program to two catalog rooms.
+
+```sh
+python3 scripts/playback/session_client.py --socket build/session/control.sock catalog
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  command '{"command":"group","group_id":"downstairs","rooms":[19,900]}'
+```
+
+The Python API is `client.catalog()`. The wire operation `catalog` takes an
+integer `offset` starting at zero and returns up to four rooms and four presets.
+Use `next_offset` until it is null. Catalog reads share the client's operation
+deadline and leave the command sequence untouched. An owner started without a
+room catalog returns `group_catalog_required`.
+
 ### Add a new local source
 
 The client can import media that was not in the owner's startup inventory:

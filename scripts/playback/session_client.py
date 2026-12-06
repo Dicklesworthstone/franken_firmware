@@ -42,7 +42,7 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}\Z")
 _REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
             "heartbeat": "renewed", "release": "released", "command": "queued",
-            "result": "result", "subscribe": "subscribed"}
+            "result": "result", "subscribe": "subscribed", "catalog": "catalog"}
 _EVENTS = {"ready", "accepted", "completed", "rejected", "started",
            "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
 
@@ -492,6 +492,26 @@ class SessionClient:
 
     status = state
 
+    def catalog(self):
+        """Read the complete frozen room catalog under one session and deadline."""
+        with self._operation() as deadline:
+            self._connect(deadline)
+            catalog = {"schema": "ffw.room-catalog.v1", "rooms": [], "groups": []}
+            for offset in range(0, 64, 4):
+                page = self._roundtrip("catalog", deadline, offset=offset)
+                if type(page.get("offset")) is not int or page["offset"] != offset:
+                    raise ProtocolError("invalid_response", session=self.session)
+                for key in ("rooms", "groups"):
+                    rows = page.get(key)
+                    if type(rows) is not list or len(rows) > 4 or any(type(r) is not dict for r in rows):
+                        raise ProtocolError("invalid_response", session=self.session)
+                    catalog[key].extend(rows)
+                if "next_offset" in page and page["next_offset"] is None:
+                    return catalog
+                if type(page.get("next_offset")) is not int or page["next_offset"] != offset + 4:
+                    raise ProtocolError("invalid_response", session=self.session)
+            raise ProtocolError("invalid_response", session=self.session)
+
     def queue(self):
         with self._operation() as deadline:
             self._connect(deadline)
@@ -645,6 +665,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help="total operation deadline in seconds (greater than 0, at most 60; default 10)")
     commands = parser.add_subparsers(dest="operation", required=True)
+    commands.add_parser("catalog", help="list named groups, stable room IDs and receiver profiles")
     commands.add_parser("status", help="read the owner's observed state")
     commands.add_parser("queue", help="read queue metadata")
     result = commands.add_parser("result", help="reconcile a sequence without submitting another command")
@@ -673,6 +694,9 @@ def main(argv=None):
                 output = {"schema": SCHEMA, "event": "state", "session": client.session,
                           "state": client.state(), "cursor": client.cursor,
                           "oldest_cursor": client.oldest_cursor, "next_seq": client.next_seq}
+            elif args.operation == "catalog":
+                output = {"schema": SCHEMA, "event": "catalog", "session": client.session,
+                          "catalog": client.catalog()}
             elif args.operation == "queue":
                 output = {"schema": SCHEMA, "event": "queue", "session": client.session, "queue": client.queue()}
             elif args.operation == "result":

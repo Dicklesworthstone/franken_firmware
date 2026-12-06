@@ -92,6 +92,26 @@ class SessionGroupTests(unittest.TestCase):
         owner.metadata()["members"].clear()
         self.assertEqual(len(owner.metadata()["members"]), 2)
 
+    def test_frozen_catalog_pages_bound_group_and_room_records(self):
+        # Worst-case JSON escaping of four-byte labels, with 64 rooms and presets.
+        rooms = [{"id": n, "profile": "prepared", "label": "🎵" * 80} for n in range(1, 65)]
+        groups = [{"id": f"g{n}", "label": "🎵" * 80, "rooms": list(range(1, 9))}
+                  for n in range(64)]
+        self.path.write_text(json.dumps({"schema": "ffw.room-catalog.v1", "rooms": rooms,
+                                        "groups": groups}, ensure_ascii=False))
+        owner = SessionGroups(self.path, (257,))
+        self.path.write_text("changed")
+        actual_rooms, actual_groups = [], []
+        for offset in range(0, 64, 4):
+            page = owner.catalog_page(offset)
+            self.assertLess(len(json.dumps(page)) + 256, 16 * 1024)
+            self.assertEqual(page["next_offset"], offset + 4 if offset < 60 else None)
+            actual_rooms.extend(page["rooms"])
+            actual_groups.extend(page["groups"])
+        self.assertEqual((actual_rooms, actual_groups), (rooms, groups))
+        with self.assertRaisesRegex(SessionGroupError, "invalid_catalog_offset"):
+            owner.catalog_page(False)
+
     def test_custom_rooms_are_unique_bounded_and_admitted_against_all_sources(self):
         owner = SessionGroups(self.path, (MAX_FRAMES,))
         for ids in ([], [True], [999], [19, 19], list(range(9)), ["19"], [[]]):
