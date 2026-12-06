@@ -17,6 +17,7 @@ import time
 
 import playlist
 import session_sources
+import session_program
 from pcm import FRAME_BYTES, MAX_FRAMES
 from wave_source import read_wave
 
@@ -53,6 +54,11 @@ class PreparedImport:
                 "source_sha256": self.source_sha256, "pcm_sha256": self.pcm_sha256}
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedProgram:
+    tracks: tuple[PreparedImport, ...]
+
+
 def validate_import(command):
     """Return a detached, normalized command without opening any filesystem path.
 
@@ -60,11 +66,13 @@ def validate_import(command):
     particular, this function never turns a local path into a public receipt.
     Ranges refer to canonical 48 kHz stereo frames when decode is selected.
     """
-    required = {"command", "seq", "path", "frames"}
-    optional = {"start_frame", "decode", "after"}
-    if (type(command) is not dict or not required <= command.keys()
-            or command.keys() - required - optional
-            or type(command["command"]) is not str or command["command"] != "import"
+    if (type(command) is not dict or type(command.get("command")) is not str
+            or command["command"] not in {"import", "import_program"}):
+        raise SourceImportError("invalid_import_command")
+    program = command["command"] == "import_program"
+    required = {"command", "seq", "path"} | (set() if program else {"frames"})
+    optional = {"decode", "after"} | (set() if program else {"start_frame"})
+    if (not required <= command.keys() or command.keys() - required - optional
             or type(command["seq"]) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE):
         raise SourceImportError("invalid_import_command")
     text = command["path"]
@@ -74,17 +82,18 @@ def validate_import(command):
             raise SourceImportError("invalid_import_path")
     except UnicodeError:
         raise SourceImportError("invalid_import_path") from None
-    frames, start = command["frames"], command.get("start_frame", 0)
-    if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
-            or type(start) is not int or not 0 <= start <= (1 << 63) - 1 - frames):
-        raise SourceImportError("invalid_import_range")
+    if not program:
+        frames, start = command["frames"], command.get("start_frame", 0)
+        if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+                or type(start) is not int or not 0 <= start <= (1 << 63) - 1 - frames):
+            raise SourceImportError("invalid_import_range")
     decode = command.get("decode", False)
     if type(decode) is not bool:
         raise SourceImportError("invalid_import_decode")
     if ("after" in command and (type(command["after"]) is not int
                                 or not 1 <= command["after"] <= MAX_ENTRY_ID)):
         raise SourceImportError("invalid_import_entry")
-    return {**command, "start_frame": start, "decode": decode}
+    return {**command, "decode": decode, **({} if program else {"start_frame": start})}
 
 
 class LocalSourceImporter:
@@ -141,7 +150,45 @@ class LocalSourceImporter:
         self.attempts += 1
         return self._directory / f"attempt-{self.attempts:04}"
 
-    def prepare(self, command, profiles, *, checkpoint=None):
+    def _prepare_program(self, command, profiles, max_tracks, checkpoint):
+        # Program preparation keeps only its canonical segments. Unlike excerpt
+        # imports, it retains no encoded/source snapshot to charge separately.
+        selected = session_sources._selection(
+            (playlist.TrackSpec(Path(command["path"]), 0, 1),), profiles)
+        budget = MAX_CANONICAL_BYTES - self.canonical_bytes
+        if budget < session_sources.WAVE_HEADER_BYTES + FRAME_BYTES:
+            raise SourceImportError("canonical_byte_limit")
+        if checkpoint is not None:
+            checkpoint()
+        directory = self._reserve(0, 0)
+        directory.mkdir(mode=0o700)
+
+        def reserve_segment(frames):
+            cost = session_sources.WAVE_HEADER_BYTES + frames * FRAME_BYTES
+            if self.canonical_bytes + cost > MAX_CANONICAL_BYTES:
+                raise SourceImportError("canonical_byte_limit")
+            self.canonical_bytes += cost
+
+        tracks, _ = session_program.prepare_program(
+            directory, selected.tracks[0].path, profiles, checkpoint=checkpoint,
+            decoder=self._decoder_binary if command["decode"] else None,
+            max_tracks=max_tracks, max_canonical_bytes=budget, before_write=reserve_segment)
+        prepared = PreparedProgram(tuple(
+            PreparedImport(track.path, 0, track.frames, track.wav_sha256, track.pcm_sha256)
+            for track in tracks))
+        for folder in (directory, self._directory):
+            if checkpoint is not None:
+                checkpoint()
+            descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        if checkpoint is not None:
+            checkpoint()
+        return prepared
+
+    def prepare(self, command, profiles, *, checkpoint=None, max_tracks=None):
         """Freeze and validate one excerpt, returning no partially prepared source.
 
         The caller publishes source/queue state only after this returns and
@@ -150,6 +197,12 @@ class LocalSourceImporter:
         pathname replacement cannot bypass the lifetime byte budget.
         """
         normalized = validate_import(command)
+        if normalized["command"] == "import_program":
+            max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
+            if type(max_tracks) is not int or not 1 <= max_tracks <= session_sources.MAX_TRACKS:
+                raise SourceImportError("invalid_program_limits")
+        elif max_tracks is not None:
+            raise SourceImportError("invalid_program_limits")
         if checkpoint is not None and not callable(checkpoint):
             raise SourceImportError("invalid_checkpoint")
         if self._cleanup_failed:
@@ -158,6 +211,8 @@ class LocalSourceImporter:
             raise SourceImportError("source_import_busy")
         self._preparing = True
         try:
+            if normalized["command"] == "import_program":
+                return self._prepare_program(normalized, profiles, max_tracks, checkpoint)
             track = playlist.TrackSpec(Path(normalized["path"]), normalized["start_frame"],
                                        normalized["frames"])
             selected = session_sources._selection((track,), profiles)

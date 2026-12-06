@@ -15,19 +15,22 @@ from pathlib import Path
 import re
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
 
-from session_imports import (LocalSourceImporter, PreparedImport, SourceImportError,
+from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram, SourceImportError,
                              MAX_ATTEMPTS, MAX_SOURCE_BYTES, MAX_CANONICAL_BYTES,
                              validate_import)
 from cancellation import Cancellation, PlaybackCancelled
 import playlist
 import session_sources
+from session_program import SEGMENT_FRAMES
 
 
 MAX_RECORD_BYTES = 4096
+PROGRAM_SEGMENT = struct.Struct(">I32s32s")
 START_TIMEOUT = 5.0
 JOB_TIMEOUT = 65.0
 CLOSE_TIMEOUT = 5.0
@@ -38,7 +41,7 @@ _HASH = re.compile(r"[0-9a-f]{64}\Z")
 @dataclass(frozen=True, slots=True)
 class ImportResult:
     seq: int
-    prepared: PreparedImport | None = None
+    prepared: PreparedImport | PreparedProgram | None = None
     error: SourceImportError | None = None
 
 
@@ -166,17 +169,25 @@ class SourceImportWorker:
         self._cleanup_uncertain |= cleanup
         self._fault.cleanup_failed |= cleanup
 
-    def _counters(self, record, command):
+    def _counters(self, record, command, max_tracks=None):
         attempt, source, canonical = (record.get("attempts"), record.get("source_bytes"),
                                       record.get("canonical_bytes"))
         if (not _integer(attempt, self._attempts, min(MAX_ATTEMPTS, self._attempts + 1))
                 or not _integer(source, self._source_bytes, MAX_SOURCE_BYTES)
                 or not _integer(canonical, self._canonical_bytes, MAX_CANONICAL_BYTES)):
             raise SourceImportError("source_import_protocol_failed")
-        expected_canonical = (44 + command["frames"] * 4 if command["decode"] else 0)
         if attempt == self._attempts:
             valid = source == self._source_bytes and canonical == self._canonical_bytes
+        elif command["command"] == "import_program":
+            # Every reservation is one complete segment's WAV allocation.
+            # A partial final segment is charged only after decoder EOF/exit.
+            cost = canonical - self._canonical_bytes
+            full, tail = divmod(cost, 44 + SEGMENT_FRAMES * 4)
+            segments = full + int(tail != 0)
+            valid = (source == self._source_bytes and _integer(max_tracks, 1, session_sources.MAX_TRACKS)
+                     and segments <= max_tracks and (tail == 0 or tail >= 48 and (tail - 44) % 4 == 0))
         else:
+            expected_canonical = (44 + command["frames"] * 4 if command["decode"] else 0)
             valid = (1 <= source - self._source_bytes <= playlist.MAX_SOURCE_BYTES
                      and canonical - self._canonical_bytes == expected_canonical)
         if not valid:
@@ -220,7 +231,7 @@ class SourceImportWorker:
                     # Cancellation can interrupt a reserved preparation before
                     # its result record. Account for that one request using
                     # the same bounded increments as an ordinary result.
-                    counters = self._counters(record, pending[0])
+                    counters = self._counters(record, pending[0], pending[2] if len(pending) > 2 else None)
                 elif (any(type(count) is not int for count in counters)
                       or counters != (self._attempts, self._source_bytes, self._canonical_bytes)):
                     # A result already updated these counters, even when its
@@ -239,11 +250,12 @@ class SourceImportWorker:
             if pending is None or self._result is not None or not self._ready:
                 raise SourceImportError("source_import_protocol_failed")
             command = pending[0]
+            max_tracks = pending[2] if len(pending) > 2 else None
             common = {"event", "seq", "attempts", "source_bytes", "canonical_bytes"}
             if type(record.get("seq")) is not int or record["seq"] != command["seq"]:
                 raise SourceImportError("source_import_protocol_failed")
-            attempt, source, canonical = self._counters(record, command)
-            if set(record) == common | {"prepared"}:
+            attempt, source, canonical = self._counters(record, command, max_tracks)
+            if command["command"] == "import" and set(record) == common | {"prepared"}:
                 value = record["prepared"]
                 expected = (f"attempt-{attempt:04}/source.wav" if command["decode"] else
                             f"attempt-{attempt:04}/sources/track-000.container")
@@ -260,6 +272,33 @@ class SourceImportWorker:
                                           value["start_frame"], value["frames"],
                                           value["source_sha256"], value["pcm_sha256"])
                 self._result = ImportResult(command["seq"], prepared=prepared)
+            elif command["command"] == "import_program" and set(record) == common | {"prepared_program"}:
+                value = record["prepared_program"]
+                if (attempt != self._attempts + 1 or type(value) is not dict
+                        or set(value) != {"tracks_b64"} or type(value["tracks_b64"]) is not str
+                        or len(value["tracks_b64"]) > 4 * ((max_tracks * PROGRAM_SEGMENT.size + 2) // 3)):
+                    raise SourceImportError("source_import_protocol_failed")
+                try:
+                    data = base64.b64decode(value["tracks_b64"], validate=True)
+                except (ValueError, TypeError):
+                    raise SourceImportError("source_import_protocol_failed") from None
+                if (not data or len(data) % PROGRAM_SEGMENT.size
+                        or len(data) > max_tracks * PROGRAM_SEGMENT.size
+                        or base64.b64encode(data).decode("ascii") != value["tracks_b64"]):
+                    raise SourceImportError("source_import_protocol_failed")
+                count = len(data) // PROGRAM_SEGMENT.size
+                tracks, charged = [], 0
+                for index in range(count):
+                    frames, wav_hash, pcm_hash = PROGRAM_SEGMENT.unpack_from(data, index * PROGRAM_SEGMENT.size)
+                    if (not 1 <= frames <= SEGMENT_FRAMES
+                            or index < count - 1 and frames != SEGMENT_FRAMES):
+                        raise SourceImportError("source_import_protocol_failed")
+                    charged += 44 + frames * 4
+                    path = self._directory / "imports" / f"attempt-{attempt:04}" / f"source-{index:03}.wav"
+                    tracks.append(PreparedImport(path, 0, frames, wav_hash.hex(), pcm_hash.hex()))
+                if canonical - self._canonical_bytes != charged:
+                    raise SourceImportError("source_import_protocol_failed")
+                self._result = ImportResult(command["seq"], prepared=PreparedProgram(tuple(tracks)))
             elif set(record) == common | {"error", "cleanup_failed"}:
                 if (type(record["error"]) is not str or not _ERROR.fullmatch(record["error"])
                         or type(record["cleanup_failed"]) is not bool
@@ -311,12 +350,20 @@ class SourceImportWorker:
             code = error.code if isinstance(error, SourceImportError) else "source_import_protocol_failed"
             self._fail(code, cleanup=True)
 
-    def submit(self, command, profiles):
+    def submit(self, command, profiles, *, max_tracks=None):
         """Send one complete PIPE_BUF-bounded request without waiting or retrying."""
         normalized = validate_import(command)
+        program = normalized["command"] == "import_program"
+        if program:
+            max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
+            if not _integer(max_tracks, 1, session_sources.MAX_TRACKS):
+                raise SourceImportError("invalid_program_limits")
+        elif max_tracks is not None:
+            raise SourceImportError("invalid_program_limits")
         try:
             session_sources._selection((playlist.TrackSpec(Path(normalized["path"]),
-                                                           normalized["start_frame"], normalized["frames"]),), profiles)
+                                                           0 if program else normalized["start_frame"],
+                                                           1 if program else normalized["frames"]),), profiles)
         except session_sources.SessionSourceError as error:
             raise SourceImportError(error.code) from None
         if self.busy:
@@ -330,7 +377,10 @@ class SourceImportWorker:
         # 1024-byte local pathname beyond the atomic pipe write limit.
         wire = {key: value for key, value in normalized.items() if key != "path"}
         wire["path_b64"] = base64.b64encode(normalized["path"].encode("utf-8")).decode("ascii")
-        data = _encode({"op": "import", "command": wire, "profiles": sorted(profiles.items())})
+        request = {"op": normalized["command"], "command": wire, "profiles": sorted(profiles.items())}
+        if program:
+            request["max_tracks"] = max_tracks
+        data = _encode(request)
         if len(data) > self._pipe_limit:
             raise SourceImportError("source_import_record_limit")
         try:
@@ -343,7 +393,7 @@ class SourceImportWorker:
         if written != len(data):
             self._fail("source_import_protocol_failed", cleanup=True)
             raise self._fault
-        self._pending = normalized, time.monotonic()
+        self._pending = normalized, time.monotonic(), max_tracks
 
     def poll(self):
         """Return one completion or failure; subsequent polls return None."""
@@ -470,9 +520,13 @@ def _emit(record):
 
 
 def _worker_command(record):
-    if (set(record) != {"op", "command", "profiles"} or record["op"] != "import"
+    program = record.get("op") == "import_program"
+    fields = {"op", "command", "profiles"} | ({"max_tracks"} if program else set())
+    if (set(record) != fields or type(record["op"]) is not str
+            or record["op"] not in {"import", "import_program"}
             or type(record["command"]) is not dict or type(record["profiles"]) is not list
-            or not 1 <= len(record["profiles"]) <= 8):
+            or not 1 <= len(record["profiles"]) <= 8
+            or program and not _integer(record["max_tracks"], 1, session_sources.MAX_TRACKS)):
         raise SourceImportError("source_import_protocol_failed")
     command = dict(record["command"])
     try:
@@ -485,7 +539,10 @@ def _worker_command(record):
             raise ValueError()
     except (KeyError, ValueError, TypeError, UnicodeError):
         raise SourceImportError("source_import_protocol_failed") from None
-    return validate_import(command), profiles
+    normalized = validate_import(command)
+    if normalized["command"] != record["op"]:
+        raise SourceImportError("source_import_protocol_failed")
+    return normalized, profiles, record.get("max_tracks")
 
 
 def _worker_main(config):
@@ -506,12 +563,19 @@ def _worker_main(config):
                 if record is None:
                     select.select([0], [], [], 0.02)
                     continue
-                command, profiles = _worker_command(record)
+                command, profiles, max_tracks = _worker_command(record)
                 outcome = {}
                 try:
-                    prepared = importer.prepare(command, profiles, checkpoint=incoming.checkpoint)
-                    outcome["prepared"] = {"path": str(prepared.path.relative_to(importer._directory)),
-                                           **prepared.metadata()}
+                    prepared = importer.prepare(command, profiles, checkpoint=incoming.checkpoint,
+                                                max_tracks=max_tracks)
+                    if type(prepared) is PreparedProgram:
+                        packed = b"".join(PROGRAM_SEGMENT.pack(
+                            track.frames, bytes.fromhex(track.source_sha256), bytes.fromhex(track.pcm_sha256))
+                            for track in prepared.tracks)
+                        outcome["prepared_program"] = {"tracks_b64": base64.b64encode(packed).decode("ascii")}
+                    else:
+                        outcome["prepared"] = {"path": str(prepared.path.relative_to(importer._directory)),
+                                               **prepared.metadata()}
                 except SourceImportError as error:
                     clean = not error.cleanup_failed
                     outcome = {"error": error.code, "cleanup_failed": error.cleanup_failed}

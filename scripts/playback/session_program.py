@@ -20,7 +20,28 @@ from wave_source import _wave_data
 SEGMENT_FRAMES = RATE * 10
 
 
-def _wave_segments(path, deadline):
+def _limits(max_tracks, max_canonical_bytes):
+    tracks = MAX_TRACKS if max_tracks is None else max_tracks
+    budget = MAX_CANONICAL_BYTES if max_canonical_bytes is None else max_canonical_bytes
+    if (type(tracks) is not int or not 1 <= tracks <= MAX_TRACKS
+            or type(budget) is not int or not 0 <= budget <= MAX_CANONICAL_BYTES):
+        raise SessionSourceError("invalid_program_limits")
+    if budget < WAVE_HEADER_BYTES + FRAME_BYTES:
+        raise SessionSourceError("canonical_byte_limit")
+    return tracks, budget
+
+
+def _frame_limit(max_tracks, budget):
+    full_cost = WAVE_HEADER_BYTES + SEGMENT_FRAMES * FRAME_BYTES
+    whole = min(max_tracks, budget // full_cost)
+    frames = whole * SEGMENT_FRAMES
+    if whole < max_tracks:
+        frames += max(0, (budget - whole * full_cost - WAVE_HEADER_BYTES) // FRAME_BYTES)
+    return frames
+
+
+def _wave_segments(path, deadline, *, max_tracks=None, max_canonical_bytes=None):
+    max_tracks, max_canonical_bytes = _limits(max_tracks, max_canonical_bytes)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags), "rb") as reader:
         before = os.fstat(reader.fileno())
@@ -28,9 +49,9 @@ def _wave_segments(path, deadline):
             raise SessionSourceError("invalid_program_file")
         offset, total = _wave_data(reader, before.st_size)
         count = (total + SEGMENT_FRAMES - 1) // SEGMENT_FRAMES
-        if not 1 <= count <= MAX_TRACKS:
+        if not 1 <= count <= max_tracks:
             raise SessionSourceError("program_segment_limit")
-        if total * FRAME_BYTES + count * WAVE_HEADER_BYTES > MAX_CANONICAL_BYTES:
+        if total * FRAME_BYTES + count * WAVE_HEADER_BYTES > max_canonical_bytes:
             raise SessionSourceError("canonical_byte_limit")
         reader.seek(offset)
         for start in range(0, total, SEGMENT_FRAMES):
@@ -65,25 +86,41 @@ def _decoded_segments(source, deadline):
         yield pcm
 
 
-def prepare_program(directory, path, by_member, *, checkpoint=None, decoder=None):
-    """Copy a pinned program once, retaining only canonical, individually bounded WAVs."""
+def prepare_program(directory, path, by_member, *, checkpoint=None, decoder=None,
+                    max_tracks=None, max_canonical_bytes=None, before_write=None):
+    """Copy one pinned program within explicit inventory and retained-byte limits.
+
+    A worker may charge each segment with before_write(frames) immediately before
+    its first output write. Failed or cancelled attempts retain that reservation.
+    The callback never receives a source path or starts a receiver.
+    """
+    max_tracks, max_canonical_bytes = _limits(max_tracks, max_canonical_bytes)
+    if before_write is not None and not callable(before_write):
+        raise SessionSourceError("invalid_program_reservation")
     deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
     tracks, rows = [], []
-    start = 0
+    start = used_bytes = 0
     try:
         with ExitStack() as owned:
             if decoder is None:
-                chunks = owned.enter_context(closing(_wave_segments(path, deadline)))
+                chunks = owned.enter_context(closing(_wave_segments(
+                    path, deadline, max_tracks=max_tracks, max_canonical_bytes=max_canonical_bytes)))
             else:
-                limit = min(SEGMENT_FRAMES * MAX_TRACKS,
-                            (MAX_CANONICAL_BYTES - MAX_TRACKS * WAVE_HEADER_BYTES) // FRAME_BYTES)
+                limit = _frame_limit(max_tracks, max_canonical_bytes)
                 source = owned.enter_context(DecodedSource(
                     path, frames=None, program_limit=limit, executable=decoder, checkpoint=checkpoint))
                 chunks = _decoded_segments(source, deadline)
             for index, pcm in enumerate(chunks):
                 frames = len(pcm) // FRAME_BYTES
+                if index >= max_tracks:
+                    raise SessionSourceError("program_segment_limit")
+                used_bytes += WAVE_HEADER_BYTES + len(pcm)
+                if used_bytes > max_canonical_bytes:
+                    raise SessionSourceError("canonical_byte_limit")
                 group.validate_session(frames, 1 << 61, by_member)
                 destination = directory / f"source-{index:03}.wav"
+                if before_write is not None:
+                    before_write(frames)
                 wav_hash = _write_wave(destination, pcm, deadline, index)
                 pcm_hash = hashlib.sha256(pcm).hexdigest()
                 tracks.append(PreparedTrack(destination, frames, wav_hash, pcm_hash))
