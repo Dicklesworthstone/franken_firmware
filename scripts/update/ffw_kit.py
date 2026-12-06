@@ -6,10 +6,12 @@ import contextlib
 import hashlib
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from ffw_crypto import Crypto
 from ffw_errors import PackageError
+from ffw_manifest import strict_json
 from ffw_package import (
     MAX_DESCRIPTOR, MAX_MANIFEST, _directory, _entries, _external_trust_store,
     _identity, _json_bytes, _read_exact, _regular, _snapshot, _write_new,
@@ -80,5 +82,68 @@ def prepare_kit(previous: str, candidate: str, output: str, trust_store: str) ->
             os.fsync(parent)
             return {**record, "status": "prepared", "kit_sha256": hashlib.sha256(data).hexdigest(),
                     "device_admission": "not_evaluated"}
+    except (OSError, ValueError, OverflowError):
+        raise PackageError("file_io") from None
+
+
+def _digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _check_record(data: bytes, expected: str) -> dict[str, Any]:
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise PackageError("kit_digest_mismatch")
+    record = strict_json(data)
+    if (not isinstance(record, dict) or set(record) != {"schema", "prepared_with_trust_sha256", *ROLES}
+            or record["schema"] != KIT_SCHEMA or not _digest(record["prepared_with_trust_sha256"])):
+        raise PackageError("invalid_kit")
+    for role in ROLES:
+        binding = record[role]
+        if (not isinstance(binding, dict) or set(binding) != {"version", "security_version", "manifest_sha256"}
+                or not _digest(binding["manifest_sha256"])
+                or any(type(binding[k]) is not int or not 0 <= binding[k] < 1 << 32
+                       for k in ("version", "security_version"))):
+            raise PackageError("invalid_kit")
+    prev, candidate = record["previous"], record["candidate"]
+    if (candidate["manifest_sha256"] == prev["manifest_sha256"] or candidate["version"] <= prev["version"]
+            or candidate["security_version"] < prev["security_version"]):
+        raise PackageError("invalid_kit")
+    return record
+
+
+def open_kit(
+    directory: str, trust_store: str, expected: str, role: str, installed_manifest: str,
+    floor: int, settings: int, allow_downgrade: bool = False,
+) -> dict[str, Any]:
+    """Revalidate one saved package against an external pin, trust and observed state."""
+    if (role not in ROLES or not _digest(expected) or not _digest(installed_manifest)
+            or type(floor) is not int or not 0 <= floor < 1 << 64
+            or type(settings) is not int or not 1 <= settings < 1 << 16
+            or type(allow_downgrade) is not bool):
+        raise PackageError("invalid_kit_policy")
+    try:
+        with (
+            _directory(directory) as kit_dir,
+            _regular("kit.json", MAX_DESCRIPTOR, directory=kit_dir) as (fd, info),
+        ):
+            record = _check_record(_read_exact(fd, info.st_size), expected)
+            installed = next((record[r] for r in ROLES
+                              if record[r]["manifest_sha256"] == installed_manifest), None)
+            if installed is None:
+                raise PackageError("installed_manifest_mismatch")
+            verified = verify_bundle(Path(directory) / role, trust_store_path=trust_store)
+            if _binding(verified) != record[role]:
+                raise PackageError("kit_bundle_mismatch")
+            if verified["security_version"] < max(floor, installed["security_version"]):
+                raise PackageError("below_security_floor")
+            if verified["version"] < installed["version"] and not allow_downgrade:
+                raise PackageError("downgrade_not_permitted")
+            if not verified["settings_read_min"] <= settings <= verified["settings_schema"]:
+                raise PackageError("settings_incompatible")
+            return {
+                **verified, "schema": "ffw.u02.recovery-selection.v1", "status": "selected",
+                "bundle": role, "kit_sha256": expected, "installed_manifest_sha256": installed_manifest,
+                "security_floor": floor, "stored_settings_schema": settings,
+            }
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None

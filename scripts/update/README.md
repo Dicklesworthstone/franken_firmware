@@ -323,6 +323,37 @@ restart, under the then-current trust store. The kit occupies both bundles'
 combined size on the host. It grants no device capacity, activation or rollback
 authority. The real update engine owns device state and trial reservations.
 
+### Reopen a saved package after restart
+
+Use the digest recorded during preparation and supply the current trust store,
+installed manifest digest, persisted security floor and actual stored settings
+schema from an independent source. The command prints the selected package
+subdirectory, signed manifest and artifact digests after rechecking its bytes.
+
+```bash
+scripts/update/ffw-package open-kit --kit build/recovery-kit \
+  --kit-sha256 "$SAVED_KIT_SHA256" --trust-store .local-real/release-trust.json \
+  --select previous --installed-manifest "$INSTALLED_MANIFEST_SHA256" \
+  --security-floor "$PERSISTED_FLOOR" --settings-schema "$STORED_SCHEMA"
+```
+
+Choose `candidate` to reopen the staged update. Choose `previous` to reopen the
+saved recovery package. After an unconfirmed, failed trial the installed manifest
+and floor still describe the previous release. A healthy committed trial changes
+both. Going back to a lower release version after confirmation also requires
+`--allow-downgrade`; even with consent, the selected package must meet the
+current floor and the security version of the known installed release. An
+unknown installed manifest or unreadable stored settings schema stops selection.
+If separate recovery work restores settings, supply its verified resulting schema.
+
+Current trust applies to the package being selected. Revocation or damage of
+an abandoned candidate cannot prevent selection of a valid previous package.
+The external kit pin binds both roles, so a different validly signed package
+cannot replace the one reserved for recovery. Keep that pin independently of
+the kit, and use the latest observed state on each invocation. This is a host
+custody check. It issues no trial tickets, launches no payload and leaves actual
+device admission, group policy and boot decisions with the update engine.
+
 ## Plan a rolling group update
 
 Use `plan-rollout` to find an order in which a group can take signed updates

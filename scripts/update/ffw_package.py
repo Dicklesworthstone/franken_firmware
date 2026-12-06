@@ -715,6 +715,13 @@ def main(argv: list[str] | None = None) -> int:
     prepare = commands.add_parser("prepare-kit", allow_abbrev=False)
     for name in ("previous", "candidate", "output-dir", "trust-store"):
         prepare.add_argument("--" + name, required=True)
+    reopen = commands.add_parser("open-kit", allow_abbrev=False)
+    for name in ("kit", "kit-sha256", "trust-store", "installed-manifest"):
+        reopen.add_argument("--" + name, required=True)
+    reopen.add_argument("--select", choices=("previous", "candidate"), required=True)
+    reopen.add_argument("--security-floor", type=int, required=True)
+    reopen.add_argument("--settings-schema", type=int, required=True)
+    reopen.add_argument("--allow-downgrade", action="store_true")
     rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
     rollout.add_argument("--trust-store", required=True)
     rollout.add_argument(
@@ -751,6 +758,16 @@ def main(argv: list[str] | None = None) -> int:
             from ffw_kit import prepare_kit
 
             result = prepare_kit(args.previous, args.candidate, args.output_dir, args.trust_store)
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
+        if args.command == "open-kit":
+            from ffw_kit import open_kit
+
+            result = open_kit(
+                args.kit, args.trust_store, args.kit_sha256, args.select,
+                args.installed_manifest, args.security_floor, args.settings_schema,
+                args.allow_downgrade,
+            )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
         if args.command == "plan-rollout":

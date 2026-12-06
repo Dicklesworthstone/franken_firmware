@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -88,6 +87,71 @@ class RecoveryKit(unittest.TestCase):
         with patch.object(kit, "_copy_package", side_effect=swap), self.assertRaises(PackageError):
             self.prepare()
         self.assertFalse((self.output / "kit.json").exists())
+
+    def open(self, receipt, role="previous", installed=None, **overrides):
+        args = dict(installed_manifest=installed or self.old["manifest_sha256"],
+                    floor=self.old["security_version"], settings=self.old["settings_schema"])
+        return kit.open_kit(str(self.output), str(self.files.store), receipt["kit_sha256"], role,
+                            **(args | overrides))
+
+    def test_trial_failure_and_committed_upgrade_use_distinct_floors(self):
+        self.candidate = self.files.root / "new-floor"
+        self.new = self.build(self.candidate, 3, security_version=self.old["security_version"] + 1)
+        receipt = self.prepare()
+        self.assertEqual(self.open(receipt, "candidate")["manifest_sha256"], self.new["manifest_sha256"])
+        self.assertEqual(self.open(receipt)["manifest_sha256"], self.old["manifest_sha256"])
+        with self.assertRaisesRegex(PackageError, "below_security_floor"):
+            self.open(receipt, installed=self.new["manifest_sha256"], allow_downgrade=True)
+        with self.assertRaisesRegex(PackageError, "below_security_floor"):
+            self.open(receipt, floor=self.new["security_version"])
+
+    def test_restart_requires_current_trust_for_the_selected_package(self):
+        receipt = self.prepare()
+        self.files.write_store(revoked=(1,))
+        self.previous.rename(self.previous.with_suffix(".offline"))
+        self.candidate.rename(self.candidate.with_suffix(".offline"))
+        result = self.files.cli(
+            "open-kit", "--kit", self.output, "--kit-sha256", receipt["kit_sha256"],
+            "--select", "previous", "--installed-manifest", self.old["manifest_sha256"],
+            "--security-floor", self.old["security_version"], "--settings-schema", self.old["settings_schema"],
+            "--trust-store", self.files.store,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selected = json.loads(result.stdout)
+        self.assertEqual(selected["manifest_sha256"], self.old["manifest_sha256"])
+        self.assertEqual(selected["bundle"], "previous")
+        self.assertNotEqual(selected["trust_store_sha256"], receipt["prepared_with_trust_sha256"])
+        with self.assertRaisesRegex(PackageError, "revoked_signing_key"):
+            self.open(receipt, "candidate")
+        artifact = self.output / "previous" / "artifact.bin"
+        artifact.chmod(0o600)
+        raw = artifact.read_bytes()
+        artifact.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        with self.assertRaisesRegex(PackageError, "artifact_digest_mismatch"):
+            self.open(receipt)
+
+    def test_known_installed_and_readable_settings_and_downgrade_consent(self):
+        receipt = self.prepare()
+        with self.assertRaisesRegex(PackageError, "installed_manifest_mismatch"):
+            self.open(receipt, installed="a" * 64)
+        with self.assertRaisesRegex(PackageError, "downgrade_not_permitted"):
+            self.open(receipt, installed=self.new["manifest_sha256"])
+        recovered = self.open(receipt, installed=self.new["manifest_sha256"], allow_downgrade=True)
+        self.assertEqual(recovered["bundle"], "previous")
+        with self.assertRaisesRegex(PackageError, "settings_incompatible"):
+            self.open(receipt, settings=self.old["settings_schema"] + 1)
+        with self.assertRaisesRegex(PackageError, "invalid_kit_policy"):
+            self.open(receipt, floor=-1)
+
+    def test_external_pin_and_selected_package_identity(self):
+        receipt = self.prepare()
+        with self.assertRaisesRegex(PackageError, "kit_digest_mismatch"):
+            self.open(dict(receipt, kit_sha256="a" * 64))
+        (self.output / "previous").rename(self.output / "saved")
+        (self.output / "candidate").rename(self.output / "previous")
+        with self.assertRaisesRegex(PackageError, "kit_bundle_mismatch"):
+            self.open(receipt)
+
 
 
 if __name__ == "__main__":
