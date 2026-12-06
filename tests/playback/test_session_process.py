@@ -327,6 +327,26 @@ class SessionProcessTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid.read_text()), 0)
 
+    def test_absolute_seek_crosses_entry_after_observed_stop_and_renders_exact_suffix(self):
+        playlist = self.root / "playlist.json"
+        playlist.write_text(json.dumps({"schema": "ffw.playlist.v1", "tracks": [
+            {"path": "source.wav", "frames": 2000},
+            {"path": "source.wav", "start_frame": 4500, "frames": 777}]}))
+        self.start(playlist=playlist)
+        self.send(1, "play")
+        self.wait_event("started")
+        self.held()
+        self.send(2, "seek_queue", frame=2257, queue_revision=0)
+        result = self.wait_event("completed", seq=2)
+        self.assertEqual((result["target_queue_frame"], result["target_frame"], result["entry"]),
+                         (2257, 257, 2))
+        self.wait_event("queue_ended")
+        self.assert_capture(2, self.pcm[(4500 + 257) * 4:(4500 + 777) * 4])
+        self.send(3, "status")
+        status = self.wait_event("completed", seq=3)
+        self.assertEqual((status["queue_frame"], status["queue_frames"]), (2777, 2777))
+        self.stop(4)
+
     def test_natural_queue_advance_preserves_exact_excerpts_and_reconciles_retries(self):
         queue = self.root / "playlist.json"
         queue.write_text(json.dumps({"schema": "ffw.playlist.v1", "tracks": [

@@ -88,7 +88,8 @@ first sample through the final sample. The same option works with
 up to 32 entries (5 minutes 20 seconds). The last entry can be shorter.
 Each entry starts a new receiver run with a fresh presentation anchor, so
 listeners can hear a gap at each boundary. Seek positions are relative to
-the selected entry. The startup `session.json` records each entry's
+the selected entry. To seek directly to 31 seconds in the current queue,
+send `{"seq":2,"command":"seek_queue","frame":1488000}`. The startup `session.json` records each entry's
 `source_start_frame` in the original program.
 
 Admission opens the source once and copies consecutive PCM ranges into
@@ -104,6 +105,7 @@ the queue after the original file moves or changes.
 | `play` / `resume` | Start the selected excerpt at the known paused position, using fresh transport keys, stream identity and a common future anchor. |
 | `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
+| `seek_queue` with `frame` and optional `queue_revision` | Seek in the complete current queue at 48,000 frames per second. Repeated entries count separately. A revision mismatch rejects a stale view. Active output must confirm STOP before a successor starts. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
@@ -122,6 +124,14 @@ original WAV. In the first example, seeking to frame 96,000 selects frame
 144,000 of `program.wav`. Seeking to the excerpt's exact end leaves it ended;
 seek to an earlier position before playing again. `next` at the last entry and
 `previous` at the first entry are rejected.
+
+Position and status report `queue_frames`, the combined length of the committed
+entries, and `queue_frame`, the current excerpt cursor plus the lengths of all
+preceding entries. A playing or uncertain position has `queue_frame: null`.
+Queue edits update these values immediately. A queue seek at an interior
+boundary selects frame zero of the next entry. A seek to `queue_frames`
+selects the end of the last entry. The completed seek receipt records the
+admitted `target_queue_frame` and entry-relative `target_frame`.
 
 ## Pause and resume evidence
 

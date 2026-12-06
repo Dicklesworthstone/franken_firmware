@@ -95,6 +95,11 @@ class PlaybackQueue:
         self._owner = object()
 
     @property
+    def entries(self):
+        """Committed playback order, with immutable entries independent of sources."""
+        return self._entries
+
+    @property
     def current_id(self):
         return self._current_id
 

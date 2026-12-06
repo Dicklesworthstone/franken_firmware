@@ -53,7 +53,7 @@ QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
 COMMAND_FIELDS = {
     "play": set(), "resume": set(), "pause": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
-    "seek": {"frame"}, "result": {"result_seq"},
+    "seek": {"frame"}, "seek_queue": {"frame", "queue_revision"}, "result": {"result_seq"},
     "mix": {"ramp_frames", "master", "members"},
     "enqueue": {"track", "after"}, "remove": {"entry"},
     "move": {"entry", "before"}, "select": {"entry"},
@@ -423,12 +423,40 @@ class Session:
     def track(self):
         return self.queue.current_track
 
+    def queue_ranges(self):
+        start = 0
+        for entry in self.queue.entries:
+            end = start + self.tracks[entry.track].frames
+            yield entry.entry, start, end
+            start = end
+
+    def locate_queue_frame(self, command):
+        if "queue_revision" in command and (
+                type(command["queue_revision"]) is not int or command["queue_revision"] != self.queue.revision):
+            raise QueueError("queue_revision_mismatch")
+        frame = command["frame"]
+        if type(frame) is not int or frame < 0:
+            raise QueueError("invalid_seek_frame")
+        # Interior boundaries select the following entry. Only the end of the
+        # final entry is a valid one-past-the-last-sample seek position.
+        for entry, start, end in self.queue_ranges():
+            if frame < end:
+                return entry, frame - start
+        if frame == end:
+            return entry, end - start
+        raise QueueError("invalid_seek_frame")
+
     def position(self):
+        frame = None if self.state in {"playing", "failed"} else self.frame
+        queue_frame = None
+        for entry, start, end in self.queue_ranges():
+            if entry == self.queue.current_id and frame is not None:
+                queue_frame = start + frame
         return {"state": self.state, "track": self.track,
                 "group_id": self.options.get("group_id"),
                 "entry": self.queue.current_id, "queue_index": self.queue.current_index,
                 "queue_revision": self.queue.revision,
-                "frame": self.frame if self.state != "playing" else None,
+                "frame": frame, "queue_frame": queue_frame, "queue_frames": end,
                 "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
 
     def snapshot(self):
@@ -510,6 +538,7 @@ class Session:
         # Never recursively embed earlier result queries. The projection stays
         # bounded regardless of the number of times a client reconciles.
         fields = {"seq", "event", "state", "track", "frame", "resume_available",
+                  "queue_frame", "queue_frames", "target_frame", "target_queue_frame",
                   "reason", "outcome", "stop_confirmed", "attempt",
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
                   "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
@@ -550,7 +579,7 @@ class Session:
                 or not isinstance(command.get("command"), str)
                 or command["command"] not in COMMAND_FIELDS
                 or set(command) - {"seq", "command"} - COMMAND_FIELDS[command["command"]]
-                or (("frame" in command) != (command["command"] == "seek"))
+                or (("frame" in command) != (command["command"] in {"seek", "seek_queue"}))
                 or (("result_seq" in command) != (command["command"] == "result"))):
             self.reject(command, "invalid_command", remember=False)
             return
@@ -602,17 +631,22 @@ class Session:
             self.reject(command, "already_playing" if active else "resume_position_unknown")
             return
         queue_plan = None
-        if kind in QUEUE_COMMANDS or kind in {"next", "previous"}:
+        if kind in QUEUE_COMMANDS or kind in {"next", "previous", "seek_queue"}:
             try:
-                queue_plan = self.queue.prepare(
-                    {"command": "select", "entry": self.queue.neighbor(kind)}
-                    if kind in {"next", "previous"} else command)
+                edit = command
+                if kind == "seek_queue":
+                    entry, offset = self.locate_queue_frame(command)
+                    edit = {"command": "select", "entry": entry}
+                    command = {**command, "_entry_frame": offset}
+                elif kind in {"next", "previous"}:
+                    edit = {"command": "select", "entry": self.queue.neighbor(kind)}
+                queue_plan = self.queue.prepare(edit)
             except QueueError as error:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
                 and kind not in {"status", "queue", "result", "stop", "pause", "mix"}
-                and (queue_plan is None or queue_plan.changes_current)
+                and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue")
                 and (group_selection is None
                      or not self.groups.is_current(group_selection))):
             self.reject(command, "start_pending")
@@ -647,7 +681,7 @@ class Session:
                 else:
                     self.apply(command, was_playing=False)
         elif queue_plan is not None:
-            if not queue_plan.changes_current:
+            if not queue_plan.changes_current and kind != "seek_queue":
                 self.queue.commit(queue_plan)
                 self.complete(command, **queue_plan.details)
             else:
@@ -816,7 +850,7 @@ class Session:
                 self.state, self.want_play = "paused", False
                 self.complete(command, outcome="position_unknown", **details)
                 return
-        elif kind in QUEUE_COMMANDS or kind in {"next", "previous"}:
+        elif kind in QUEUE_COMMANDS or kind in {"next", "previous", "seek_queue"}:
             plan, self.pending_queue = self.pending_queue, None
             if plan is None:
                 raise SessionError("missing_queue_transition")
@@ -825,7 +859,9 @@ class Session:
             # harmless edits may be admitted while that observation is pending.
             details = {key: value for key, value in plan.details.items()
                        if key != "queue_revision"}
-            self.frame = 0
+            self.frame = command["_entry_frame"] if kind == "seek_queue" else 0
+            if kind == "seek_queue":
+                details.update(target_frame=self.frame, target_queue_frame=command["frame"])
         if kind == "pause":
             self.state, self.want_play = "paused", False
             self.complete(command, stop_confirmed=True)

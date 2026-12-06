@@ -42,6 +42,50 @@ class QueueControlTests(unittest.TestCase):
         self.assertEqual(terminal(rows, 2)[-1]["affected_entry"], 4)
         self.assertEqual(owner.tracks[1].path, Path("source-1.wav"))
 
+    def test_absolute_queue_seek_counts_repeated_sources_and_fences_stale_views(self):
+        code, rows, play, owner = self.run_owner([
+            command(1, "enqueue", track=0, after=2),  # 1, 2, 4, 3
+            command(2, "seek_queue", frame=1900, queue_revision=1),
+            command(3, "seek_queue", frame=3700), command(4, "seek_queue", frame=3701),
+            command(5, "seek_queue", frame=True),
+            command(6, "seek_queue", frame=0, queue_revision=1),
+            command(7, "result", result_seq=2), command(8, "stop")])
+        self.assertEqual(code, 0)
+        self.assertFalse(play.calls)
+        boundary = terminal(rows, 2)[-1]
+        self.assertEqual((boundary["entry"], boundary["frame"], boundary["queue_frame"],
+                          boundary["queue_frames"]), (4, 0, 1900, 3700))
+        end = terminal(rows, 3)[-1]
+        self.assertEqual((end["entry"], end["frame"], end["queue_frame"]), (3, 800, 3700))
+        self.assertEqual(terminal(rows, 4)[-1]["reason"], "invalid_seek_frame")
+        self.assertEqual(terminal(rows, 5)[-1]["reason"], "invalid_seek_frame")
+        self.assertEqual(terminal(rows, 6)[-1]["reason"], "queue_revision_mismatch")
+        receipt = terminal(rows, 7)[-1]["result"]
+        self.assertEqual((receipt["target_frame"], receipt["target_queue_frame"]), (0, 1900))
+
+    def test_active_queue_seek_stops_old_output_even_within_same_entry(self):
+        code, rows, play, owner = self.run_owner([
+            command(1, "play"), command(2, "seek_queue", frame=1050),
+            command(3, "seek_queue", frame=1070), command(4, "stop")], ["unknown", 5, 6])
+        self.assertEqual(code, 0)
+        self.assertEqual(play.order, ["start", "observed_stop"] * 3)
+        self.assertEqual([(p[0].name, p[1], p[2]) for p in play.calls],
+                         [("source-0.wav", 0, 1000), ("source-1.wav", 60, 850), ("source-1.wav", 80, 830)])
+        for seq in (2, 3):
+            result = terminal(rows, seq)[-1]
+            self.assertEqual(result["entry"], 2)
+            self.assertIsNone(result["queue_frame"])
+        self.assertEqual(terminal(rows, 4)[-1]["queue_frame"], 1076)
+
+    def test_unconfirmed_prior_stop_leaves_absolute_seek_uncommitted(self):
+        code, rows, play, owner = self.run_owner([
+            command(1, "play"), command(2, "seek_queue", frame=1937)], ["unconfirmed"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(play.calls), 1)
+        self.assertEqual(owner.queue.current_id, 1)
+        self.assertIsNone(owner.position()["queue_frame"])
+        self.assertEqual(terminal(rows, 2)[-1]["reason"], "stop_unconfirmed")
+
     def test_harmless_active_edits_and_same_entry_selection_do_not_stop_or_restart(self):
         code, rows, play, owner = self.run_owner([
             command(1, "play"), command(2, "enqueue", track=0),
