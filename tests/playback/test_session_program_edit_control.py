@@ -171,14 +171,23 @@ class ProgramEditControlTests(unittest.TestCase):
                 self.assertEqual(owner.frame, 137)
         self.assertFalse(self.playback.calls)
 
-    def test_removing_only_program_refuses_without_partial_removal(self):
+    def test_removing_only_program_empties_queue_and_preserves_reusable_sources(self):
         owner = self.owner(count=2, groups=[[0, 1]])
         owner.frame = 137
-        before = owner.queue.export_state()
-        refused = self.send(1, "remove_program", program=1)
-        self.assertEqual(refused["event"], "rejected")
-        self.assertEqual(owner.queue.export_state(), before)
-        self.assertEqual((owner.frame, owner.want_play), (137, False))
+        before_tracks, before_programs = owner.tracks, owner.programs.export_state()
+        removed = self.send(1, "remove_program", program=1)
+        self.assertEqual((removed["event"], removed["effect"], removed["affected_entries"]),
+                         ("completed", "program_removed", [1, 2]))
+        self.assertTrue(removed["stop_confirmed"])
+        self.assertEqual((owner.queue.entries, owner.queue.current_id, owner.queue.revision), ((), None, 1))
+        self.assertEqual((owner.frame, owner.want_play, owner.state), (None, False, "paused"))
+        self.assertIs(owner.tracks, before_tracks)
+        self.assertEqual(owner.programs.export_state(), before_programs)
+        enqueued = self.send(2, "enqueue_program", source_program=1)
+        self.assertEqual(enqueued["imported_entries"], [3, 4])
+        self.assertEqual((owner.queue.current_id, owner.frame, owner.want_play), (3, 0, False))
+        self.assertEqual(self.send(1, "remove_program", program=1), {**removed, "replayed": True})
+        self.assertEqual(self.entries(), [(3, 0), (4, 1)])
         self.assertFalse(self.playback.calls)
 
     def test_segment_edit_splits_occurrences_but_reenqueue_uses_original_program(self):

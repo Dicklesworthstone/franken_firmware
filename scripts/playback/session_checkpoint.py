@@ -300,7 +300,7 @@ def _state(value):
     fields = {"schema", "tracks", "queue", "mix", "selection", "frame", "storage", "history"}
     if (type(value) is not dict or set(value) not in (fields, fields | {"programs"})
             or value["schema"] != SCHEMA or type(value["tracks"]) is not list
-            or not 1 <= len(value["tracks"]) <= MAX_TRACKS):
+            or not 0 <= len(value["tracks"]) <= MAX_TRACKS):
         raise CheckpointError("invalid_checkpoint_state")
     paths = set()
     for track in value["tracks"]:
@@ -331,7 +331,13 @@ def _state(value):
             SessionMix.restore_state(value["mix"])
     except (QueueError, SessionMixError, ProgramError):
         raise CheckpointError("invalid_checkpoint_models") from None
-    if value["frame"] is not None and not _integer(value["frame"], 0, value["tracks"][queue.current_track]["frames"]):
+    # An empty playback queue has no selected source or cursor, even when its
+    # retained source catalog remains available for later enqueue commands.
+    # Unknown cursors on nonempty queues retain their existing meaning.
+    current = queue.current_track
+    if ((current is None and value["frame"] is not None)
+            or current is not None and value["frame"] is not None
+            and not _integer(value["frame"], 0, value["tracks"][current]["frames"])):
         raise CheckpointError("invalid_checkpoint_frame")
 
     selection = value["selection"]

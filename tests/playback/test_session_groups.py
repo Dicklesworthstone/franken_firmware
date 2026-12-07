@@ -191,7 +191,7 @@ class SessionGroupTests(unittest.TestCase):
             SessionGroups(self.root, (1000,))
 
     def test_queue_horizons_are_bounded_and_boolean_is_not_a_frame_count(self):
-        for frames in ((), [1000] * 33, [True], [0], [MAX_FRAMES + 1], ["1000"], 1000):
+        for frames in ([1000] * 33, [True], [0], [MAX_FRAMES + 1], ["1000"], 1000):
             with self.subTest(frames=frames):
                 with self.assertRaises(SessionGroupError) as failed:
                     SessionGroups(self.path, frames)

@@ -32,7 +32,7 @@ class SessionQueueTests(unittest.TestCase):
                         {"entry": 3, "track": 2}]})
         self.assertEqual((queue.current_id, queue.current_track, queue.current_index), (1, 0, 0))
         self.assertEqual(len(PlaybackQueue(32).metadata()["entries"]), 32)
-        for count in (True, False, 0, -1, 33, 2.0, "2", None):
+        for count in (True, False, -1, 33, 2.0, "2", None):
             with self.subTest(count=count), self.assertRaises(QueueError) as caught:
                 PlaybackQueue(count)
             self.assertEqual(caught.exception.code, "invalid_track_count")
@@ -104,7 +104,12 @@ class SessionQueueTests(unittest.TestCase):
                     self.assertEqual(queue.current_id, expected_current)
                     self.assertEqual(queue.current_track, expected_current - 1)
                     self.assertEqual([entry["entry"] for entry in queue.metadata()["entries"]], expected_entries)
-        self.assert_rejected(PlaybackQueue(1), command("remove", entry=1), "cannot_remove_last_entry")
+        queue = PlaybackQueue(1)
+        plan = queue.prepare(command("remove", entry=1))
+        self.assertTrue(plan.changes_current)
+        self.assertEqual((plan.before_id, plan.after_id, plan.target_track), (1, None, None))
+        self.assertEqual(queue.commit(plan), {"revision": 1, "current_entry": None, "entries": []})
+        self.assertEqual((queue.track_count, queue.export_state()["next_entry"]), (1, 2))
 
     def test_move_all_positions_never_changes_current_entry(self):
         for selected in range(1, 4):

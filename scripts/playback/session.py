@@ -54,7 +54,7 @@ MAX_SEQUENCE = (1 << 53) - 1
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 EOF = object()
-QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
+QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select", "clear_queue"})
 PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
 PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program"})
 COMMAND_FIELDS = {
@@ -76,6 +76,7 @@ COMMAND_FIELDS = {
     "remove_program": {"program", "queue_revision"},
     "import_rtp": {"path", "rate", "payload_type", "after"},
     "cancel_import": {"import_seq"},
+    "clear_queue": set(),
 }
 
 
@@ -169,13 +170,16 @@ def _selection(members, profiles, room_catalog, group_id):
 
 
 def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
-            group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None, program=None):
+            group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None, program=None,
+            empty=False):
     """Freeze every source and selected room/mix setting before any renderer starts."""
+    if type(empty) is not bool or empty and (tracks or program is not None or decode):
+        raise SessionError("invalid_empty_selection")
     if program is not None and tracks:
         raise SessionError("conflicting_program_selection")
-    if program is None and not 1 <= len(tracks) <= MAX_TRACKS:
+    if not empty and program is None and not 1 <= len(tracks) <= MAX_TRACKS:
         raise SessionError("invalid_queue")
-    if type(decode) is not bool or decoder_binary is not None and not decode:
+    if type(decode) is not bool or decoder_binary is not None and not decode and not empty:
         raise SessionError("explicit_decode_required")
     by_member = _selection(members, profiles, room_catalog, group_id)
     directory = Path(directory).absolute()
@@ -243,10 +247,13 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     frozen_members = _selection(members, profiles, options.get("room_catalog"), group_id)
     if frozen_members != by_member:
         raise SessionError("group_selection_changed")
-    plan = parse_plan({"schema": MIX_SCHEMA}, members=tuple(by_member), frames=admitted[0].frames)
+    # Static room controls can be prepared before any source exists. The
+    # validation horizon below admits their shape, never a playback position.
+    horizons = tuple(track.frames for track in admitted) or (MAX_FRAMES,)
+    plan = parse_plan({"schema": MIX_SCHEMA}, members=tuple(by_member), frames=horizons[0])
     if mix_path is not None:
-        for track in admitted:
-            plan = read_plan(options["mix_path"], members=tuple(by_member), frames=track.frames)
+        for horizon in horizons:
+            plan = read_plan(options["mix_path"], members=tuple(by_member), frames=horizon)
             if plan.metadata()["events"]:
                 raise SessionError("scheduled_mix_requires_single_run")
     options["_live_mix"] = {"members": tuple(by_member), "plan": plan.metadata()}
@@ -414,7 +421,7 @@ class Session:
             self.importer = LocalSourceImporter(self.directory, **import_options)
         self.commands, self.events, self.signals = commands, events, signals
         self.play = group.play if play is None else play
-        self.frame, self.state = 0, "paused"
+        self.frame, self.state = (0 if self.queue.entries else None), "paused"
         self.sequence = self.command_count = self.attempt = 0
         self.transition = self.start_command = None
         self.pending_queue = None
@@ -460,6 +467,8 @@ class Session:
         if "queue_revision" in command and (
                 type(command["queue_revision"]) is not int or command["queue_revision"] != self.queue.revision):
             raise QueueError("queue_revision_mismatch")
+        if not self.queue.entries:
+            raise QueueError("queue_empty")
         frame = command["frame"]
         if type(frame) is not int or frame < 0:
             raise QueueError("invalid_seek_frame")
@@ -550,11 +559,20 @@ class Session:
         elif kind in {"move_program", "remove_program"}:
             details.update(effect="program_moved" if kind == "move_program" else "program_removed",
                            affected_program=command["program"])
+        elif kind == "clear_queue":
+            details.update(effect="queue_cleared", stop_confirmed=True)
         return details
 
     def position(self):
         frame = None if self.state in {"playing", "failed"} else self.frame
         program = self.programs.current(self.queue)
+        if program is None:
+            return {"state": self.state, "track": None,
+                    "group_id": self.options.get("group_id"),
+                    "entry": None, "queue_index": None, "queue_revision": self.queue.revision,
+                    "frame": None, "queue_frame": None, "queue_frames": 0,
+                    "program": None, "program_frames": 0, "program_frame": None,
+                    "resume_available": False}
         before = 0
         for entry, track in zip(program["entries"], program["tracks"]):
             if entry == self.queue.current_id:
@@ -727,6 +745,10 @@ class Session:
         if kind == "cancel_import":
             self.cancel_import(command)
             return
+        if (not self.queue.entries
+                and kind in {"play", "resume", "seek", "seek_queue", "next", "previous"} | PROGRAM_COMMANDS):
+            self.reject(command, "queue_empty")
+            return
         mix_record = None
         if kind == "mix":
             if self.mixer is None:
@@ -786,7 +808,7 @@ class Session:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
-                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "halt", "mix"}
+                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "halt", "mix", "clear_queue"}
                 and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue"
                      or kind in PROGRAM_COMMANDS)
                 and (group_selection is None
@@ -926,11 +948,14 @@ class Session:
         programs = self.programs.append((prepared.frames,), whole_program=False)
         # These are pure owner-thread commits, with no callback or I/O between
         # validation and publication. The current entry/cursor/mix are retained.
+        was_empty = not self.queue.entries
         if group_plan is not None:
             self.groups.commit_source(group_plan)
         self.queue.commit_import(queue_plan)
         self.tracks = tracks
         self.programs = programs
+        if was_empty:
+            self.frame, self.state, self.want_play = 0, "paused", False
         self.complete(command, effect="source_imported", imported_frames=prepared.frames,
                       **({"rtp": validate_rtp_metadata(rtp)} if is_rtp else {}),
                       **queue_plan.details)
@@ -967,11 +992,14 @@ class Session:
         # Preparation/validation above cannot expose a prefix. These commits
         # perform no callbacks or file I/O, so observers see one complete import
         # with the existing playback entry, cursor and room intent unchanged.
+        was_empty = not self.queue.entries
         if group_plan is not None:
             self.groups.commit_sources(group_plan)
         self.queue.commit_imports(queue_plan)
         self.tracks = tracks
         self.programs = programs
+        if was_empty:
+            self.frame, self.state, self.want_play = 0, "paused", False
         self.complete(command, effect="program_imported", imported_sources=len(horizons),
                       imported_program=queue_plan.imported_entries[0],
                       source_program=queue_plan.imported_tracks[0] + 1,
@@ -1147,9 +1175,10 @@ class Session:
             # Cancellation reaches here only after every old receiver has
             # acknowledged STOP. Rewind the complete current occurrence;
             # unlike a pause, this explicit position needs no cursor evidence.
-            first = self.programs.current(self.queue)["entries"][0]
-            self.queue.commit(self.queue.prepare({"command": "select", "entry": first}))
-            self.frame = 0
+            program = self.programs.current(self.queue)
+            if program is not None:
+                self.queue.commit(self.queue.prepare({"command": "select", "entry": program["entries"][0]}))
+            self.frame = 0 if program is not None else None
             self.state, self.want_play = "paused", False
             self.complete(command, effect="playback_halted", stop_confirmed=True)
             return
@@ -1164,7 +1193,7 @@ class Session:
                 self.mixer.select_members(selection.member_ids)
             self.options["group_id"] = selection.group_id
             details = {"effect": "group_selected", "stop_confirmed": True}
-            if self.frame is None:
+            if self.frame is None and self.queue.entries:
                 # A stop acknowledgment alone cannot identify the common
                 # continuation frame. Keep command access for an explicit seek.
                 self.state, self.want_play = "paused", False
@@ -1180,12 +1209,18 @@ class Session:
             # harmless edits may be admitted while that observation is pending.
             details = {key: value for key, value in self.queue_edit_details(command, plan).items()
                        if key != "queue_revision"}
-            self.frame = command["_entry_frame"] if kind == "seek_queue" or kind in PROGRAM_COMMANDS else 0
+            self.frame = (command["_entry_frame"] if kind == "seek_queue" or kind in PROGRAM_COMMANDS
+                          else 0 if self.queue.entries else None)
             if kind == "seek_queue":
                 details.update(target_frame=self.frame, target_queue_frame=command["frame"])
             elif kind == "seek_program":
                 details.update(target_frame=self.frame, target_program_frame=command["frame"])
-        if kind == "pause":
+        if not self.queue.entries:
+            # A final removal/clear is committed only after the current STOP
+            # fence. Retain the owner and its sources, without a successor.
+            self.frame, self.state, self.want_play = None, "paused", False
+            self.complete(command, **{**details, "stop_confirmed": True})
+        elif kind == "pause":
             self.state, self.want_play = "paused", False
             self.complete(command, stop_confirmed=True)
         elif kind in {"play", "resume"} or was_playing:
@@ -1239,7 +1274,7 @@ class Session:
         self.emit("stopped", stop_confirmed=stop_confirmed, reason=command["command"])
 
     def started(self, detail):
-        if (not isinstance(detail, dict) or detail.get("event") != "started"
+        if (self.track is None or not isinstance(detail, dict) or detail.get("event") != "started"
                 or detail.get("frames") != self.tracks[self.track].frames - self.attempt_start
                 or self.groups is not None
                 and detail.get("members") != self.groups.metadata()["members"]):
@@ -1335,6 +1370,8 @@ class Session:
         return True
 
     def attempt_play(self):
+        if not self.queue.entries:
+            raise SessionError("queue_empty")
         self.attempt += 1
         if self.attempt > MAX_ATTEMPTS:
             raise SessionError("attempt_limit")
@@ -1440,9 +1477,11 @@ def argument_parser(*, description=__doc__):
     source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
+    source.add_argument("--empty", action="store_true", help="start without media and import or enqueue it later")
     parser.add_argument("--decode", action="store_true",
                         help="prepare all local WAV/FLAC/MP3/Ogg/AAC/M4A excerpts with FFmpeg before receivers start")
-    parser.add_argument("--decoder-binary", type=Path, help="explicit FFmpeg executable; requires --decode")
+    parser.add_argument("--decoder-binary", type=Path,
+                        help="explicit FFmpeg executable for decoded startup or future empty/restored-owner imports")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
     parser.add_argument("--checkpoint-on-stop", action="store_true",
@@ -1489,10 +1528,15 @@ def prepare_arguments(args, *, checkpoint=None):
             options.update(room_catalog=path, _groups=groups,
                            _snapshots=[(path, catalog["sha256"], MAX_MANIFEST_BYTES)])
         return tracks, options
-    if args.decoder_binary is not None and not args.decode:
+    empty = getattr(args, "empty", False)
+    if args.decoder_binary is not None and not args.decode and not empty:
         raise SessionError("explicit_decode_required")
     program = getattr(args, "program", None)
-    if program is not None:
+    if empty:
+        if args.start_frame != 0 or args.frames is not None or args.decode:
+            raise SessionError("empty_has_no_media_range")
+        tracks = ()
+    elif program is not None:
         if args.start_frame != 0 or args.frames is not None:
             raise SessionError("program_has_own_ranges")
         tracks = ()
@@ -1510,7 +1554,8 @@ def prepare_arguments(args, *, checkpoint=None):
     profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
     return prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
                    room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
-                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary, program=program)
+                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary, program=program,
+                   empty=empty)
 
 
 def main(argv=None):

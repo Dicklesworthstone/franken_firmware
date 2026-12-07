@@ -129,7 +129,7 @@ class QueueStateTests(unittest.TestCase):
                 value.pop(missing)
                 with self.assertRaisesRegex(QueueError, "invalid_queue_state"):
                     PlaybackQueue.restore_state(value, track_count=2)
-        for track_count in (False, 0, 33, 2.0, "2"):
+        for track_count in (False, -1, 33, 2.0, "2"):
             with self.subTest(track_count=track_count):
                 with self.assertRaisesRegex(QueueError, "invalid_track_count"):
                     PlaybackQueue.restore_state(base, track_count=track_count)

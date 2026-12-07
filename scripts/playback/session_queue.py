@@ -42,10 +42,10 @@ class QueuePlan:
     _before_entries: tuple[QueueEntry, ...] = field(repr=False)
     _before_next_id: int = field(repr=False)
     base_revision: int
-    before_id: int
-    after_id: int
-    entry: int
-    target_track: int
+    before_id: int | None
+    after_id: int | None
+    entry: int | None
+    target_track: int | None
     entries: tuple[QueueEntry, ...]
     next_id: int
     changed: bool
@@ -123,11 +123,11 @@ class PlaybackQueue:
     """A fixed-capacity queue referencing independently frozen source snapshots."""
 
     def __init__(self, track_count):
-        if type(track_count) is not int or not 1 <= track_count <= MAX_TRACKS:
+        if type(track_count) is not int or not 0 <= track_count <= MAX_TRACKS:
             raise QueueError("invalid_track_count")
         self._track_count = track_count
         self._entries = tuple(QueueEntry(index + 1, index) for index in range(track_count))
-        self._current_id = 1
+        self._current_id = 1 if track_count else None
         self._next_id = track_count + 1
         self._revision = 0
         self._owner = object()
@@ -143,12 +143,15 @@ class PlaybackQueue:
 
     @property
     def current_index(self):
+        if self._current_id is None:
+            return None
         return next(index for index, entry in enumerate(self._entries)
                     if entry.entry == self._current_id)
 
     @property
     def current_track(self):
-        return self._entries[self.current_index].track
+        index = self.current_index
+        return None if index is None else self._entries[index].track
 
     @property
     def revision(self):
@@ -181,7 +184,7 @@ class PlaybackQueue:
         A fresh owner token fences every edit prepared by the old instance.
         Nothing on an existing queue is mutated, including on invalid input.
         """
-        if type(track_count) is not int or not 1 <= track_count <= MAX_TRACKS:
+        if type(track_count) is not int or not 0 <= track_count <= MAX_TRACKS:
             raise QueueError("invalid_track_count")
         if (type(state) is not dict or set(state) != {
                 "schema", "track_count", "revision", "current_entry", "next_entry", "entries"}
@@ -193,9 +196,10 @@ class PlaybackQueue:
                                       state["next_entry"])
         entries = state["entries"]
         if (type(revision) is not int or not 0 <= revision <= MAX_REVISION
-                or type(current) is not int or not 1 <= current <= MAX_ENTRY_ID
+                or current is not None and (type(current) is not int
+                                           or not 1 <= current <= MAX_ENTRY_ID)
                 or type(next_id) is not int or not track_count < next_id <= MAX_ENTRY_ID + 1
-                or type(entries) is not list or not 1 <= len(entries) <= MAX_ENTRIES):
+                or type(entries) is not list or len(entries) > MAX_ENTRIES):
             raise QueueError("invalid_queue_state")
         admitted, seen = [], set()
         for row in entries:
@@ -206,7 +210,8 @@ class PlaybackQueue:
                 raise QueueError("invalid_queue_state")
             seen.add(row["entry"])
             admitted.append(QueueEntry(row["entry"], row["track"]))
-        if current not in seen:
+        if (bool(admitted) != (current is not None)
+                or current is not None and current not in seen):
             raise QueueError("invalid_queue_state")
         restored = cls(track_count)
         restored._entries, restored._current_id = tuple(admitted), current
@@ -216,6 +221,8 @@ class PlaybackQueue:
     def neighbor(self, direction):
         if type(direction) is not str or direction not in {"next", "previous"}:
             raise QueueError("invalid_queue_direction")
+        if self._current_id is None:
+            raise QueueError("queue_empty")
         index = self.current_index + (1 if direction == "next" else -1)
         if not 0 <= index < len(self._entries):
             raise QueueError("no_next_track" if direction == "next" else "no_previous_track")
@@ -243,7 +250,8 @@ class PlaybackQueue:
         fields = {"enqueue": ({"command", "track"}, {"seq", "after"}),
                   "remove": ({"command", "entry"}, {"seq"}),
                   "move": ({"command", "entry"}, {"seq", "before"}),
-                  "select": ({"command", "entry"}, {"seq"})}
+                  "select": ({"command", "entry"}, {"seq"}),
+                  "clear_queue": ({"command"}, {"seq"})}
         if kind not in fields:
             raise QueueError("invalid_queue_command")
         required, optional = fields[kind]
@@ -266,19 +274,23 @@ class PlaybackQueue:
             affected = next_id
             entries.insert(index, QueueEntry(affected, track))
             next_id += 1
+            if current is None:
+                current = affected
+        elif kind == "clear_queue":
+            affected, current = current, None
+            entries = []
         else:
             affected = command["entry"]
             index = self._find(affected)
             if kind == "select":
                 current = affected
             elif kind == "remove":
-                if len(entries) == 1:
-                    raise QueueError("cannot_remove_last_entry")
                 entries.pop(index)
                 if current == affected:
                     # The old next entry takes over, or the previous one when
                     # removing the tail. A source restart is the owner's job.
-                    current = entries[min(index, len(entries) - 1)].entry
+                    current = (entries[min(index, len(entries) - 1)].entry
+                               if entries else None)
             else:
                 before = command.get("before")
                 if "before" in command:
@@ -296,7 +308,7 @@ class PlaybackQueue:
         return QueuePlan(
             self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
             self._entries, self._next_id, self._revision, self._current_id, current,
-            affected, next(entry.track for entry in after if entry.entry == current),
+            affected, next((entry.track for entry in after if entry.entry == current), None),
             after, next_id, changed)
 
     def commit(self, plan):
@@ -360,6 +372,8 @@ class PlaybackQueue:
             added = tuple(QueueEntry(entry, track) for entry, track in zip(affected, tracks))
             after = self._entries[:index] + added + self._entries[index:]
             next_id += len(tracks)
+            if current is None:
+                current = affected[0]
         else:
             affected = command["entries"]
             if (type(affected) is not tuple or not 1 <= len(affected) <= MAX_ENTRIES
@@ -373,8 +387,6 @@ class PlaybackQueue:
             end = index + len(affected)
             remaining = self._entries[:index] + self._entries[end:]
             if kind == "remove":
-                if not remaining:
-                    raise QueueError("cannot_remove_last_entry")
                 after = remaining
                 if "target" in command:
                     self._find(command["target"])
@@ -385,7 +397,8 @@ class PlaybackQueue:
                     # Select the old following entry, or the old previous tail.
                     # The owner resets its cursor only after observed STOP and
                     # may name the first entry of the previous whole program.
-                    current = after[min(index, len(after) - 1)].entry
+                    current = (after[min(index, len(after) - 1)].entry
+                               if after else None)
             else:
                 if "before" in command:
                     self._find(command["before"])
@@ -404,7 +417,7 @@ class PlaybackQueue:
         return QueueBatchPlan(
             self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
             self._entries, self._next_id, self._revision, self._current_id, current,
-            affected[0], next(entry.track for entry in after if entry.entry == current),
+            affected[0], next((entry.track for entry in after if entry.entry == current), None),
             after, next_id, changed, self._track_count, affected, imported)
 
     def commit_batch(self, plan):
@@ -413,10 +426,11 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         if (type(plan.changed) is not bool
                 or any(type(value) is not int for value in (
-                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
-                    plan.target_track, plan.next_id, plan._before_next_id,
+                    plan.base_revision, plan.entry, plan.next_id, plan._before_next_id,
                     plan._before_track_count))
-                or any(type(entries) is not tuple or not 1 <= len(entries) <= MAX_ENTRIES
+                or any(value is not None and type(value) is not int
+                       for value in (plan.before_id, plan.after_id, plan.target_track))
+                or any(type(entries) is not tuple or len(entries) > MAX_ENTRIES
                        or any(type(entry) is not QueueEntry or type(entry.entry) is not int
                               or type(entry.track) is not int for entry in entries)
                        for entries in (plan._before_entries, plan.entries))
@@ -475,10 +489,12 @@ class PlaybackQueue:
             raise QueueError("queue_revision_limit")
         entries = list(self._entries)
         entries.insert(index, QueueEntry(self._next_id, self._track_count))
+        current = self._next_id if self._current_id is None else self._current_id
+        track = self._track_count if self._current_id is None else self.current_track
         return QueueImportPlan(
             self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
-            self._entries, self._next_id, self._revision, self._current_id, self._current_id,
-            self._next_id, self.current_track, tuple(entries), self._next_id + 1, True,
+            self._entries, self._next_id, self._revision, self._current_id, current,
+            self._next_id, track, tuple(entries), self._next_id + 1, True,
             self._track_count, self._track_count, self._track_count + 1)
 
     def commit_import(self, plan):
@@ -487,9 +503,10 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         if (type(plan.changed) is not bool
                 or any(type(value) is not int for value in (
-                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
+                    plan.base_revision, plan.after_id, plan.entry,
                     plan.target_track, plan.next_id, plan._before_next_id,
                     plan._before_track_count, plan.imported_track, plan.track_count))
+                or plan.before_id is not None and type(plan.before_id) is not int
                 or any(type(entries) is not tuple or any(
                     type(entry) is not QueueEntry or type(entry.entry) is not int
                     or type(entry.track) is not int for entry in entries)
@@ -509,6 +526,7 @@ class PlaybackQueue:
         # observe an admitted index whose first queue entry failed to install.
         self._track_count = expected.track_count
         self._entries = expected.entries
+        self._current_id = expected.after_id
         self._next_id = expected.next_id
         self._revision += 1
         return self.metadata()
@@ -517,8 +535,9 @@ class PlaybackQueue:
         """Reserve a whole program's contiguous sources and entries together.
 
         The owner has already frozen each finite segment before publication.
-        This model never inserts a partial program, changes the current entry,
-        or consumes one revision per segment. Omitted after appends the batch.
+        This model never inserts a partial program or consumes one revision per
+        segment. An empty queue selects the first new entry; an existing current
+        entry stays selected. Omitted after appends the batch.
         """
         if (type(command) is not dict or type(command.get("command")) is not str
                 or command["command"] != "import_program"
@@ -542,10 +561,12 @@ class PlaybackQueue:
         identities = tuple(range(self._next_id, self._next_id + count))
         added = tuple(QueueEntry(entry, track) for entry, track in zip(identities, tracks))
         entries = self._entries[:index] + added + self._entries[index:]
+        current = identities[0] if self._current_id is None else self._current_id
+        track = tracks[0] if self._current_id is None else self.current_track
         return QueueImportsPlan(
             self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
-            self._entries, self._next_id, self._revision, self._current_id, self._current_id,
-            self._next_id, self.current_track, entries, self._next_id + count, True,
+            self._entries, self._next_id, self._revision, self._current_id, current,
+            self._next_id, track, entries, self._next_id + count, True,
             self._track_count, tracks, identities, self._track_count + count)
 
     def commit_imports(self, plan):
@@ -554,10 +575,11 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         if (type(plan.changed) is not bool
                 or any(type(value) is not int for value in (
-                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
+                    plan.base_revision, plan.after_id, plan.entry,
                     plan.target_track, plan.next_id, plan._before_next_id,
                     plan._before_track_count, plan.track_count))
-                or any(type(entries) is not tuple or not 1 <= len(entries) <= MAX_ENTRIES
+                or plan.before_id is not None and type(plan.before_id) is not int
+                or any(type(entries) is not tuple or len(entries) > MAX_ENTRIES
                        or any(type(entry) is not QueueEntry or type(entry.entry) is not int
                               or type(entry.track) is not int for entry in entries)
                        for entries in (plan._before_entries, plan.entries))
@@ -580,6 +602,7 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         self._track_count = expected.track_count
         self._entries = expected.entries
+        self._current_id = expected.after_id
         self._next_id = expected.next_id
         self._revision += 1
         return self.metadata()

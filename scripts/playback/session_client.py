@@ -536,10 +536,17 @@ class SessionClient:
                 rows = page.get("programs")
                 observed_revision, observed_current = page.get("queue_revision"), page.get("current_program")
                 if (type(page.get("offset")) is not int or page["offset"] != offset
-                        or not _integer(observed_revision, zero=True) or not _integer(observed_current)
+                        or not _integer(observed_revision, zero=True)
                         or revision is not None and observed_revision != revision
-                        or current is not None and observed_current != current
-                        or type(rows) is not list or not 1 <= len(rows) <= 4):
+                        or type(rows) is not list or len(rows) > 4):
+                    raise ProtocolError("invalid_response", session=self.session)
+                if not rows:
+                    if (offset != 0 or "current_program" not in page or observed_current is not None
+                            or "next_offset" not in page or page["next_offset"] is not None):
+                        raise ProtocolError("invalid_response", session=self.session)
+                    return {"queue_revision": observed_revision, "current_program": None, "programs": []}
+                if (not _integer(observed_current)
+                        or current is not None and observed_current != current):
                     raise ProtocolError("invalid_response", session=self.session)
                 revision, current = observed_revision, observed_current
                 for row in rows:
@@ -754,6 +761,14 @@ class SessionClient:
         """
         return self.command({"command": "halt"}, seq=seq, wait=wait)
 
+    def clear_queue(self, *, seq=None, wait=True):
+        """Clear queued occurrences after observed STOP, retaining admitted sources.
+
+        The owner remains paused and available for later imports or enqueues.
+        Admission alone does not establish that the current audio has stopped.
+        """
+        return self.command({"command": "clear_queue"}, seq=seq, wait=wait)
+
     def _check_import_cancel(self, import_seq):
         if not _integer(import_seq):
             raise ClientError("invalid_import_sequence", session=self.session)
@@ -867,6 +882,9 @@ def main(argv=None):
     halt = commands.add_parser("halt", help="stop and rewind the current program while keeping the owner available")
     halt.add_argument("--seq", type=int, help="retry the exact halt request in the expected session")
     halt.add_argument("--no-wait", action="store_true", help="return command admission only")
+    clear = commands.add_parser("clear-queue", help="stop and clear the queue while retaining the owner and sources")
+    clear.add_argument("--seq", type=int, help="retry the exact clear command in the expected session")
+    clear.add_argument("--no-wait", action="store_true", help="return admission before receiver STOP completes")
     cancel = commands.add_parser("cancel-import", help="cancel one pending import in the required --session")
     cancel.add_argument("import_seq", type=int, help="target import sequence from that session")
     cancel.add_argument("--seq", type=int, help="retry the exact cancellation command in the expected session")
@@ -947,6 +965,10 @@ def main(argv=None):
                 output = client.events(args.after, wait_timeout=args.wait)
             elif args.operation == "halt":
                 output = client.halt(seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "clear-queue":
+                output = client.clear_queue(seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation == "cancel-import":

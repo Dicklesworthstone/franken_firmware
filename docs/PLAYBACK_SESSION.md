@@ -72,6 +72,33 @@ Each owner checkpoint processes at most one command, and the existing bounded
 input, output and result buffers continue to protect playback progress. Media
 capacity and receiver-attempt limits still apply independently.
 
+## Start before choosing media
+
+Use `--empty` to start an owner without an input file or seed queue:
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --empty --members 2 --output-dir build/empty-session
+```
+
+The attachable `session_server.py` accepts the same option. The owner exposes
+its controls immediately after preparing its room configuration and import
+worker. It starts no receiver. `--room-catalog`, `--group`, `--mix` and receiver
+profiles can be configured before choosing media. `--decoder-binary` configures
+future decoded imports; `--decode`, `--frames` and a nonzero `--start-frame`
+are incompatible with empty startup.
+
+An empty owner is `paused` with no selected entry, track or program. The cursor
+fields are `null`, queue/program frame totals are zero, and `resume_available`
+is false. Queue and program inspection return empty lists. Play, resume and
+navigation return `queue_empty` until an entry is available. Status, room and
+mix changes, source imports, pause, halt and stop remain usable.
+
+The first successful excerpt, whole-program or RTP import selects its first
+entry at frame zero and remains paused. Send `play` to start it. A failed or
+cancelled first import leaves the empty owner available for another request.
+This separates service startup from the controller's eventual media choice.
+
 ## Play a whole local program
 
 Use `--program` to load a complete 48 kHz stereo PCM16 WAV into the queue:
@@ -181,7 +208,7 @@ The owner can enqueue, move or remove a logical program in one transaction:
 | --- | --- | --- |
 | `enqueue_program` | `source_program` | Queue every segment of that originally admitted source group with fresh entry IDs. Optional `after_program` inserts after an existing occurrence's final segment; omission appends. |
 | `move_program` | `program` | Move all entries in that current occurrence together. Optional `before_program` places it before another occurrence; omission moves it to the tail. |
-| `remove_program` | `program` | Remove all entries in that current occurrence. The queue must retain at least one entry. |
+| `remove_program` | `program` | Remove all entries in that current occurrence. Removing the final occurrence leaves the owner paused with an empty queue. |
 
 All three accept an optional `queue_revision`. Use the inspected revision when
 the request depends on the displayed queue. For example, if revision 8 contains
@@ -207,7 +234,7 @@ IDs, including after an earlier occurrence was removed.
 Moves, enqueues and removal of another occurrence preserve the current receiver,
 selection and cursor. Removing the current occurrence first confirms every
 receiver's STOP, then selects the first segment of the following program. At
-the tail it selects the first segment of the preceding program. Selection
+the tail it selects the first segment of the preceding program when one remains. Selection
 starts at frame zero, preserving paused or playing intent. An unconfirmed stop
 leaves the queue unchanged and prevents a successor.
 
@@ -235,7 +262,8 @@ the 32-source inventory and retained-byte limits still apply.
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
 | `cancel_import` with `import_seq` | Cancel one pending excerpt, program or RTP import; complete only after producer cleanup, preserving current playback. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
-| `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
+| `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. Removing the final entry leaves a paused empty queue. |
+| `clear_queue` | Confirm any current receiver STOP, remove every queued entry together and keep the owner paused and available. Retain admitted source snapshots and room/mix settings. |
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
 | `status` | Return the state, selected track, retained mix/group settings and bounded failure diagnostics. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
@@ -285,6 +313,38 @@ unconfirmed stop terminates the owner with failure and prevents a successor.
 `stop`, stdin closure and signals retain their terminal behavior.
 With `--checkpoint-on-stop`, the checkpoint is written on terminal shutdown,
 not on `halt`.
+
+## Clear the queue and choose again
+
+Use `clear_queue` to remove every queued entry in one transaction while keeping
+the same owner:
+
+```json
+{"seq":21,"command":"clear_queue"}
+```
+
+During playback, the admitted queue remains intact until all old receivers
+confirm STOP. This also applies while START is still pending. An unconfirmed
+stop leaves the queue unchanged and fails the owner; it cannot produce a
+successful clear or start a successor. Confirmed clearing reports
+`effect: "queue_cleared"`, `stop_confirmed: true`, and `queue_changed: true`.
+The owner becomes paused with no selected entry or cursor. Clearing an already
+empty queue completes with `queue_changed: false` and leaves its revision intact.
+An exact retained retry replays its old receipt and cannot clear later media.
+
+Removing the final entry or final program also leaves this reusable empty
+state. All admitted source files and original source-program groupings remain
+available: `enqueue` or `enqueue_program` can select them again without decoding.
+New entries receive fresh IDs, including after checkpoint/restore. The source
+inventory and retained-byte limits are unchanged; clearing releases queue-entry
+capacity only. The first subsequent enqueue or import selects frame zero and
+remains paused until an explicit play request.
+
+Room selection, mix and failure history remain available. An independently
+pending import continues across a clear and can later populate the empty queue,
+paused. Use `cancel_import` to withdraw that separate operation. An orderly
+checkpoint can preserve either a never-populated owner or a cleared queue with
+retained media; both restore paused without starting receivers.
 
 ## Pause and resume evidence
 

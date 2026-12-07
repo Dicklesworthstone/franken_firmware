@@ -110,7 +110,7 @@ class SessionGroups:
     """Keep one bounded catalog and independently admit each intended handoff."""
 
     def __init__(self, catalog_path, frames):
-        if (not isinstance(frames, (tuple, list)) or not 1 <= len(frames) <= MAX_TRACKS
+        if (not isinstance(frames, (tuple, list)) or len(frames) > MAX_TRACKS
                 or any(type(count) is not int or not 1 <= count <= MAX_FRAMES
                        for count in frames)):
             raise SessionGroupError("invalid_group_track_horizons")
@@ -259,9 +259,12 @@ class SessionGroups:
         if type(plan) is not SourcesAdmission or plan._owner is not self._owner:
             raise SessionGroupError("invalid_group_source_plan")
         if (type(plan._revision) is not int
+                or type(plan._before_frames) is not tuple
+                or len(plan._before_frames) > MAX_TRACKS
+                or any(type(count) is not int for count in plan._before_frames)
                 or any(type(counts) is not tuple or not 1 <= len(counts) <= MAX_TRACKS
                        or any(type(count) is not int for count in counts)
-                       for counts in (plan._before_frames, plan.frames, plan.horizons))):
+                       for counts in (plan.frames, plan.horizons))):
             raise SessionGroupError("invalid_group_source_plan")
         if (plan._revision != self._revision or plan._before_frames != self.frames
                 or plan._current is not self.current):

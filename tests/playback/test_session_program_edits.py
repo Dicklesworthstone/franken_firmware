@@ -160,10 +160,8 @@ class ProgramQueueEditTests(unittest.TestCase):
                 self.assert_refused(queue, {"command": "remove", "entries": (1, 2), "target": value},
                                     "invalid_queue_entry")
 
-    def test_remove_cannot_empty_queue_and_noncontiguous_spans_are_refused(self):
+    def test_noncontiguous_spans_refused_and_full_removal_empties_one_revision(self):
         queue = PlaybackQueue(4)
-        self.assert_refused(queue, {"command": "remove", "entries": (1, 2, 3, 4)},
-                            "cannot_remove_last_entry")
         for kind in ("remove", "move"):
             for entries in ((1, 3), (2, 1), (3, 4, 2)):
                 with self.subTest(kind=kind, entries=entries):
@@ -171,6 +169,19 @@ class ProgramQueueEditTests(unittest.TestCase):
                                         "noncontiguous_queue_entries")
             self.assert_refused(queue, {"command": kind, "entries": (1, 9)},
                                 "unknown_queue_entry")
+        plan = queue.prepare_batch({"command": "remove", "entries": (1, 2, 3, 4)})
+        self.assertEqual(len(queue.entries), 4)
+        self.assertTrue(plan.changes_current)
+        self.assertEqual(plan.details, {"queue_revision": 1, "affected_entries": [1, 2, 3, 4],
+                                       "target_entry": None, "target_track": None,
+                                       "queue_changed": True})
+        self.assertEqual(queue.commit_batch(plan), {"revision": 1, "current_entry": None,
+                                                   "entries": []})
+        self.assertEqual((queue.track_count, queue.export_state()["next_entry"]), (4, 5))
+        added = queue.prepare_batch({"command": "enqueue", "tracks": (2, 3)})
+        queue.commit_batch(added)
+        self.assertEqual((queue.current_id, queue.current_track, queue.revision), (5, 2, 2))
+        self.assertEqual(added.imported_entries, (5, 6))
 
     def test_capacity_rejects_entire_enqueue_without_consuming_an_identity(self):
         queue = PlaybackQueue(MAX_ENTRIES - 1)

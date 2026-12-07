@@ -218,7 +218,7 @@ class ProgramIdentityTests(unittest.TestCase):
         self.assertEqual(good.export_state(), [[0, 1]])
 
     def test_frames_are_bounded_strict_integers(self):
-        for frames in (None, (), [], (True,), (False,), (0,), (-1,), (1.0,), ("1",),
+        for frames in (None, (True,), (False,), (0,), (-1,), (1.0,), ("1",),
                        (MAX_FRAMES + 1,), (1,) * (MAX_TRACKS + 1)):
             with self.subTest(frames=frames):
                 self.assert_code("invalid_program_frames", lambda: ProgramCatalog(frames))

@@ -31,6 +31,22 @@ segment. The service starts paused. It prints one startup JSON record with `even
 `socket` path and a newly generated `session` instance ID. Subsequent playback
 events travel over the control socket.
 
+To expose a service before choosing media, replace the input options with
+`--empty`:
+
+```bash
+python3 scripts/playback/session_server.py --binary target/debug/franken-speaker \
+  --empty --members 2 --output-dir build/empty-service
+```
+
+The service starts paused with an empty queue and no receivers. Room selection
+and static mix can be configured at startup or through an attached controller.
+`--decoder-binary` can select the decoder for future imports without `--decode`.
+The first successful import selects its first entry at frame zero, paused;
+send an explicit play command to start it. Failed or cancelled preparation
+leaves the empty service available. See
+[empty startup](PLAYBACK_SESSION.md#start-before-choosing-media).
+
 The default endpoint is `OUTPUT_DIR/control.sock`. An explicit `--socket` must
 also name a new socket in a private directory owned by the current user. The
 listener is owner-only. Existing paths are refused and never unlinked or reused.
@@ -158,6 +174,33 @@ reconciliation rules as other mutations. Replaying a retained halt sequence
 cannot stop a later attempt. An unconfirmed STOP still fails the owner; only a
 completed halt establishes a reusable paused session. To end the service, use
 the terminal `stop` command.
+
+### Clear playback and keep the service
+
+Use `clear-queue` to return to a paused empty queue without replacing the owner:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock clear-queue
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock \
+  import-program next-song.wav
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock \
+  command '{"command":"play"}'
+```
+
+The Python method is `client.clear_queue(seq=None, wait=True)`. Completion reports
+`effect: "queue_cleared"` only after any active receivers confirm STOP; the owner
+then remains paused with no selected entry or resumable cursor. An already empty
+queue completes without changing its revision. The ordinary `--no-wait`, fenced
+`--seq`, lease and unknown-outcome rules still apply. A replay of an old clear
+receipt cannot remove entries admitted later.
+
+Removing the final entry or program also leaves the same empty state. Admitted
+sources, room selection, mix settings and failure history stay available.
+Enqueueing a retained source or importing new media selects its first entry
+paused. An independent pending import continues across a clear; cancel it
+explicitly when its publication is no longer wanted. Empty queues, including
+their retained sources and entry-ID history, survive orderly checkpoint/restore.
+See the [queue clearing contract](PLAYBACK_SESSION.md#clear-the-queue-and-choose-again).
 
 ### Pick rooms from a running owner's catalog
 

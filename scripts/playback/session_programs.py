@@ -23,8 +23,9 @@ class ProgramError(ValueError):
         super().__init__(f"session programs: {code}")
 
 
-def _frames(values):
-    if (type(values) not in (list, tuple) or not 1 <= len(values) <= MAX_TRACKS
+def _frames(values, *, allow_empty=False):
+    if (type(values) not in (list, tuple)
+            or not int(not allow_empty) <= len(values) <= MAX_TRACKS
             or any(type(count) is not int or not 1 <= count <= MAX_FRAMES
                    for count in values)):
         raise ProgramError("invalid_program_frames")
@@ -32,7 +33,7 @@ def _frames(values):
 
 
 def _groups(values, count):
-    if type(values) not in (list, tuple) or not 1 <= len(values) <= MAX_TRACKS:
+    if type(values) not in (list, tuple) or len(values) > MAX_TRACKS:
         raise ProgramError("invalid_program_state")
     result, expected = [], 0
     for values_in_group in values:
@@ -68,7 +69,7 @@ class ProgramCatalog:
     _source_programs: tuple[int, ...]
 
     def __init__(self, frames, groups=None):
-        admitted = _frames(frames)
+        admitted = _frames(frames, allow_empty=True)
         if groups is None:
             groups = tuple((track,) for track in range(len(admitted)))
         grouped = _groups(groups, len(admitted))
@@ -95,7 +96,7 @@ class ProgramCatalog:
     @classmethod
     def restore_state(cls, state, *, frames):
         """Restore exact JSON grouping; never infer a missing boundary."""
-        if (type(state) is not list or not 1 <= len(state) <= MAX_TRACKS
+        if (type(state) is not list or len(state) > MAX_TRACKS
                 or any(type(group) is not list for group in state)):
             raise ProgramError("invalid_program_state")
         return cls(frames, state)
@@ -108,8 +109,13 @@ class ProgramCatalog:
         a new occurrence. Its frame range includes only its actual entries.
         """
         if (not isinstance(queue, PlaybackQueue) or queue.track_count != len(self.frames)
-                or not 1 <= len(queue.entries) <= MAX_ENTRIES):
+                or len(queue.entries) > MAX_ENTRIES):
             raise ProgramError("program_queue_mismatch")
+        if not queue.entries:
+            if queue.current_id is not None:
+                raise ProgramError("program_queue_mismatch")
+            return {"queue_revision": queue.revision, "current_program": None,
+                    "programs": []}
         programs, cursor, current = [], 0, None
         for entry in queue.entries:
             program = self._source_programs[entry.track]
@@ -137,6 +143,8 @@ class ProgramCatalog:
     def current(self, queue):
         """Return the detached occurrence containing the current segment."""
         value = self.metadata(queue)
+        if value["current_program"] is None:
+            return None
         return next(row for row in value["programs"]
                     if row["program"] == value["current_program"])
 
@@ -171,6 +179,8 @@ class ProgramCatalog:
             raise ProgramError("invalid_program_direction")
         value = self.metadata(queue)
         rows = value["programs"]
+        if not rows:
+            raise ProgramError("queue_empty")
         index = next(index for index, row in enumerate(rows)
                      if row["program"] == value["current_program"])
         target = index + (1 if direction == "next" else -1)
