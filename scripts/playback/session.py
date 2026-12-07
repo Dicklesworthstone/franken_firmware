@@ -33,11 +33,12 @@ from rooms import read_group
 from rtp_source import validate_rtp_metadata
 from session_sources import SessionSourceError, prepare_tracks
 from session_program import SEGMENT_FRAMES, prepare_program
+from session_playlist import SessionPlaylistError, read_manifest as read_session_playlist
 from session_mix import SessionMix, SessionMixError
 from session_queue import MAX_ENTRIES, PlaybackQueue, QueueError
 from session_programs import ProgramCatalog, ProgramError
 from session_groups import SessionGroups, SessionGroupError
-from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram,
+from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram, PreparedPlaylist,
                              SourceImportError, validate_import)
 from session_import_worker import SourceImportWorker
 from wave_source import read_wave
@@ -57,6 +58,9 @@ EOF = object()
 QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select", "clear_queue"})
 PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
 PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program"})
+PLAYLIST_IMPORTS = frozenset({"import_playlist", "replace_playlist"})
+BATCH_IMPORTS = frozenset({"import_program", "replace_program"}) | PLAYLIST_IMPORTS
+REPLACEMENTS = frozenset({"replace_program", "replace_playlist"})
 COMMAND_FIELDS = {
     "play": set(), "resume": set(), "pause": set(), "halt": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
@@ -68,6 +72,8 @@ COMMAND_FIELDS = {
     "import": {"path", "frames", "start_frame", "decode", "after"},
     "import_program": {"path", "decode", "after"},
     "replace_program": {"path", "decode", "play"},
+    "import_playlist": {"path", "decode", "after"},
+    "replace_playlist": {"path", "decode", "play"},
     "programs": {"offset", "queue_revision"},
     "sources": {"offset", "source_revision"},
     "next_program": {"queue_revision"}, "previous_program": {"queue_revision"},
@@ -133,26 +139,11 @@ class Track:
 
 def read_queue(path):
     """Reuse the playlist excerpt format; each entry is a separate finite run."""
-    path = Path(path).absolute()
-    value = _json(_read_file(path, MAX_MANIFEST_BYTES))
-    if (not isinstance(value, dict) or set(value) != {"schema", "tracks"}
-            or value["schema"] != "ffw.playlist.v1" or not isinstance(value["tracks"], list)
-            or not 1 <= len(value["tracks"]) <= MAX_TRACKS):
-        raise SessionError("invalid_queue")
-    tracks = []
-    for row in value["tracks"]:
-        if (not isinstance(row, dict) or set(row) - {"path", "start_frame", "frames"}
-                or not {"path", "frames"} <= set(row)):
-            raise SessionError("invalid_track")
-        name, start, frames = row["path"], row.get("start_frame", 0), row["frames"]
-        if (not isinstance(name, str) or not name or "\x00" in name or "://" in name
-                or len(name.encode("utf-8")) > 4096 or type(start) is not int
-                or type(frames) is not int or not 1 <= frames <= MAX_FRAMES
-                or not 0 <= start <= (1 << 63) - 1 - frames):
-            raise SessionError("invalid_track")
-        source = Path(name)
-        tracks.append(Track(source if source.is_absolute() else path.parent / source, start, frames))
-    return tuple(tracks)
+    try:
+        selected = read_session_playlist(path)
+    except SessionPlaylistError as error:
+        raise SessionError(error.code) from None
+    return tuple(Track(track.path, track.start_frame, track.frames) for track in selected.tracks)
 
 
 def _selection(members, profiles, room_catalog, group_id):
@@ -706,7 +697,7 @@ class Session:
                   "imported_tracks", "imported_entries", "imported_sources", "import_seq", "cancel_seq"}
         fields.update({"program", "program_frame", "program_frames", "target_program_frame",
                        "imported_program", "source_program", "affected_program", "enqueued_program",
-                       "affected_entries"})
+                       "affected_entries", "imported_programs", "source_programs", "playlist_sha256"})
         result = {"command": saved["command"],
                   **{key: value for key, value in saved["response"].items() if key in fields}}
         if "rtp" in saved["response"]:
@@ -768,7 +759,7 @@ class Session:
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
             return
-        if kind in {"import", "import_program", "import_rtp", "replace_program"}:
+        if kind in {"import", "import_rtp"} | BATCH_IMPORTS:
             self.import_source(command, active=active)
             return
         if kind == "cancel_import":
@@ -919,7 +910,7 @@ class Session:
             # The capture's complete duration becomes known in the worker.
             # Admit a slot now, then recheck the observed horizon at publication.
             queue_command["command"] = "import"
-        if command["command"] in {"import_program", "replace_program"}:
+        if command["command"] in BATCH_IMPORTS:
             # Before preparation, admit one slot and the insertion target. The
             # worker receives the remaining capacity; all actual horizons and
             # the possibly changed owner state are checked again at publication.
@@ -953,8 +944,8 @@ class Session:
         return queue_plan, group_plan
 
     def publish_source(self, command, prepared):
-        if command["command"] == "import_program":
-            return self.publish_program(command, prepared)
+        if command["command"] in BATCH_IMPORTS:
+            return self.publish_batch(command, prepared)
         is_rtp = command["command"] == "import_rtp"
         expected_start = 0 if is_rtp or command["decode"] else command["start_frame"]
         if (type(prepared) is not PreparedImport or not isinstance(prepared.path, Path)
@@ -1003,9 +994,10 @@ class Session:
                       **({"rtp": validate_rtp_metadata(rtp)} if is_rtp else {}),
                       **queue_plan.details)
 
-    def publish_program(self, command, prepared):
-        """Install every prepared segment in one owner-thread transaction."""
-        queue_plan, group_plan, tracks, programs = self.program_publication(command, prepared)
+    def publish_batch(self, command, prepared):
+        """Install every prepared entry in one owner-thread transaction."""
+        queue_plan, group_plan, tracks, programs = self.batch_publication(command, prepared)
+        details = self.batch_details(command, prepared, queue_plan)
         # Preparation/validation cannot expose a prefix. These commits perform
         # no callbacks or file I/O, so observers see one complete append with
         # the existing playback entry, cursor and room intent unchanged.
@@ -1016,15 +1008,17 @@ class Session:
         self.tracks, self.programs = tracks, programs
         if was_empty:
             self.frame, self.state, self.want_play = 0, "paused", False
-        self.complete(command, effect="program_imported", imported_sources=len(prepared.tracks),
-                      imported_program=queue_plan.imported_entries[0],
-                      source_program=queue_plan.imported_tracks[0] + 1,
-                      imported_frames=sum(source.frames for source in prepared.tracks), **queue_plan.details)
+        self.complete(command, **details)
 
-    def program_publication(self, command, prepared):
+    def batch_publication(self, command, prepared):
         """Validate a complete candidate without changing the usable program."""
-        if (type(prepared) is not PreparedProgram or type(prepared.tracks) is not tuple
+        is_playlist = command["command"] in PLAYLIST_IMPORTS
+        expected = PreparedPlaylist if is_playlist else PreparedProgram
+        if (type(prepared) is not expected or type(prepared.tracks) is not tuple
                 or not 1 <= len(prepared.tracks) <= MAX_TRACKS):
+            raise SourceImportError("invalid_prepared_import")
+        if is_playlist and (type(prepared.manifest_sha256) is not str or len(prepared.manifest_sha256) != 64
+                            or any(character not in "0123456789abcdef" for character in prepared.manifest_sha256)):
             raise SourceImportError("invalid_prepared_import")
         paths = set()
         for index, source in enumerate(prepared.tracks):
@@ -1032,8 +1026,9 @@ class Session:
                     or not source.path.is_absolute() or source.path in paths
                     or type(source.start_frame) is not int or source.start_frame != 0
                     or source.rtp is not None
-                    or type(source.frames) is not int or not 1 <= source.frames <= SEGMENT_FRAMES
-                    or index < len(prepared.tracks) - 1 and source.frames != SEGMENT_FRAMES
+                    or type(source.frames) is not int
+                    or not 1 <= source.frames <= (MAX_FRAMES if is_playlist else SEGMENT_FRAMES)
+                    or not is_playlist and index < len(prepared.tracks) - 1 and source.frames != SEGMENT_FRAMES
                     or any(type(digest) is not str or len(digest) != 64
                            or any(character not in "0123456789abcdef" for character in digest)
                            for digest in (source.source_sha256, source.pcm_sha256))):
@@ -1050,14 +1045,27 @@ class Session:
         tracks = (*self.tracks, *(Track(source.path, source.start_frame, source.frames,
                                        source.source_sha256, source.pcm_sha256)
                                   for source in prepared.tracks))
-        programs = self.programs.append(horizons, whole_program=True)
+        programs = self.programs.append(horizons, whole_program=not is_playlist)
         return queue_plan, group_plan, tracks, programs
+
+    def batch_details(self, command, prepared, queue_plan):
+        is_playlist = command["command"] in PLAYLIST_IMPORTS
+        replacing = command["command"] in REPLACEMENTS
+        identity = ({"imported_programs": list(queue_plan.imported_entries),
+                     "source_programs": [track + 1 for track in queue_plan.imported_tracks],
+                     "playlist_sha256": prepared.manifest_sha256} if is_playlist else
+                    {"imported_program": queue_plan.imported_entries[0],
+                     "source_program": queue_plan.imported_tracks[0] + 1})
+        return {"effect": ("playlist" if is_playlist else "program") + ("_replaced" if replacing else "_imported"),
+                "imported_sources": len(prepared.tracks),
+                "imported_frames": sum(source.frames for source in prepared.tracks),
+                **({"stop_confirmed": True} if replacing else {}), **identity, **queue_plan.details}
 
     def stage_replacement(self, command, prepared):
         """Keep the old queue until every old receiver has confirmed STOP."""
-        publication = self.program_publication(command, prepared)
+        publication = self.batch_publication(command, prepared)
         self.pending_import = command
-        self.pending_replacement = publication
+        self.pending_replacement = (*publication, self.batch_details(command, prepared, publication[0]))
         if self.state in {"starting", "playing"} or self.want_play and self.start_command is not None:
             self.transition = command
         else:
@@ -1068,20 +1076,15 @@ class Session:
         if (self.pending_import is None or self.pending_import["seq"] != command["seq"]
                 or self.pending_replacement is None):
             raise SessionError("missing_replacement_transition")
-        queue_plan, group_plan, tracks, programs = self.pending_replacement
+        queue_plan, group_plan, tracks, programs, details = self.pending_replacement
         # This pure owner-thread publication is reached only while quiescent
         # or after STOP evidence. Retained source identities and charges remain.
         if group_plan is not None:
             self.groups.commit_sources(group_plan)
         self.queue.commit_imports(queue_plan)
-        imported = tracks[len(self.tracks):]
         self.tracks, self.programs = tracks, programs
         self.pending_import = self.pending_import_cancel = self.pending_replacement = None
         self.frame, self.state, self.want_play = 0, "paused", False
-        details = {"effect": "program_replaced", "stop_confirmed": True,
-                   "imported_sources": len(imported), "imported_frames": sum(track.frames for track in imported),
-                   "imported_program": queue_plan.imported_entries[0],
-                   "source_program": queue_plan.imported_tracks[0] + 1, **queue_plan.details}
         if command["play"]:
             self.want_play, self.start_command = True, command
             # Harmless queue edits can run before START is observed. As with
@@ -1102,9 +1105,9 @@ class Session:
                 raise SourceImportError("source_import_requires_pause")
             self.source_plans(normalized)
             limits = ({"max_tracks": min(MAX_TRACKS - len(self.tracks),
-                                         MAX_ENTRIES if normalized["command"] == "replace_program"
+                                         MAX_ENTRIES if normalized["command"] in REPLACEMENTS
                                          else MAX_ENTRIES - len(self.queue.entries))}
-                      if normalized["command"] in {"import_program", "replace_program"} else {})
+                      if normalized["command"] in BATCH_IMPORTS else {})
             if asynchronous:
                 self.importer.submit(normalized, self.source_profiles(), **limits)
                 self.pending_import = normalized
@@ -1116,7 +1119,7 @@ class Session:
                     self.events.service()
                 prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint,
                                                  **limits)
-                if normalized["command"] == "replace_program":
+                if normalized["command"] in REPLACEMENTS:
                     self.stage_replacement(normalized, prepared)
                 else:
                     self.publish_source(normalized, prepared)
@@ -1136,7 +1139,7 @@ class Session:
         is backpressured. Keep the slot until the worker proves job retirement.
         """
         command = self.pending_import
-        if (command is None or command["command"] != "replace_program"
+        if (command is None or command["command"] not in REPLACEMENTS
                 or self.pending_import_cancel is not None or self.pending_replacement is not None):
             return
         saved = self.results.get(command["seq"])
@@ -1251,14 +1254,14 @@ class Session:
             if self.done or saved is None or saved["terminal"]:
                 return
             if cancellation is not None:
-                expected = (PreparedProgram if command["command"] in {"import_program", "replace_program"}
-                            else PreparedImport)
+                expected = (PreparedPlaylist if command["command"] in PLAYLIST_IMPORTS else
+                            PreparedProgram if command["command"] in BATCH_IMPORTS else PreparedImport)
                 if type(prepared) is not expected:
                     raise SourceImportError("invalid_import_result")
                 self.reject(command, "source_import_cancelled", cancel_seq=cancellation["seq"])
                 self._settle_import_cancel(cancellation)
                 return
-            if command["command"] == "replace_program":
+            if command["command"] in REPLACEMENTS:
                 return self.stage_replacement(command, prepared)
             self.publish_source(command, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
@@ -1299,7 +1302,7 @@ class Session:
         if kind in {"stop", "eof"}:
             self.finish(command, stop_confirmed=True)
             return
-        if kind == "replace_program":
+        if kind in REPLACEMENTS:
             self.apply_replacement(command)
             return
         if kind == "halt":

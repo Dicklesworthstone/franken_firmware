@@ -801,6 +801,45 @@ class SessionClient:
         return self.command({"command": "replace_program", "path": path,
                              "decode": decode, "play": play}, seq=seq, wait=wait)
 
+    def _playlist_command(self, kind, path, *, decode, after=None, play=False, seq=None, wait=True):
+        replacing = kind == "replace_playlist"
+        try:
+            path = os.fspath(path)
+            if not isinstance(path, str) or not path or "\x00" in path or "://" in path:
+                raise ValueError("invalid path")
+            path = os.path.abspath(path)
+            if (len(path.encode("utf-8")) > 1024 or type(decode) is not bool
+                    or type(play) is not bool or after is not None and not _integer(after)):
+                raise ValueError("invalid playlist request")
+        except (OSError, TypeError, ValueError, UnicodeError):
+            raise ClientError("invalid_playlist_replacement" if replacing else "invalid_playlist_import",
+                              session=self.session) from None
+        payload = {"command": kind, "path": path, "decode": decode}
+        if replacing:
+            payload["play"] = play
+        elif after is not None:
+            payload["after"] = after
+        return self.command(payload, seq=seq, wait=wait)
+
+    def import_playlist(self, path, *, decode=False, after=None, seq=None, wait=True):
+        """Prepare and enqueue every finite excerpt in one local manifest.
+
+        The whole selection publishes together, retaining independent program
+        boundaries. Completion records admission without interrupting playback.
+        Manifest-relative media paths are resolved on the owner's filesystem.
+        """
+        return self._playlist_command("import_playlist", path, decode=decode, after=after, seq=seq, wait=wait)
+
+    def replace_playlist(self, path, *, decode=False, play=False, seq=None, wait=True):
+        """Prepare a complete playlist before replacing the running queue.
+
+        Default completion selects its first excerpt paused after old STOP.
+        With play=True, normal completion waits for the replacement's actual
+        START; interruption is reported explicitly by the owner. The ordinary
+        exact-session reconciliation rules apply to an unknown outcome.
+        """
+        return self._playlist_command("replace_playlist", path, decode=decode, play=play, seq=seq, wait=wait)
+
     def import_rtp(self, path, *, rate, payload_type, after=None, seq=None, wait=True):
         """Admit a complete offline stereo L16 capture into the existing owner.
 
@@ -982,6 +1021,16 @@ def main(argv=None):
     replacement.add_argument("--play", action="store_true", help="start the prepared replacement after the previous audio stops")
     replacement.add_argument("--seq", type=int, help="retry the exact request in the expected session")
     replacement.add_argument("--no-wait", action="store_true", help="return admission only; preparation and replacement continue")
+    for name in ("import-playlist", "replace-playlist"):
+        selection = commands.add_parser(name, help="prepare and publish a complete finite-excerpt playlist")
+        selection.add_argument("path", help="local ffw.playlist.v1 manifest")
+        selection.add_argument("--decode", action="store_true", help="decode every selected excerpt with the owner's FFmpeg")
+        if name == "replace-playlist":
+            selection.add_argument("--play", action="store_true", help="start the replacement only after old receiver STOP")
+        else:
+            selection.add_argument("--after", type=int, help="insert the complete selection after this stable queue entry")
+        selection.add_argument("--seq", type=int, help="retry the exact request in the expected session")
+        selection.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
     for name in ("next-program", "previous-program", "select-program", "seek-program",
                  "enqueue-program", "move-program", "remove-program"):
         navigation = commands.add_parser(name, help="control complete programs in the existing queue")
@@ -1071,6 +1120,15 @@ def main(argv=None):
             elif args.operation == "replace-program":
                 output = client.replace_program(args.path, decode=args.decode, play=args.play,
                                                 seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation in {"import-playlist", "replace-playlist"}:
+                options = {"decode": args.decode, "seq": args.seq, "wait": not args.no_wait}
+                if args.operation == "replace-playlist":
+                    options["play"] = args.play
+                else:
+                    options["after"] = args.after
+                output = getattr(client, args.operation.replace("-", "_"))(args.path, **options)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation in {"next-program", "previous-program", "select-program", "seek-program",

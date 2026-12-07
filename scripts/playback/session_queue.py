@@ -541,8 +541,8 @@ class PlaybackQueue:
         retains old source identities and leaves the old queue intact until commit.
         """
         if (type(command) is not dict or type(command.get("command")) is not str
-                or command["command"] not in {"import_program", "replace_program"}
-                or command.keys() - ({"command", "seq"} if command["command"] == "replace_program"
+                or command["command"] not in {"import_program", "replace_program", "import_playlist", "replace_playlist"}
+                or command.keys() - ({"command", "seq"} if command["command"] in {"replace_program", "replace_playlist"}
                                      else {"command", "seq", "after"})
                 or "seq" in command and (type(command["seq"]) is not int
                                          or not 1 <= command["seq"] <= MAX_SEQUENCE)):
@@ -551,7 +551,7 @@ class PlaybackQueue:
             raise QueueError("invalid_import_count")
         if self._track_count + count > MAX_TRACKS:
             raise QueueError("queue_source_limit")
-        replacing = command["command"] == "replace_program"
+        replacing = command["command"] in {"replace_program", "replace_playlist"}
         index = (self._find(command["after"]) + 1
                  if "after" in command else len(self._entries))
         if count + (0 if replacing else len(self._entries)) > MAX_ENTRIES:

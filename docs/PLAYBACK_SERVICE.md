@@ -371,6 +371,45 @@ that exact request before retrying. See the
 [replacement transaction](PLAYBACK_SESSION.md#prepare-and-replace-the-whole-queue)
 for supersession, failure and checkpoint details.
 
+### Append or replace a playlist
+
+Use an existing `ffw.playlist.v1` manifest to admit all of its finite local
+excerpts together while the owner continues serving the current queue:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  --timeout 65 import-playlist selection.json --decode
+
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  --timeout 65 replace-playlist selection.json --decode --play
+```
+
+The Python methods are `client.import_playlist(path, decode=False, after=None,
+seq=None, wait=True)` and `client.replace_playlist(path, decode=False, play=False,
+seq=None, wait=True)`. Relative manifest paths become absolute in the client;
+relative media paths resolve against the manifest's directory. Each manifest
+entry supplies `frames` and optional `start_frame`. Omit `--decode` for already
+canonical WAV inputs. `--after ENTRY` inserts a complete appended selection;
+`--play` applies only to replacement and waits for actual new receiver START.
+Replacement without `--play` leaves the first excerpt selected and paused.
+
+Every input must finish preparation before any new entry is published. A later
+file's error leaves the old queue intact. Append preserves current audio and
+selection; replacement confirms all old receiver STOP acknowledgements before
+one atomic queue switch. Both use the existing single preparation slot,
+instance fencing, writer lease renewal, `--no-wait`, and exact `--seq` retry
+rules. Cancellation targets the whole batch. A newer playback choice supersedes
+a replacement still preparing under the same rules as `replace-program`.
+
+The terminal receipt carries `imported_tracks`, `imported_entries`,
+`imported_programs`, `source_programs`, `imported_sources`, `imported_frames`,
+and the exact manifest's `playlist_sha256`. Each excerpt remains an independent
+program for navigation and retained-source reuse. Check the receipt's terminal
+state and outcome before claiming a replacement is playing. A client timeout
+after possible submission requires reconciliation of its original instance and
+sequence. See [playlist admission](PLAYBACK_SESSION.md#import-or-replace-a-complete-playlist-while-audio-continues)
+for capacity, storage, failure and restore behavior.
+
 ### Cancel a pending source import
 
 Keep the `session` and `seq` from the original import's admission receipt. To

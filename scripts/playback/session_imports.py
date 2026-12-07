@@ -18,11 +18,12 @@ import select
 import stat
 import time
 
-from decoder import DecodedSource, DecoderError, MAX_READ_BYTES
+from decoder import DecodedSource, DecoderError, MAX_READ_BYTES, _demuxer
 import playlist
 import rtp_source
 import session_sources
 import session_program
+import session_playlist
 from pcm import FRAME_BYTES, MAX_FRAMES
 from wave_source import read_wave
 
@@ -66,6 +67,12 @@ class PreparedProgram:
     tracks: tuple[PreparedImport, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedPlaylist:
+    tracks: tuple[PreparedImport, ...]
+    manifest_sha256: str
+
+
 def validate_import(command):
     """Return a detached, normalized command without opening any filesystem path.
 
@@ -74,14 +81,15 @@ def validate_import(command):
     Ranges refer to canonical 48 kHz stereo frames when decode is selected.
     """
     if (type(command) is not dict or type(command.get("command")) is not str
-            or command["command"] not in {"import", "import_program", "replace_program", "import_rtp"}):
+            or command["command"] not in {"import", "import_program", "replace_program", "import_rtp",
+                                          "import_playlist", "replace_playlist"}):
         raise SourceImportError("invalid_import_command")
-    replacing = command["command"] == "replace_program"
-    program = replacing or command["command"] == "import_program"
+    replacing = command["command"] in {"replace_program", "replace_playlist"}
+    batch = command["command"] in {"import_program", "replace_program", "import_playlist", "replace_playlist"}
     rtp = command["command"] == "import_rtp"
-    required = {"command", "seq", "path"} | ({"rate", "payload_type"} if rtp else set() if program else {"frames"})
+    required = {"command", "seq", "path"} | ({"rate", "payload_type"} if rtp else set() if batch else {"frames"})
     optional = ({"decode", "play"} if replacing else {"after"} if rtp
-                else {"decode", "after"} | (set() if program else {"start_frame"}))
+                else {"decode", "after"} | (set() if batch else {"start_frame"}))
     if (not required <= command.keys() or command.keys() - required - optional
             or type(command["seq"]) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE):
         raise SourceImportError("invalid_import_command")
@@ -92,7 +100,7 @@ def validate_import(command):
             raise SourceImportError("invalid_import_path")
     except UnicodeError:
         raise SourceImportError("invalid_import_path") from None
-    if not program and not rtp:
+    if not batch and not rtp:
         frames, start = command["frames"], command.get("start_frame", 0)
         if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES
                 or type(start) is not int or not 0 <= start <= (1 << 63) - 1 - frames):
@@ -114,7 +122,7 @@ def validate_import(command):
             raise SourceImportError("invalid_rtp_profile")
         return dict(command)
     return {**command, "decode": decode, **({"play": play} if replacing else {}),
-            **({} if program else {"start_frame": start})}
+            **({} if batch else {"start_frame": start})}
 
 
 class LocalSourceImporter:
@@ -209,6 +217,75 @@ class LocalSourceImporter:
             checkpoint()
         return prepared
 
+    def _prepare_playlist(self, command, profiles, max_tracks, checkpoint):
+        """Prepare every manifest entry under one deadline and reservation.
+
+        All original descriptors are pinned before any snapshot is retained,
+        and all snapshots exist before any decoder starts. Failed later entries
+        retain their complete reservation and never return an admitted prefix.
+        """
+        deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
+
+        def check():
+            playlist._remaining(deadline)
+
+        manifest = session_playlist.read_manifest(command["path"], checkpoint=check)
+        if len(manifest.tracks) > max_tracks:
+            raise SourceImportError("playlist_track_limit")
+        selected = session_sources._selection(manifest.tracks, profiles)
+        canonical_bytes = sum(session_sources.WAVE_HEADER_BYTES + track.frames * FRAME_BYTES
+                              for track in selected.tracks)
+        with ExitStack() as originals, ExitStack() as owned:
+            readers = playlist._open_sources(selected, originals, deadline)
+            check()
+            directory = self._reserve(sum(reader[2] for reader in readers), canonical_bytes)
+            directory.mkdir(mode=0o700)
+            snapshots = playlist._snapshot_sources(
+                selected, readers, directory / "sources", owned, deadline)
+            originals.close()
+            # Reject an unsupported late container before an earlier entry
+            # launches a decoder. Exact stream/range validity remains its job.
+            if command["decode"]:
+                for index, snapshot in enumerate(snapshots):
+                    playlist._remaining(deadline, index)
+                    playlist._verify_snapshot(snapshot, deadline, index)
+                    snapshot[1].seek(0)
+                    _demuxer(snapshot[1].read(128))
+            admitted = []
+            for index, (track, snapshot) in enumerate(zip(selected.tracks, snapshots)):
+                playlist._remaining(deadline, index)
+                playlist._verify_snapshot(snapshot, deadline, index)
+                if command["decode"]:
+                    pcm = bytearray(track.frames * FRAME_BYTES)
+                    with memoryview(pcm) as destination:
+                        pcm_hash, _decoder = playlist._decode(
+                            track, snapshot[0], destination, self._decoder_binary, deadline, index)
+                else:
+                    try:
+                        clip = read_wave(snapshot[0], start_frame=track.start_frame,
+                                         frame_count=track.frames, expected_sha256=snapshot[3])
+                    except ValueError:
+                        raise SourceImportError("invalid_wave_source") from None
+                    pcm, pcm_hash = clip.pcm, clip.sha256
+                    del clip
+                playlist._remaining(deadline, index)
+                playlist._verify_snapshot(snapshot, deadline, index)
+                path = directory / f"source-{index:03}.wav"
+                digest = session_sources._write_wave(path, pcm, deadline, index)
+                del pcm
+                admitted.append(PreparedImport(path, 0, track.frames, digest, pcm_hash))
+                os.fsync(snapshot[1].fileno())
+                playlist._remaining(deadline, index)
+            for folder in (directory / "sources", directory, self._directory):
+                check()
+                descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            check()
+            return PreparedPlaylist(tuple(admitted), manifest.manifest_sha256)
+
     def _prepare_rtp(self, command, profiles, checkpoint):
         """Admit one complete offline RTP timeline through the ordinary owner.
 
@@ -299,7 +376,8 @@ class LocalSourceImporter:
         """
         normalized = validate_import(command)
         program = normalized["command"] in {"import_program", "replace_program"}
-        if program:
+        playlist_batch = normalized["command"] in {"import_playlist", "replace_playlist"}
+        if program or playlist_batch:
             max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
             if type(max_tracks) is not int or not 1 <= max_tracks <= session_sources.MAX_TRACKS:
                 raise SourceImportError("invalid_program_limits")
@@ -315,6 +393,8 @@ class LocalSourceImporter:
         try:
             if program:
                 return self._prepare_program(normalized, profiles, max_tracks, checkpoint)
+            if playlist_batch:
+                return self._prepare_playlist(normalized, profiles, max_tracks, checkpoint)
             if normalized["command"] == "import_rtp":
                 return self._prepare_rtp(normalized, profiles, checkpoint)
             track = playlist.TrackSpec(Path(normalized["path"]), normalized["start_frame"],
@@ -370,7 +450,8 @@ class LocalSourceImporter:
         except SourceImportError as error:
             self._cleanup_failed |= bool(getattr(error, "cleanup_failed", False))
             raise
-        except (playlist.PlaylistError, session_sources.SessionSourceError, DecoderError) as error:
+        except (playlist.PlaylistError, session_playlist.SessionPlaylistError,
+                session_sources.SessionSourceError, DecoderError) as error:
             failure = SourceImportError(error.code)
             failure.cleanup_failed = (getattr(error, "cleanup_failed", False)
                                       or error.code in {"cleanup_failed", "process_ownership_lost"})
