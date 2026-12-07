@@ -1,6 +1,7 @@
 """Admit whole local music programs as consecutive finite receiver runs."""
 from contextlib import ExitStack, closing
 import hashlib
+import math
 import os
 import select
 import stat
@@ -87,20 +88,37 @@ def _decoded_segments(source, deadline):
 
 
 def prepare_program(directory, path, by_member, *, checkpoint=None, decoder=None,
-                    max_tracks=None, max_canonical_bytes=None, before_write=None):
+                    max_tracks=None, max_canonical_bytes=None, before_write=None,
+                    output_offset=0, deadline=None):
     """Copy one pinned program within explicit inventory and retained-byte limits.
 
     A worker may charge each segment with before_write(frames) immediately before
     its first output write. Failed or cancelled attempts retain that reservation.
     The callback never receives a source path or starts a receiver.
+    A multi-file caller may supply one shared deadline and the next owned output
+    ordinal, preserving the same bounded preparation across original programs.
     """
     max_tracks, max_canonical_bytes = _limits(max_tracks, max_canonical_bytes)
+    if (type(output_offset) is not int or not 0 <= output_offset < MAX_TRACKS
+            or output_offset + max_tracks > MAX_TRACKS):
+        raise SessionSourceError("invalid_program_limits")
     if before_write is not None and not callable(before_write):
         raise SessionSourceError("invalid_program_reservation")
-    deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
+    if deadline is None:
+        if checkpoint is not None and not callable(checkpoint):
+            raise SessionSourceError("invalid_checkpoint")
+        deadline = playlist._Budget(time.monotonic() + MAX_PREPARE_SECONDS, checkpoint)
+    else:
+        if (checkpoint is not None or type(deadline) is not playlist._Budget
+                or type(deadline.deadline) not in (int, float) or not math.isfinite(deadline.deadline)
+                or deadline.deadline > time.monotonic() + MAX_PREPARE_SECONDS
+                or deadline.checkpoint is not None and not callable(deadline.checkpoint)):
+            raise SessionSourceError("invalid_program_deadline")
+        checkpoint = deadline.checkpoint
     tracks, rows = [], []
     start = used_bytes = 0
     try:
+        playlist._remaining(deadline)
         with ExitStack() as owned:
             if decoder is None:
                 chunks = owned.enter_context(closing(_wave_segments(
@@ -118,13 +136,14 @@ def prepare_program(directory, path, by_member, *, checkpoint=None, decoder=None
                 if used_bytes > max_canonical_bytes:
                     raise SessionSourceError("canonical_byte_limit")
                 group.validate_session(frames, 1 << 61, by_member)
-                destination = directory / f"source-{index:03}.wav"
+                output_index = output_offset + index
+                destination = directory / f"source-{output_index:03}.wav"
                 if before_write is not None:
                     before_write(frames)
-                wav_hash = _write_wave(destination, pcm, deadline, index)
+                wav_hash = _write_wave(destination, pcm, deadline, output_index)
                 pcm_hash = hashlib.sha256(pcm).hexdigest()
                 tracks.append(PreparedTrack(destination, frames, wav_hash, pcm_hash))
-                rows.append({"index": index, "input": "whole-program", "start_frame": 0,
+                rows.append({"index": output_index, "input": "whole-program", "start_frame": 0,
                              "source_start_frame": start, "frames": frames,
                              "wav_sha256": wav_hash, "pcm_sha256": pcm_hash})
                 start += frames

@@ -822,7 +822,7 @@ class SessionClient:
         return self.command(payload, seq=seq, wait=wait)
 
     def import_playlist(self, path, *, decode=False, after=None, seq=None, wait=True):
-        """Prepare and enqueue every finite excerpt in one local manifest.
+        """Prepare and enqueue every excerpt or whole file in one local manifest.
 
         The whole selection publishes together, retaining independent program
         boundaries. Completion records admission without interrupting playback.
@@ -833,7 +833,7 @@ class SessionClient:
     def replace_playlist(self, path, *, decode=False, play=False, seq=None, wait=True):
         """Prepare a complete playlist before replacing the running queue.
 
-        Default completion selects its first excerpt paused after old STOP.
+        Default completion selects its first program paused after old STOP.
         With play=True, normal completion waits for the replacement's actual
         START; interruption is reported explicitly by the owner. The ordinary
         exact-session reconciliation rules apply to an unknown outcome.
@@ -1022,8 +1022,8 @@ def main(argv=None):
     replacement.add_argument("--seq", type=int, help="retry the exact request in the expected session")
     replacement.add_argument("--no-wait", action="store_true", help="return admission only; preparation and replacement continue")
     for name in ("import-playlist", "replace-playlist"):
-        selection = commands.add_parser(name, help="prepare and publish a complete finite-excerpt playlist")
-        selection.add_argument("path", help="local ffw.playlist.v1 manifest")
+        selection = commands.add_parser(name, help="prepare and publish a complete excerpt or whole-file playlist")
+        selection.add_argument("path", help="local ffw.playlist.v1 or ffw.program-playlist.v1 manifest")
         selection.add_argument("--decode", action="store_true", help="decode every selected excerpt with the owner's FFmpeg")
         if name == "replace-playlist":
             selection.add_argument("--play", action="store_true", help="start the replacement only after old receiver STOP")

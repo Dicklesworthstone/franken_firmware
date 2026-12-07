@@ -251,6 +251,7 @@ class PlaylistWorkerTests(unittest.TestCase):
     def test_wrong_receipt_kind_identity_geometry_digest_and_exact_success_charges_are_refused(self):
         cases = []
         for key, value in (("seq", True), ("seq", 8), ("attempts", 0), ("source_bytes", 1),
+                           ("canonical_bytes", 0),
                            ("canonical_bytes", self.receipt()["canonical_bytes"] + 4)):
             record = self.receipt()
             record[key] = value
@@ -281,7 +282,7 @@ class PlaylistWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(SourceImportError, "source_import_protocol_failed"):
             self.protocol_worker(max_tracks=1)._record(self.receipt())
 
-    def test_failed_jobs_require_one_feasible_full_batch_charge_and_zero_reservation_is_allowed_only_before_attempt(self):
+    def test_failed_jobs_keep_source_reservations_even_before_whole_file_output_begins(self):
         record = {"event": "result", "seq": 7, "attempts": 1, "source_bytes": self.source_cost,
                   "canonical_bytes": self.canonical_cost, "error": "output_short", "cleanup_failed": False}
         worker = self.protocol_worker(max_tracks=2)
@@ -291,7 +292,13 @@ class PlaylistWorkerTests(unittest.TestCase):
         worker = self.protocol_worker(max_tracks=2)
         worker._record(unreserved)
         self.assertEqual(worker._attempts, 0)
-        for fields in ({"source_bytes": 0}, {"canonical_bytes": 0}, {"canonical_bytes": 47},
+        # A whole-file selection may fail after pinning every input but before
+        # its first segment. Unlike successful output, this has no WAV charge.
+        worker = self.protocol_worker(max_tracks=2)
+        worker._record({**record, "canonical_bytes": 0})
+        self.assertEqual((worker._attempts, worker._source_bytes, worker._canonical_bytes),
+                         (1, self.source_cost, 0))
+        for fields in ({"source_bytes": 0}, {"canonical_bytes": 47},
                        {"canonical_bytes": 49}, {"canonical_bytes": 2 * (44 + MAX_FRAMES * 4) + 4},
                        {"attempts": 0}, {"attempts": 2}, {"cleanup_failed": 0}):
             with self.subTest(fields=fields), self.assertRaisesRegex(SourceImportError, "source_import_protocol_failed"):

@@ -19,13 +19,14 @@ import stat
 import time
 
 from decoder import DecodedSource, DecoderError, MAX_READ_BYTES, _demuxer
+import group
 import playlist
 import rtp_source
 import session_sources
 import session_program
 import session_playlist
 from pcm import FRAME_BYTES, MAX_FRAMES
-from wave_source import read_wave
+from wave_source import read_wave, _wave_data
 
 
 MAX_PATH_BYTES = 1024
@@ -71,6 +72,7 @@ class PreparedProgram:
 class PreparedPlaylist:
     tracks: tuple[PreparedImport, ...]
     manifest_sha256: str
+    program_segments: tuple[int, ...] | None = None
 
 
 def validate_import(command):
@@ -229,9 +231,11 @@ class LocalSourceImporter:
         def check():
             playlist._remaining(deadline)
 
-        manifest = session_playlist.read_manifest(command["path"], checkpoint=check)
+        manifest = session_playlist.read_manifest(command["path"], checkpoint=check, allow_programs=True)
         if len(manifest.tracks) > max_tracks:
             raise SourceImportError("playlist_track_limit")
+        if type(manifest) is session_playlist.ProgramPlaylistSpec:
+            return self._prepare_program_playlist(command, profiles, max_tracks, manifest, deadline)
         selected = session_sources._selection(manifest.tracks, profiles)
         canonical_bytes = sum(session_sources.WAVE_HEADER_BYTES + track.frames * FRAME_BYTES
                               for track in selected.tracks)
@@ -285,6 +289,104 @@ class LocalSourceImporter:
                     os.close(descriptor)
             check()
             return PreparedPlaylist(tuple(admitted), manifest.manifest_sha256)
+
+    @staticmethod
+    def _open_program_sources(manifest, stack, deadline, *, decode):
+        """Pin every whole input, retaining the existing raw/decoded size caps."""
+        readers, total = [], 0
+        limit = playlist.MAX_SOURCE_BYTES if decode else MAX_SOURCE_BYTES
+        for index, track in enumerate(manifest.tracks):
+            playlist._remaining(deadline, index)
+            try:
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                reader = stack.enter_context(os.fdopen(os.open(track.path, flags), "rb", buffering=0))
+                info = os.fstat(reader.fileno())
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                    raise SourceImportError("invalid_source_file")
+                total += info.st_size
+                if total > MAX_SOURCE_BYTES:
+                    raise SourceImportError("snapshot_byte_limit")
+                readers.append((reader, playlist._stamp(info), info.st_size))
+            except OSError:
+                raise SourceImportError("source_unavailable") from None
+        return readers
+
+    def _prepare_program_playlist(self, command, profiles, max_tracks, manifest, deadline):
+        """Decode each complete original once and publish only its final batch."""
+        if (not isinstance(profiles, dict) or not 1 <= len(profiles) <= 8
+                or any(type(member) is not int or not 1 <= member <= 0xffffff for member in profiles)
+                or any(not isinstance(profile, str) or profile not in {"prepared", *group.protected.BOARD_CHANNELS}
+                       for profile in profiles.values())):
+            raise SourceImportError("invalid_group_selection")
+        if MAX_CANONICAL_BYTES - self.canonical_bytes < len(manifest.tracks) * (44 + FRAME_BYTES):
+            raise SourceImportError("canonical_byte_limit")
+
+        def check():
+            playlist._remaining(deadline)
+
+        def reserve_segment(frames):
+            cost = session_sources.WAVE_HEADER_BYTES + frames * FRAME_BYTES
+            if self.canonical_bytes + cost > MAX_CANONICAL_BYTES:
+                raise SourceImportError("canonical_byte_limit")
+            self.canonical_bytes += cost
+
+        with ExitStack() as originals, ExitStack() as owned:
+            readers = self._open_program_sources(manifest, originals, deadline, decode=command["decode"])
+            check()
+            directory = self._reserve(sum(reader[2] for reader in readers), 0)
+            directory.mkdir(mode=0o700)
+            snapshots = playlist._snapshot_sources(
+                manifest, readers, directory / "sources", owned, deadline)
+            originals.close()
+            raw_segments = raw_bytes = 0
+            for index, snapshot in enumerate(snapshots):
+                playlist._remaining(deadline, index)
+                playlist._verify_snapshot(snapshot, deadline, index)
+                snapshot[1].seek(0)
+                if command["decode"]:
+                    _demuxer(snapshot[1].read(128))
+                else:
+                    try:
+                        _offset, frames = _wave_data(snapshot[1], snapshot[2][3])
+                    except ValueError:
+                        raise SourceImportError("invalid_wave_source") from None
+                    count = (frames + session_program.SEGMENT_FRAMES - 1) // session_program.SEGMENT_FRAMES
+                    if not count:
+                        raise SourceImportError("program_segment_limit")
+                    raw_segments += count
+                    raw_bytes += frames * FRAME_BYTES + count * session_sources.WAVE_HEADER_BYTES
+            if not command["decode"]:
+                if raw_segments > max_tracks:
+                    raise SourceImportError("program_segment_limit")
+                if self.canonical_bytes + raw_bytes > MAX_CANONICAL_BYTES:
+                    raise SourceImportError("canonical_byte_limit")
+            admitted, counts = [], []
+            for index, snapshot in enumerate(snapshots):
+                playlist._remaining(deadline, index)
+                playlist._verify_snapshot(snapshot, deadline, index)
+                remaining = max_tracks - len(admitted)
+                if not remaining:
+                    raise SourceImportError("program_segment_limit")
+                tracks, _rows = session_program.prepare_program(
+                    directory, snapshot[0], profiles, deadline=deadline,
+                    decoder=self._decoder_binary if command["decode"] else None,
+                    max_tracks=remaining, max_canonical_bytes=MAX_CANONICAL_BYTES - self.canonical_bytes,
+                    before_write=reserve_segment, output_offset=len(admitted))
+                playlist._verify_snapshot(snapshot, deadline, index)
+                counts.append(len(tracks))
+                admitted.extend(PreparedImport(track.path, 0, track.frames, track.wav_sha256, track.pcm_sha256)
+                                for track in tracks)
+                os.fsync(snapshot[1].fileno())
+                playlist._remaining(deadline, index)
+            for folder in (directory / "sources", directory, self._directory):
+                check()
+                descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            check()
+            return PreparedPlaylist(tuple(admitted), manifest.manifest_sha256, tuple(counts))
 
     def _prepare_rtp(self, command, profiles, checkpoint):
         """Admit one complete offline RTP timeline through the ordinary owner.

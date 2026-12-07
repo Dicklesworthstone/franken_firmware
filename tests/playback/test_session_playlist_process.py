@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+import wave
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/playback"))
@@ -57,6 +58,89 @@ class PlaylistProcessTests(unittest.TestCase):
             {"path": second.name, "start_frame": 19, "frames": 377},
         ]}))
         return manifest, (first, second), (first_pcm[13 * 4:1013 * 4], second_pcm[19 * 4:396 * 4])
+
+    def assert_segment_capture(self, attempt, expected):
+        directory = self.run / f"attempt-{attempt:04}" / "audio"
+        result = json.loads((directory / "session.json").read_text())
+        self.assertEqual(result["frames"], len(expected) // 4)
+        members = replacement_fixture.peer.MEMBERS
+        self.assertEqual(set(result["members"]), {f"member-{member}" for member in members})
+        for member in members:
+            with wave.open(str(directory / f"member-{member}.wav"), "rb") as capture:
+                self.assertEqual((capture.getframerate(), capture.getnchannels(), capture.getsampwidth()),
+                                 (48000, 2, 2))
+                self.assertEqual(capture.getnframes(), len(expected) // 4)
+                self.assertEqual(capture.readframes(capture.getnframes()), expected)
+
+    def test_whole_files_keep_program_boundaries_through_stop_exact_transport_and_restore(self):
+        worker = self.start_replacement_owner(gate_capture=True, save=True)
+        before = self.command("queue")["queue"]
+        self.command("play")
+        first, first_pcm = self.new_source("whole first.wav", frames=480000 + 257)
+        second, second_pcm = self.new_source("whole second.wav", frames=377)
+        manifest = self.root / "whole-selection.json"
+        manifest.write_text(json.dumps({"schema": "ffw.program-playlist.v1", "tracks": [
+            {"path": first.name}, {"path": second.name},
+        ]}))
+        expected_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        selected = self.submit("replace_playlist", path=str(manifest), decode=True, play=True)
+        first_decoder = self.decoder_state(2)
+        for original in (first, second, manifest):
+            original.rename(original.with_suffix(original.suffix + ".offline"))
+        self.release_decoder(2)
+        second_decoder = self.decoder_state(3)
+        self.assert_retired(first_decoder)
+        self.assertEqual(self.command("queue")["queue"], before)
+        self.assertEqual(self.command("sources")["sources"]["source_revision"], 1)
+        self.assertEqual(self.command("status")["state"], "playing")
+        (self.run / "release-old-media").touch()
+        self.captured_old_media()
+        self.release_decoder(3)
+        self.stopped_old_media_waiting_acknowledgement()
+        (self.run / "release-stop").touch()
+        completed = self.terminal("completed", selected)
+        self.assertEqual((completed["effect"], completed["state"], completed["stop_confirmed"]),
+                         ("playlist_replaced", "playing", True))
+        self.assertEqual((completed["imported_tracks"], completed["imported_entries"],
+                          completed["imported_programs"], completed["source_programs"]),
+                         ([1, 2, 3], [2, 3, 4], [2, 4], [2, 4]))
+        self.assertEqual(completed["playlist_sha256"], expected_hash)
+        self.assertEqual(completed["queue_revision"], 1)
+        self.assert_retired(second_decoder)
+        self.assert_original_attempt_stopped()
+        self.wait_event("track_completed", attempt=4, timeout=25)
+        self.wait_event("queue_ended")
+        self.assert_segment_capture(2, first_pcm[:480000 * 4])
+        self.assert_segment_capture(3, first_pcm[480000 * 4:])
+        self.assert_segment_capture(4, second_pcm)
+        sources = self.command("sources")["sources"]
+        self.assertEqual([row["tracks"] for row in sources["source_programs"]], [[0], [1, 2], [3]])
+        self.assertEqual([row["frames"] for row in sources["source_programs"]],
+                         [replacement_fixture.peer.FRAMES, 480257, 377])
+        previous = self.run
+        saved = self.stop_saving(self.sequence + 1)
+        self.assert_decoder_retired(worker)
+        self.assertEqual(saved["programs"], [[0], [1, 2], [3]])
+
+        self.source.rename(self.root / "startup-original.offline")
+        self.restore_saving(previous)
+        self.sequence = 0
+        restored_worker = self.owned_worker()
+        self.assertEqual(self.command("sources")["sources"], sources)
+        positioned = self.command("seek_program", program=2, frame=480000)
+        self.assertEqual((positioned["track"], positioned["frame"], positioned["program"]), (2, 0, 2))
+        self.command("play")
+        self.ended(2)
+        self.assert_segment_capture(1, first_pcm[480000 * 4:])
+        self.assert_segment_capture(2, second_pcm)
+        self.command("clear_queue")
+        reused = self.command("enqueue_program", source_program=2)
+        self.assertEqual(reused["imported_entries"], [5, 6])
+        self.assertEqual([row["track"] for row in self.command("queue")["queue"]["entries"]], [1, 2])
+        restored = self.stop_saving(self.sequence + 1)
+        self.assert_decoder_retired(restored_worker)
+        self.assertEqual(restored["programs"], saved["programs"])
+        self.assertEqual(restored["storage"], saved["storage"])
 
     def test_full_queue_replacement_preserves_audio_until_stop_and_restores_both_exact_entries(self):
         worker = self.start_replacement_owner(gate_capture=True, save=True)

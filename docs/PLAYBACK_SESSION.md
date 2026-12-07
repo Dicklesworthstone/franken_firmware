@@ -133,10 +133,11 @@ the queue after the original file moves or changes.
 
 ## Navigate whole programs
 
-Whole files admitted with `--program`, `import_program` or `replace_program` retain their logical
-program boundary even when they occupy several ten-second receiver runs.
-Ordinary startup excerpts, playlist entries, and `import` excerpts each begin
-as a separate program. Segment-level commands such as `next`, `previous`,
+Whole files admitted with `--program`, `import_program`, `replace_program`, or
+a runtime `ffw.program-playlist.v1` selection retain each original file's logical
+program boundary even when it occupies several ten-second receiver runs.
+Ordinary startup excerpts, `ffw.playlist.v1` entries, and `import` excerpts each
+begin as a separate program. Segment-level commands such as `next`, `previous`,
 `select`, and `seek` retain their existing behavior.
 
 Inspect the logical queue with:
@@ -262,8 +263,8 @@ the 32-source inventory and retained-byte limits still apply.
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
 | `replace_program` with `path` and optional `decode`, `play` | Prepare a complete local program while current audio continues; confirm old receiver STOP before replacing the whole queue. Default to paused; `play: true` waits for the new START. |
-| `import_playlist` with `path` and optional `decode`, `after` | Prepare every excerpt in an existing playlist manifest, then append or insert the complete selection in one revision while preserving current audio. |
-| `replace_playlist` with `path` and optional `decode`, `play` | Prepare every playlist excerpt before confirming old STOP and replacing the whole queue. Default to paused; `play: true` waits for the new START. |
+| `import_playlist` with `path` and optional `decode`, `after` | Prepare every excerpt or whole file in a playlist manifest, then append or insert the complete selection in one revision while preserving current audio. |
+| `replace_playlist` with `path` and optional `decode`, `play` | Prepare the complete playlist before confirming old STOP and replacing the whole queue. Default to paused; `play: true` waits for the new START. |
 | `cancel_import` with `import_seq` | Cancel one pending excerpt, program, playlist, replacement or RTP import; complete only after producer cleanup, preserving current playback. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. Removing the final entry leaves a paused empty queue. |
@@ -745,8 +746,21 @@ cancellation, and carry into a restored owner.
 
 ### Import or replace a complete playlist while audio continues
 
-Use the same `ffw.playlist.v1` manifest accepted by startup `--playlist` to
-admit multiple local excerpts in one background job:
+Use `ffw.program-playlist.v1` to admit complete local music files in one
+background job, without measuring durations or specifying frame ranges:
+
+```json
+{
+  "schema": "ffw.program-playlist.v1",
+  "tracks": [
+    {"path": "first-song.flac"},
+    {"path": "second-song.wav"}
+  ]
+}
+```
+
+Each row contains only `path`; relative media paths resolve against the
+manifest's directory. Submit the saved manifest through the existing commands:
 
 ```json
 {"seq":24,"command":"import_playlist","path":"/absolute/path/selection.json","decode":true}
@@ -756,48 +770,64 @@ admit multiple local excerpts in one background job:
 `import_playlist` appends the entire selection, or inserts it after the stable
 entry supplied by optional `after`. Existing selection, playback and cursor
 remain unchanged. `replace_playlist` replaces the queue after confirmed old
-receiver STOP, selects the first new excerpt at frame zero, and remains paused
+receiver STOP, selects the first new program at frame zero, and remains paused
 unless `play` is true. Its completion, START observation, supersession and
 unconfirmed-STOP behavior match [program replacement](#prepare-and-replace-the-whole-queue).
 The append command has no `play` option; replacement has no `after` option.
 
-The manifest specifies finite `frames` for each entry, optional `start_frame`,
-and local source paths relative to its own directory. `decode` is a strict
-boolean shared by the batch, defaulting to false for 48 kHz stereo PCM16 WAV
-inputs. Decoded mode accepts the same bounded local formats as excerpt imports.
+The existing `ffw.playlist.v1` format also remains accepted: each row specifies
+finite `frames`, optional `start_frame`, and its local `path`. That format keeps
+one independent excerpt per row. Whole-file manifests are admitted at runtime;
+startup `--playlist` still takes the finite excerpt format. To begin with a
+whole-file playlist, start an `--empty` owner and submit `replace_playlist`.
+
+`decode` is a strict boolean shared by the batch, defaulting to false for
+48 kHz stereo PCM16 WAV inputs. Decoded mode accepts the same bounded local
+formats as excerpt imports and converts each whole file through verified EOF.
 The configured worker pins and snapshots every input before any decoder runs,
 checks every format before starting conversion, and uses one 60-second
-preparation deadline for the whole batch. Every returned excerpt is an owned
-canonical WAV with start frame zero. Later changes to original paths cannot
-alter an already prepared selection.
+preparation deadline for the whole batch. Whole files become consecutive
+480,000-frame segments plus a final short segment when needed; every retained
+canonical WAV starts at frame zero. Later changes to original paths cannot
+alter an already prepared selection. All files must finish successfully before
+publication, including the last decoder's EOF and exit status.
 
 No prefix becomes visible if a later file is malformed, too short or fails
 decoding. All entries, current group limits and the insertion target are checked
 again before publication. The successful batch consumes one queue revision and
-fresh entry IDs. Each playlist excerpt retains its own original source program,
-including repeated excerpts from the same file; navigation and retained-source
-reuse therefore address them independently.
+fresh entry IDs. Each whole-file row retains one original source program across
+all of its segments. Program navigation, seeking, halt and retained-source reuse
+address the original file, while segment controls remain available. In the
+finite format, each excerpt remains its own original source program, including
+repeated excerpts from the same file.
 
 The completion reports `effect: "playlist_imported"` or `"playlist_replaced"`,
 `imported_tracks`, `imported_entries`, `imported_programs` (new queue occurrence
-IDs), `source_programs` (retained original IDs), total `imported_sources` and
+IDs at the first entry of each original program), `source_programs` (retained
+original IDs), total `imported_sources` and
 `imported_frames`, and `playlist_sha256` of the exact admitted manifest bytes.
 Result reconciliation preserves these fields. Replacement also reports
 `stop_confirmed: true`. Identical retained retries replay the original result
 without rereading or republishing the selection.
 
-The selection must fit the remaining 32-source inventory and 32-entry queue;
-replacement can reuse all queue slots but retains old source inventory. Each
-entry independently obeys the finite receiver limits, so there is no extra
-one-million-frame cap on the combined playlist. The worker reserves the full
-batch's source snapshots and canonical output before writing any media; failed
-and cancelled jobs retain those conservative lifetime charges. Both storage
-pools remain bounded at 64 MiB, with 32 MiB per source. `cancel_import` cancels
-the whole selection after producer retirement, never just its remaining files.
-The one preparation slot is shared with other source commands.
+The selection has at most 32 rows and must fit the remaining 32-source inventory
+and 32-entry queue **after segmentation**. Replacement can reuse all queue slots
+but retains old source inventory. There is no extra one-million-frame cap on the
+combined playlist. Whole files use the complete-program bounds: 64 MiB per raw
+WAV, or 32 MiB per decoded source. Finite excerpts keep their 32 MiB source bound.
+Source snapshots and canonical output each have a 64 MiB lifetime pool.
 
-Orderly checkpoint/restore preserves all admitted canonical excerpts and their
-independent source groups without needing the original manifest or media.
+The worker reserves all source snapshots before writing them. Finite excerpts
+also reserve their known canonical total up front; whole files reserve each
+complete canonical segment before writing it. Failed and cancelled jobs retain
+these conservative charges, including failures after earlier files finish.
+A job that fails before producing its first segment can have zero canonical
+charge. Capacity or output exhaustion rejects the whole selection rather than
+publishing a truncated song. `cancel_import` cancels the entire job after
+producer retirement. The preparation slot is shared with other source commands.
+
+Orderly checkpoint/restore preserves all admitted canonical segments and their
+original program groups without needing the original manifest or media.
 Entries still use separate finite receiver runs with rebuffering. For attached
 CLI and Python usage, see [runtime playlists](PLAYBACK_SERVICE.md#append-or-replace-a-playlist).
 

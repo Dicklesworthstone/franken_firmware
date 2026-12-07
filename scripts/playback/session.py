@@ -1020,6 +1020,12 @@ class Session:
         if is_playlist and (type(prepared.manifest_sha256) is not str or len(prepared.manifest_sha256) != 64
                             or any(character not in "0123456789abcdef" for character in prepared.manifest_sha256)):
             raise SourceImportError("invalid_prepared_import")
+        program_segments = self.playlist_program_segments(prepared) if is_playlist else (len(prepared.tracks),)
+        segmented = not is_playlist or prepared.program_segments is not None
+        tails, offset = set(), 0
+        for count in program_segments:
+            offset += count
+            tails.add(offset - 1)
         paths = set()
         for index, source in enumerate(prepared.tracks):
             if (type(source) is not PreparedImport or not isinstance(source.path, Path)
@@ -1027,8 +1033,8 @@ class Session:
                     or type(source.start_frame) is not int or source.start_frame != 0
                     or source.rtp is not None
                     or type(source.frames) is not int
-                    or not 1 <= source.frames <= (MAX_FRAMES if is_playlist else SEGMENT_FRAMES)
-                    or not is_playlist and index < len(prepared.tracks) - 1 and source.frames != SEGMENT_FRAMES
+                    or not 1 <= source.frames <= (SEGMENT_FRAMES if segmented else MAX_FRAMES)
+                    or segmented and index not in tails and source.frames != SEGMENT_FRAMES
                     or any(type(digest) is not str or len(digest) != 64
                            or any(character not in "0123456789abcdef" for character in digest)
                            for digest in (source.source_sha256, source.pcm_sha256))):
@@ -1045,14 +1051,34 @@ class Session:
         tracks = (*self.tracks, *(Track(source.path, source.start_frame, source.frames,
                                        source.source_sha256, source.pcm_sha256)
                                   for source in prepared.tracks))
-        programs = self.programs.append(horizons, whole_program=not is_playlist)
+        programs, offset = self.programs, 0
+        for count in program_segments:
+            programs = programs.append(horizons[offset:offset + count], whole_program=True)
+            offset += count
         return queue_plan, group_plan, tracks, programs
+
+    @staticmethod
+    def playlist_program_segments(prepared):
+        """Preserve complete file boundaries without inferring them from duration."""
+        groups = prepared.program_segments
+        if groups is None:
+            return (1,) * len(prepared.tracks)
+        if (type(groups) is not tuple or not 1 <= len(groups) <= len(prepared.tracks)
+                or any(type(count) is not int or not 1 <= count <= MAX_TRACKS for count in groups)
+                or sum(groups) != len(prepared.tracks)):
+            raise SourceImportError("invalid_prepared_import")
+        return groups
 
     def batch_details(self, command, prepared, queue_plan):
         is_playlist = command["command"] in PLAYLIST_IMPORTS
         replacing = command["command"] in REPLACEMENTS
-        identity = ({"imported_programs": list(queue_plan.imported_entries),
-                     "source_programs": [track + 1 for track in queue_plan.imported_tracks],
+        heads, offset = [], 0
+        if is_playlist:
+            for count in self.playlist_program_segments(prepared):
+                heads.append(offset)
+                offset += count
+        identity = ({"imported_programs": [queue_plan.imported_entries[index] for index in heads],
+                     "source_programs": [queue_plan.imported_tracks[index] + 1 for index in heads],
                      "playlist_sha256": prepared.manifest_sha256} if is_playlist else
                     {"imported_program": queue_plan.imported_entries[0],
                      "source_program": queue_plan.imported_tracks[0] + 1})

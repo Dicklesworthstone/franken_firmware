@@ -373,8 +373,18 @@ for supersession, failure and checkpoint details.
 
 ### Append or replace a playlist
 
-Use an existing `ffw.playlist.v1` manifest to admit all of its finite local
-excerpts together while the owner continues serving the current queue:
+Use a `ffw.program-playlist.v1` manifest to admit complete songs while the owner
+continues serving the current queue:
+
+```json
+{
+  "schema": "ffw.program-playlist.v1",
+  "tracks": [{"path": "first-song.flac"}, {"path": "second-song.wav"}]
+}
+```
+
+The existing `ffw.playlist.v1` manifest with finite `frames` and optional
+`start_frame` per row is also accepted. Both use the same commands:
 
 ```bash
 python3 scripts/playback/session_client.py --socket build/session/control.sock \
@@ -387,11 +397,14 @@ python3 scripts/playback/session_client.py --socket build/session/control.sock \
 The Python methods are `client.import_playlist(path, decode=False, after=None,
 seq=None, wait=True)` and `client.replace_playlist(path, decode=False, play=False,
 seq=None, wait=True)`. Relative manifest paths become absolute in the client;
-relative media paths resolve against the manifest's directory. Each manifest
-entry supplies `frames` and optional `start_frame`. Omit `--decode` for already
+relative media paths resolve against the manifest's directory. Whole-file rows
+contain only `path`, and each file is prepared completely through EOF. Omit `--decode` for already
 canonical WAV inputs. `--after ENTRY` inserts a complete appended selection;
 `--play` applies only to replacement and waits for actual new receiver START.
-Replacement without `--play` leaves the first excerpt selected and paused.
+Replacement without `--play` leaves the first program selected and paused.
+Whole-file playlists are a runtime operation: startup `--playlist` retains its
+finite excerpt contract. An `--empty` owner can immediately accept the whole-file
+replacement above.
 
 Every input must finish preparation before any new entry is published. A later
 file's error leaves the old queue intact. Append preserves current audio and
@@ -403,8 +416,15 @@ a replacement still preparing under the same rules as `replace-program`.
 
 The terminal receipt carries `imported_tracks`, `imported_entries`,
 `imported_programs`, `source_programs`, `imported_sources`, `imported_frames`,
-and the exact manifest's `playlist_sha256`. Each excerpt remains an independent
-program for navigation and retained-source reuse. Check the receipt's terminal
+and the exact manifest's `playlist_sha256`. Every whole-file row remains one
+logical program even when preparation divides it across several receiver runs.
+`imported_programs` and `source_programs` identify those original files;
+`imported_tracks` and `imported_entries` include all their segments. Program
+navigation, whole-song seeking, halt, retained-source reuse and checkpoint/restore
+preserve that grouping. Finite excerpts each remain an independent program.
+The entire selection must fit the remaining 32 segments of retained-source
+capacity and queue capacity, so a large selection can be refused before it is
+published. Check the receipt's terminal
 state and outcome before claiming a replacement is playing. A client timeout
 after possible submission requires reconciliation of its original instance and
 sequence. See [playlist admission](PLAYBACK_SESSION.md#import-or-replace-a-complete-playlist-while-audio-continues)

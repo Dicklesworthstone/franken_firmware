@@ -190,14 +190,16 @@ class SourceImportWorker:
             valid = (source == self._source_bytes and _integer(max_tracks, 1, session_sources.MAX_TRACKS)
                      and segments <= max_tracks and (tail == 0 or tail >= 48 and (tail - 44) % 4 == 0))
         elif command["command"] in {"import_playlist", "replace_playlist"}:
-            # The manifest is private to the child, but every retained attempt
-            # precharges one complete nonempty playlist. A failed/cancelled job
-            # must still describe a feasible bounded full-batch reservation.
+            # Excerpts precharge the complete output. Whole-file manifests
+            # precharge every source and then charge each completed segment
+            # before writing it: failure may precede the first canonical WAV.
+            # One input may produce many segments, or a padded raw WAV may use
+            # the entire 64 MiB source pool while producing only one segment.
             source_cost, cost = source - self._source_bytes, canonical - self._canonical_bytes
             valid = (_integer(max_tracks, 1, session_sources.MAX_TRACKS) and cost % 4 == 0
-                     and any(count <= source_cost <= count * playlist.MAX_SOURCE_BYTES
-                             and count * 48 <= cost <= count * (44 + MAX_FRAMES * 4)
-                             for count in range(1, max_tracks + 1)))
+                     and 1 <= source_cost <= MAX_SOURCE_BYTES
+                     and (cost == 0 or any(count * 48 <= cost <= count * (44 + MAX_FRAMES * 4)
+                                           for count in range(1, max_tracks + 1))))
         elif command["command"] == "import_rtp":
             cost = canonical - self._canonical_bytes
             frames, tail = divmod(cost - 44, 4)
@@ -321,6 +323,9 @@ class SourceImportWorker:
                 playlist_batch = command["command"] in {"import_playlist", "replace_playlist"}
                 value = record["prepared_playlist" if playlist_batch else "prepared_program"]
                 fields = {"tracks_b64"} | ({"manifest_sha256"} if playlist_batch else set())
+                grouped = playlist_batch and type(value) is dict and "program_segments_b64" in value
+                if grouped:
+                    fields.add("program_segments_b64")
                 if (attempt != self._attempts + 1 or type(value) is not dict
                         or set(value) != fields or type(value["tracks_b64"]) is not str
                         or playlist_batch and (type(value["manifest_sha256"]) is not str
@@ -336,19 +341,40 @@ class SourceImportWorker:
                         or base64.b64encode(data).decode("ascii") != value["tracks_b64"]):
                     raise SourceImportError("source_import_protocol_failed")
                 count = len(data) // PROGRAM_SEGMENT.size
+                program_segments = None
+                ends = {count - 1}
+                if grouped:
+                    encoded = value["program_segments_b64"]
+                    if type(encoded) is not str or len(encoded) > 4 * ((max_tracks + 2) // 3):
+                        raise SourceImportError("source_import_protocol_failed")
+                    try:
+                        groups = base64.b64decode(encoded, validate=True)
+                    except (ValueError, TypeError):
+                        raise SourceImportError("source_import_protocol_failed") from None
+                    if (not 1 <= len(groups) <= max_tracks or any(not 1 <= size <= max_tracks for size in groups)
+                            or sum(groups) != count or base64.b64encode(groups).decode("ascii") != encoded):
+                        raise SourceImportError("source_import_protocol_failed")
+                    program_segments = tuple(groups)
+                    ends, offset = set(), 0
+                    for size in program_segments:
+                        offset += size
+                        ends.add(offset - 1)
                 tracks, charged = [], 0
                 for index in range(count):
                     frames, wav_hash, pcm_hash = PROGRAM_SEGMENT.unpack_from(data, index * PROGRAM_SEGMENT.size)
-                    if (not 1 <= frames <= (MAX_FRAMES if playlist_batch else SEGMENT_FRAMES)
-                            or not playlist_batch and index < count - 1 and frames != SEGMENT_FRAMES):
+                    whole = not playlist_batch or grouped
+                    if (not 1 <= frames <= (SEGMENT_FRAMES if whole else MAX_FRAMES)
+                            or whole and index not in ends and frames != SEGMENT_FRAMES):
                         raise SourceImportError("source_import_protocol_failed")
                     charged += 44 + frames * 4
                     path = self._directory / "imports" / f"attempt-{attempt:04}" / f"source-{index:03}.wav"
                     tracks.append(PreparedImport(path, 0, frames, wav_hash.hex(), pcm_hash.hex()))
+                source_count = len(program_segments) if grouped else count
+                source_limit = MAX_SOURCE_BYTES if grouped and not command["decode"] else playlist.MAX_SOURCE_BYTES
                 if (canonical - self._canonical_bytes != charged
-                        or playlist_batch and not count <= source - self._source_bytes <= count * playlist.MAX_SOURCE_BYTES):
+                        or playlist_batch and not source_count <= source - self._source_bytes <= source_count * source_limit):
                     raise SourceImportError("source_import_protocol_failed")
-                prepared = (PreparedPlaylist(tuple(tracks), value["manifest_sha256"]) if playlist_batch
+                prepared = (PreparedPlaylist(tuple(tracks), value["manifest_sha256"], program_segments) if playlist_batch
                             else PreparedProgram(tuple(tracks)))
                 self._result = ImportResult(command["seq"], prepared=prepared)
             elif set(record) == common | {"error", "cleanup_failed"}:
@@ -700,6 +726,8 @@ def _worker_main(config):
                         value = {"tracks_b64": base64.b64encode(packed).decode("ascii")}
                         if type(prepared) is PreparedPlaylist:
                             value["manifest_sha256"] = prepared.manifest_sha256
+                            if prepared.program_segments is not None:
+                                value["program_segments_b64"] = base64.b64encode(bytes(prepared.program_segments)).decode("ascii")
                         outcome["prepared_playlist" if type(prepared) is PreparedPlaylist else "prepared_program"] = value
                     else:
                         outcome["prepared"] = {"path": str(prepared.path.relative_to(importer._directory)),
