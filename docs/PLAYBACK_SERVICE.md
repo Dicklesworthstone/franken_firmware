@@ -570,9 +570,39 @@ result reconciliation preserve the existing single-command semantics.
 Moving, enqueuing or removing another program keeps the active receiver running.
 Removing the current occurrence confirms the old group stop before selecting
 the next program's first segment, or the preceding program's first segment
-when removing the tail. It retains paused or playing intent. The queue cannot
-be emptied. See [complete-program editing](PLAYBACK_SESSION.md#edit-complete-programs)
+when removing the tail. It retains paused or playing intent. Removing the final
+occurrence leaves the owner paused with an empty queue. See [complete-program editing](PLAYBACK_SESSION.md#edit-complete-programs)
 for capacity, source retention and split-occurrence behavior.
+
+
+### Select retained songs together
+
+Read `sources` to obtain the retained original program IDs, then select an
+ordered playlist in one command:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock sources
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  replace-programs 31 1 31 --play --queue-revision 8
+```
+
+Use IDs and the queue revision from your own owner. Repeated IDs deliberately
+create repeated song occurrences. The Python method is
+`client.replace_programs(source_programs, play=False, queue_revision=None,
+seq=None, wait=True)`. It uses retained canonical media and needs no free source
+slots, original paths, decoder work or additional storage reservations.
+
+The complete selection must fit the queue after each song expands to its
+original segments. It is validated before STOP, then published atomically
+after old receivers stop. Without `--play`, the new selection remains paused;
+with `--play`, normal completion waits for actual START. Completion reports
+`programs_replaced`, the requested `source_programs`, new `enqueued_programs`
+and all `enqueued_entries`. Check the terminal outcome, especially if a pause
+or halt interrupts a pending START. The usual writer lease, instance fence,
+`--no-wait`, exact `--seq` retry and unknown-outcome reconciliation apply.
+
+See [retained playlist selection](PLAYBACK_SESSION.md#select-a-playlist-from-retained-songs)
+for queue transactions, concurrent imports and checkpoint behavior.
 
 
 ## The control protocol

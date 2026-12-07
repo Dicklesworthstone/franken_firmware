@@ -245,6 +245,39 @@ source group remains independent. These operations retain admitted source
 snapshots and their byte reservations. Removal releases queue-entry capacity;
 the 32-source inventory and retained-byte limits still apply.
 
+### Select a playlist from retained songs
+
+Use `replace_programs` to choose an ordered selection from `sources`, including
+repeated songs, without importing their original paths again:
+
+```json
+{"seq":13,"command":"replace_programs","source_programs":[31,1,31],"queue_revision":8,"play":true}
+```
+
+Each ID names a complete retained original program, including segments that
+were previously removed from the queue. The nonempty selection may contain up
+to 32 IDs; its expanded segments must fit the 32-entry queue. All IDs, capacity
+and optional `queue_revision` are checked before current audio is disturbed.
+Selection works even with all 32 retained source slots occupied and after
+the original media and manifest have become unavailable.
+
+When audio is active, every old receiver must confirm STOP before the owner
+publishes the complete replacement in one queue revision with fresh entry IDs.
+Default completion leaves its first program selected at frame zero and paused.
+`play: true` completes normally only after the new START is observed; a later
+pause or halt can instead produce an interrupted outcome. An unconfirmed STOP
+leaves the old queue intact and prevents a successor. Pending append publication
+waits for this queue transaction; an older background replacement is superseded.
+
+Completion reports `effect: "programs_replaced"`, `stop_confirmed: true`, the
+requested `source_programs`, `enqueued_programs` for the new occurrence heads,
+and `enqueued_entries` for all their segments. Retained retries replay this
+receipt without selecting an older queue again. Source IDs, files, original
+groupings and storage charges are unchanged, as are room, mix and repeat
+settings. Orderly checkpoint/restore retains the selected order and repeated
+occurrences. See the attached client's
+[`replace-programs`](PLAYBACK_SERVICE.md#select-retained-songs-together) command.
+
 
 ## Command behavior
 
@@ -254,6 +287,7 @@ the 32-source inventory and retained-byte limits still apply.
 | `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
 | `halt` | Confirm receiver STOP and rewind the current logical program to its first frame, keeping the owner paused and available. |
 | `set_repeat` with `mode` | Set natural-completion behavior to `off`, `program`, or `queue` without interrupting the current attempt. |
+| `replace_programs` with `source_programs` and optional `queue_revision`, `play` | Select complete retained songs in one STOP-fenced queue replacement, allocating no source slots. Default paused; `play: true` waits for the new START. |
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
 | `seek_queue` with `frame` and optional `queue_revision` | Seek in the complete current queue at 48,000 frames per second. Repeated entries count separately. A revision mismatch rejects a stale view. Active output must confirm STOP before a successor starts. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |

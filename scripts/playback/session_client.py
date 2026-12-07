@@ -680,6 +680,25 @@ class SessionClient:
                                      after_program=after_program, queue_revision=queue_revision,
                                      seq=seq, wait=wait)
 
+    def _check_program_selection(self, source_programs, *, play=False, queue_revision=None):
+        if (type(source_programs) is not list or not 1 <= len(source_programs) <= 32
+                or any(type(source) is not int or not 1 <= source <= 32 for source in source_programs)
+                or type(play) is not bool
+                or queue_revision is not None and not _integer(queue_revision, zero=True)):
+            raise ClientError("invalid_program_selection", session=self.session)
+
+    def replace_programs(self, source_programs, *, play=False, queue_revision=None, seq=None, wait=True):
+        """Atomically select complete retained songs without importing media.
+
+        Repeated IDs create repeated occurrences. Default completion selects the
+        first song paused after old STOP; play=True waits for its actual START.
+        """
+        self._check_program_selection(source_programs, play=play, queue_revision=queue_revision)
+        payload = {"command": "replace_programs", "source_programs": list(source_programs), "play": play}
+        if queue_revision is not None:
+            payload["queue_revision"] = queue_revision
+        return self.command(payload, seq=seq, wait=wait)
+
     def move_program(self, program, *, before_program=None, queue_revision=None, seq=None, wait=True):
         """Move a contiguous program occurrence in one owner transaction."""
         return self._program_control("move_program", program=program, before_program=before_program,
@@ -925,6 +944,10 @@ class SessionClient:
             raise ClientError("invalid_command", session=self.session)
         if payload["command"] == "set_repeat":
             self._check_repeat(payload.get("mode"))
+        if payload["command"] == "replace_programs":
+            self._check_program_selection(payload.get("source_programs"),
+                                          play=payload.get("play", False),
+                                          queue_revision=payload.get("queue_revision"))
         try:
             encoded = _encode(payload)
             payload = _decode(encoded)
@@ -1051,6 +1074,12 @@ def main(argv=None):
             selection.add_argument("--after", type=int, help="insert the complete selection after this stable queue entry")
         selection.add_argument("--seq", type=int, help="retry the exact request in the expected session")
         selection.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
+    retained = commands.add_parser("replace-programs", help="replace the queue with complete retained source programs")
+    retained.add_argument("source_programs", nargs="+", type=int, help="ordered source program IDs from sources; repeats allowed")
+    retained.add_argument("--play", action="store_true", help="wait for the new START after confirmed old STOP")
+    retained.add_argument("--queue-revision", type=int, help="require this observed queue revision")
+    retained.add_argument("--seq", type=int, help="retry the exact selection in the expected session")
+    retained.add_argument("--no-wait", action="store_true", help="return command admission only")
     for name in ("next-program", "previous-program", "select-program", "seek-program",
                  "enqueue-program", "move-program", "remove-program"):
         navigation = commands.add_parser(name, help="control complete programs in the existing queue")
@@ -1095,6 +1124,12 @@ def main(argv=None):
             client._check_import_cancel(payload.get("import_seq"))
         if isinstance(payload, dict) and payload.get("command") == "set_repeat":
             client._check_repeat(payload.get("mode"))
+        if args.operation == "replace-programs":
+            client._check_program_selection(args.source_programs, play=args.play,
+                                            queue_revision=args.queue_revision)
+        elif isinstance(payload, dict) and payload.get("command") == "replace_programs":
+            client._check_program_selection(payload.get("source_programs"), play=payload.get("play", False),
+                                            queue_revision=payload.get("queue_revision"))
         with client:
             if args.operation == "status":
                 output = {"schema": SCHEMA, "event": "state", "session": client.session,
@@ -1141,6 +1176,12 @@ def main(argv=None):
             elif args.operation == "import-program":
                 output = client.import_program(args.path, decode=args.decode, after=args.after,
                                                seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "replace-programs":
+                output = client.replace_programs(args.source_programs, play=args.play,
+                                                 queue_revision=args.queue_revision, seq=args.seq,
+                                                 wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation == "replace-program":

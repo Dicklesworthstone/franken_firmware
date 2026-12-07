@@ -57,7 +57,7 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 EOF = object()
 QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select", "clear_queue"})
 PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
-PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program"})
+PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program", "replace_programs"})
 PLAYLIST_IMPORTS = frozenset({"import_playlist", "replace_playlist"})
 BATCH_IMPORTS = frozenset({"import_program", "replace_program"}) | PLAYLIST_IMPORTS
 REPLACEMENTS = frozenset({"replace_program", "replace_playlist"})
@@ -82,6 +82,7 @@ COMMAND_FIELDS = {
     "enqueue_program": {"source_program", "after_program", "queue_revision"},
     "move_program": {"program", "before_program", "queue_revision"},
     "remove_program": {"program", "queue_revision"},
+    "replace_programs": {"source_programs", "queue_revision", "play"},
     "import_rtp": {"path", "rate", "payload_type", "after"},
     "cancel_import": {"import_seq"},
     "clear_queue": set(),
@@ -543,6 +544,17 @@ class Session:
         if "queue_revision" in command:
             self.check_queue_revision(command["queue_revision"])
         kind = command["command"]
+        if kind == "replace_programs":
+            sources = command.get("source_programs")
+            if (type(sources) is not list or not 1 <= len(sources) <= MAX_TRACKS
+                    or type(command.get("play", False)) is not bool):
+                raise ProgramError("invalid_program_selection")
+            tracks = []
+            for source in sources:
+                tracks.extend(self.programs.source_tracks(source))
+                if len(tracks) > MAX_ENTRIES:
+                    raise QueueError("queue_full")
+            return {"command": "replace", "tracks": tuple(tracks)}
         if kind == "enqueue_program":
             edit = {"command": "enqueue",
                     "tracks": self.programs.source_tracks(command.get("source_program"))}
@@ -572,7 +584,17 @@ class Session:
     def queue_edit_details(self, command, plan):
         details = plan.details
         kind = command["command"]
-        if kind == "enqueue_program":
+        if kind == "replace_programs":
+            heads, offset = [], 0
+            for source in command["source_programs"]:
+                heads.append(plan.imported_entries[offset])
+                offset += len(self.programs.source_tracks(source))
+            details.pop("affected_entries")
+            details.pop("imported_entries")
+            details.update(effect="programs_replaced", stop_confirmed=True,
+                           source_programs=list(command["source_programs"]),
+                           enqueued_programs=heads, enqueued_entries=list(plan.imported_entries))
+        elif kind == "enqueue_program":
             details.update(effect="program_enqueued", source_program=command["source_program"],
                            enqueued_program=details["imported_entries"][0])
         elif kind in {"move_program", "remove_program"}:
@@ -702,7 +724,8 @@ class Session:
                   "imported_tracks", "imported_entries", "imported_sources", "import_seq", "cancel_seq"}
         fields.update({"program", "program_frame", "program_frames", "target_program_frame",
                        "imported_program", "source_program", "affected_program", "enqueued_program",
-                       "affected_entries", "imported_programs", "source_programs", "playlist_sha256"})
+                       "affected_entries", "imported_programs", "source_programs", "playlist_sha256",
+                       "enqueued_programs", "enqueued_entries"})
         result = {"command": saved["command"],
                   **{key: value for key, value in saved["response"].items() if key in fields}}
         if "rtp" in saved["response"]:
@@ -1389,6 +1412,17 @@ class Session:
                 details.update(target_frame=self.frame, target_queue_frame=command["frame"])
             elif kind == "seek_program":
                 details.update(target_frame=self.frame, target_program_frame=command["frame"])
+            elif kind == "replace_programs":
+                # Existing sources need no producer. The ordinary pending-queue
+                # fence keeps append publication out until old STOP is proven.
+                # Playback is explicit, independently of the previous state.
+                self.state, self.want_play = "paused", False
+                if command.get("play", False):
+                    self.want_play, self.start_command = True, command
+                    self.start_details = details
+                else:
+                    self.complete(command, **details)
+                return
         if not self.queue.entries:
             # A final removal/clear is committed only after the current STOP
             # fence. Retain the owner and its sources, without a successor.

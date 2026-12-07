@@ -337,14 +337,15 @@ class PlaybackQueue:
 
         The session resolves logical program identity before calling this
         method. Move/remove require the exact contiguous entry IDs, in queue
-        order. Enqueue takes admitted source ordinals and assigns fresh entry
-        IDs to the whole batch. All three operations consume at most one
+        order. Enqueue and replace take admitted source ordinals and assign
+        fresh entry IDs to the whole batch. Each operation consumes at most one
         revision; they never admit or retire a source.
         """
         if type(command) is not dict or type(command.get("command")) is not str:
             raise QueueError("invalid_queue_command")
         kind = command["command"]
         fields = {"enqueue": ({"command", "tracks"}, {"seq", "after"}),
+                  "replace": ({"command", "tracks"}, {"seq"}),
                   "move": ({"command", "entries"}, {"seq", "before"}),
                   "remove": ({"command", "entries"}, {"seq", "target"})}
         if kind not in fields:
@@ -357,22 +358,22 @@ class PlaybackQueue:
 
         current, next_id = self._current_id, self._next_id
         imported = ()
-        if kind == "enqueue":
+        if kind in {"enqueue", "replace"}:
             tracks = command["tracks"]
             if (type(tracks) is not tuple or not 1 <= len(tracks) <= MAX_ENTRIES
                     or any(type(track) is not int or not 0 <= track < self._track_count
                            for track in tracks)):
                 raise QueueError("invalid_queue_track")
             index = self._find(command["after"]) + 1 if "after" in command else len(self._entries)
-            if len(self._entries) + len(tracks) > MAX_ENTRIES:
+            if (0 if kind == "replace" else len(self._entries)) + len(tracks) > MAX_ENTRIES:
                 raise QueueError("queue_full")
             if next_id + len(tracks) - 1 > MAX_ENTRY_ID:
                 raise QueueError("queue_entry_id_limit")
             imported = affected = tuple(range(next_id, next_id + len(tracks)))
             added = tuple(QueueEntry(entry, track) for entry, track in zip(affected, tracks))
-            after = self._entries[:index] + added + self._entries[index:]
+            after = added if kind == "replace" else self._entries[:index] + added + self._entries[index:]
             next_id += len(tracks)
-            if current is None:
+            if current is None or kind == "replace":
                 current = affected[0]
         else:
             affected = command["entries"]
