@@ -33,8 +33,8 @@ from ffw_manifest import (
 )
 
 from ffw_rollout import (
-    MAX_MEMBERS, RolloutError, migration_order, recovery_order, upgrade_order,
-    validate_recovery_policy, validate_routes,
+    MAX_MEMBERS, RolloutError, migration_order, recovery_migration_order,
+    recovery_order, upgrade_order, validate_recovery_policy, validate_routes,
 )
 from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
@@ -625,6 +625,42 @@ def plan_recovery(
     }
 
 
+def plan_recovery_migration(
+    routes: list[list[str]], trust_store: str, *,
+    allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """Verify and schedule complete recovery routes, with explicit step policies."""
+    validate_routes(routes)
+    backups = {} if settings_backups is None else settings_backups
+    validate_recovery_policy(len(routes), allow_downgrade, backups)
+    digest, verified = _verified_routes(routes, trust_store)
+    order, restores = recovery_migration_order(
+        verified, allow_downgrade=allow_downgrade, settings_backups=backups,
+    )
+    positions = [0] * len(routes)
+    steps = []
+    for member in order:
+        position = positions[member - 1]
+        current, target = verified[member - 1][position:position + 2]
+        steps.append({
+            "member": member, "route_step": position + 1,
+            "current_manifest_sha256": current["manifest_sha256"],
+            "target_manifest_sha256": target["manifest_sha256"],
+            "downgrade": target["version"] < current["version"],
+            "settings_restore_schema": restores.get((member, position + 1)),
+        })
+        positions[member - 1] += 1
+    return {
+        "schema": "ffw.u02.recovery-migration.v1", "status": "planned",
+        "trust_store_sha256": digest, "recovery_order": order, "steps": steps,
+        "members": [
+            {"member": member, "route_manifest_sha256": [r["manifest_sha256"] for r in route]}
+            for member, route in enumerate(verified, 1)
+        ],
+        "device_admission": "not_evaluated",
+    }
+
+
 def read_passphrase_fd(fd: int, timeout: float = 5.0) -> bytes:
     """Read a bounded passphrase from a regular file or EOF-terminated pipe.
 
@@ -736,9 +772,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     recovery = commands.add_parser("plan-recovery", allow_abbrev=False)
     recovery.add_argument("--trust-store", required=True)
-    recovery.add_argument(
-        "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "TARGET"),
+    recovery_input = recovery.add_mutually_exclusive_group(required=True)
+    recovery_input.add_argument(
+        "--member", action="append", nargs=2, metavar=("CURRENT", "TARGET"),
         help="Package pair in member order. Repeat the current path to hold a member.",
+    )
+    recovery_input.add_argument(
+        "--route", action="append", nargs="+", metavar="PACKAGE",
+        help="One member's current package followed by up to four recovery releases; one package holds it.",
     )
     recovery.add_argument(
         "--allow-downgrade", action="store_true",
@@ -784,8 +825,10 @@ def main(argv: list[str] | None = None) -> int:
                 if member in backups:
                     raise RolloutError("duplicate_settings_backup")
                 backups[member] = schema
-            result = plan_recovery(
-                args.member, args.trust_store,
+            planner = plan_recovery_migration if args.route is not None else plan_recovery
+            members = args.route if args.route is not None else args.member
+            result = planner(
+                members, args.trust_store,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
             )
             print(_json_bytes(result).decode("ascii"), end="")

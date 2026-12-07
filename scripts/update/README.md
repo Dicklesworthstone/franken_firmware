@@ -497,6 +497,68 @@ restores no files and installs no package. The result retains
 records, settings custody, staging capacity and trial-boot policy are still
 enforced by the device's update engine and the U03 handoff.
 
+### Recover through signed compatibility releases
+
+Use `--route` instead of `--member` when recovery needs intermediate releases.
+Each route starts with that member's present package, followed by the complete
+ordered sequence of releases it must take. Supply a one-package route for a
+held member. Every member participates in the compatibility checks throughout.
+
+For example, a group whose present releases emit and read only wire schema 2
+cannot return directly to releases that emit and read only schema 1. Each
+member can instead take two signed compatibility releases: one that still
+emits 2 but reads both schemas, followed by one that emits 1 and reads both.
+The last step installs the schema-1-only recovery release:
+
+```bash
+scripts/update/ffw-package plan-recovery --trust-store .local-real/release-trust.json \
+  --route build/ppc-current build/ppc-read-both build/ppc-emit-old build/ppc-recovery \
+  --route build/mips-current build/mips-read-both build/mips-emit-old build/mips-recovery \
+  --allow-downgrade
+```
+
+For those wire declarations, `recovery_order: [1, 2, 1, 2, 1, 2]` advances
+each member through all three transitions while keeping the whole group
+bidirectionally compatible. The planner can reconsider a legal first move if
+it would strand a later transition. It also verifies the final fleet state;
+finding an immediately compatible bridge does not establish a complete route.
+
+Every supplied release undergoes full signature and payload verification under
+one external trust snapshot. Each transition preserves board identity and
+calibration and applies the existing recovery policy against its immediate
+predecessor. `--allow-downgrade` is required for any decreasing release version,
+even if the final version is newer than the starting version. Security versions
+may only stay equal or rise at every step: a bridge that raises a floor prevents
+a subsequent return to a lower-security package. Corrective forward releases
+can be mixed with explicitly permitted downgrades.
+
+Settings checks use the schema written by the preceding release. The existing
+`--settings-backup MEMBER SCHEMA` option declares one preserved schema per
+member, now using the one-based `--route` position. The planner prefers the
+predecessor's stored settings and records a restore only when necessary. If a
+route needs that backup more than once, each restoration appears at its exact
+step. A route needing a different backup schema is refused. The recovery owner
+must independently validate backup bytes and revocation history before every
+restore; this command does not create, migrate or restore settings.
+
+Route input produces `ffw.u02.recovery-migration.v1`. `members` binds each
+member to `route_manifest_sha256` in supplied order. Each occurrence in
+`recovery_order` advances that member by one release. The matching ordered
+`steps` array contains its one-based `member` and `route_step`, the predecessor
+and target manifest digests, a `downgrade` boolean and
+`settings_restore_schema` (a required schema, or `null` when no restore is
+needed). This identifies permissions and restore requirements for individual
+transitions even when one member changes several times. Pair input continues
+to produce `ffw.u02.recovery.v1`; `--route` and `--member` cannot be mixed.
+
+The bounds are 32 members, four transitions per member and 16,384 searched
+nonterminal states shared across all interacting subsets. All supplied
+intermediates are mandatory and adjacent releases must differ. A
+`no_serial_recovery_order` refusal means no valid order exists for those routes;
+`recovery_search_limit` leaves feasibility undetermined. Both emit no partial
+plan. The installed-state assumptions, independent backup checks and device
+admission boundary described above continue to apply to every step.
+
 ## Handoff, failures and bounds
 
 Feed `manifest.ffwm` to the real engine's `begin_stage`, then stream

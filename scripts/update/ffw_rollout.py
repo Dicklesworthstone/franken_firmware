@@ -1,4 +1,4 @@
-"""Serial upgrade and recovery orders for authenticated U02 package pairs."""
+"""Serial upgrade and recovery orders for authenticated U02 package routes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 from ffw_errors import PackageError
 
 MAX_MEMBERS = 32
-MAX_ROUTE_IMAGES = 5  # installed release plus up to four signed upgrades
+MAX_ROUTE_IMAGES = 5  # installed release plus up to four signed transitions
 MAX_MIGRATION_STATES = 16_384
 
 
@@ -120,21 +120,35 @@ def migration_order(routes: list[list[dict[str, Any]]]) -> list[int]:
                 raise RolloutError("route_group_feature_missing", member)
             _check_upgrade(member, current, target)
 
+    return _route_order(
+        routes, target_name="candidate", no_order_code="no_serial_migration_order",
+        limit_code="migration_search_limit",
+    )
+
+
+def _route_order(
+    routes: list[list[dict[str, Any]]], *, target_name: str,
+    no_order_code: str, limit_code: str,
+) -> list[int]:
+    """Schedule complete, already admitted routes without changing their policy."""
+    endpoints = [(route[0], route[-1]) for route in routes]
     if all(len(route) <= 2 for route in routes):
         return _serial_order(
-            endpoints, target_name="candidate", cycle_code="no_serial_migration_order",
+            endpoints, target_name=target_name, cycle_code=no_order_code,
         )
     for (a, (old_a, new_a)), (b, (old_b, new_b)) in combinations(enumerate(endpoints, 1), 2):
         if not wire_compatible(old_a, old_b):
             raise RolloutError("current_group_wire_incompatible", a, b)
         if not wire_compatible(new_a, new_b):
-            raise RolloutError("candidate_group_wire_incompatible", a, b)
+            raise RolloutError(f"{target_name}_group_wire_incompatible", a, b)
 
     budget = MAX_MIGRATION_STATES
     order = []
     for members in _coupled_members(routes):
         local_routes = [routes[i] for i in members]
-        moves, examined = _interleave(local_routes, budget)
+        moves, examined = _interleave(
+            local_routes, budget, no_order_code=no_order_code, limit_code=limit_code,
+        )
         order.extend(members[i] + 1 for i in moves)
         budget -= examined
     return order
@@ -164,6 +178,8 @@ def _coupled_members(routes: list[list[dict[str, Any]]]) -> Iterator[list[int]]:
 
 def _interleave(
     routes: list[list[dict[str, Any]]], budget: int,
+    *, no_order_code: str = "no_serial_migration_order",
+    limit_code: str = "migration_search_limit",
 ) -> tuple[list[int], int]:
     """Return zero-based moves in one component and its search cost."""
     # Each move advances one member and changes only its pairwise compatibility.
@@ -178,7 +194,7 @@ def _interleave(
         if positions in visited:
             return False
         if len(visited) == budget:
-            raise RolloutError("migration_search_limit")
+            raise RolloutError(limit_code)
         visited.add(positions)
         for index, position in enumerate(positions):
             if position == goal[index]:
@@ -197,7 +213,7 @@ def _interleave(
         return False
 
     if not search((0,) * len(routes)):
-        raise RolloutError("no_serial_migration_order")
+        raise RolloutError(no_order_code)
     return order, len(visited)
 
 
@@ -237,19 +253,63 @@ def recovery_order(
     for member, (current, target) in enumerate(pairs, 1):
         if current["manifest_sha256"] == target["manifest_sha256"]:
             continue
-        _check_identity(member, current, target)
-        if target["version"] == current["version"]:
-            raise RolloutError("version_reused", member)
-        if target["version"] < current["version"] and not allow_downgrade:
-            raise RolloutError("downgrade_not_permitted", member)
-        if target["security_version"] < current["security_version"]:
-            raise RolloutError("below_security_floor", member)
-        low, high = target["settings_read_min"], target["settings_schema"]
-        if not low <= current["settings_schema"] <= high:
-            backup = backups.get(member)
-            if backup is None or not low <= backup <= high:
-                raise RolloutError("settings_incompatible", member)
+        backup = _check_recovery_step(member, current, target, allow_downgrade, backups.get(member))
+        if backup is not None:
             restores[member] = backup
     return _serial_order(
         pairs, target_name="target", cycle_code="no_serial_recovery_order",
+    ), restores
+
+
+def _check_recovery_step(
+    member: int, current: dict[str, Any], target: dict[str, Any],
+    allow_downgrade: bool, backup: int | None,
+) -> int | None:
+    """Admit one actual change and return only its necessary settings restore."""
+    _check_identity(member, current, target)
+    if target["version"] == current["version"]:
+        raise RolloutError("version_reused", member)
+    if target["version"] < current["version"] and not allow_downgrade:
+        raise RolloutError("downgrade_not_permitted", member)
+    if target["security_version"] < current["security_version"]:
+        raise RolloutError("below_security_floor", member)
+    low, high = target["settings_read_min"], target["settings_schema"]
+    if low <= current["settings_schema"] <= high:
+        return None
+    if backup is None or not low <= backup <= high:
+        raise RolloutError("settings_incompatible", member)
+    return backup
+
+
+def recovery_migration_order(
+    routes: list[list[dict[str, Any]]], *,
+    allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+) -> tuple[list[int], dict[tuple[int, int], int]]:
+    """Interleave explicit recovery routes, admitting every intermediate release.
+
+    Each occurrence of a member in the returned order advances its route by
+    one release. Restore keys are (1-based member, 1-based transition within
+    that route). A single-package route holds a member; adjacent releases must
+    differ. Every transition uses the settings written by its predecessor,
+    never the initial schema, and may not lower that predecessor's security
+    version. Thus a bridge cannot waive a raised security floor. A declared
+    backup can be reused only at steps that explicitly appear in the result;
+    its bytes, current validity and safe restoration remain external to this
+    package preflight.
+    """
+    validate_routes(routes)
+    backups = {} if settings_backups is None else settings_backups
+    validate_recovery_policy(len(routes), allow_downgrade, backups)
+    _check_group([(route[0], route[-1]) for route in routes], "target")
+    restores = {}
+    for member, route in enumerate(routes, 1):
+        for step, (current, target) in enumerate(zip(route, route[1:]), 1):
+            if len(routes) > 1 and "synchronized_groups" not in target["features"]:
+                raise RolloutError("route_group_feature_missing", member)
+            backup = _check_recovery_step(member, current, target, allow_downgrade, backups.get(member))
+            if backup is not None:
+                restores[(member, step)] = backup
+    return _route_order(
+        routes, target_name="target", no_order_code="no_serial_recovery_order",
+        limit_code="recovery_search_limit",
     ), restores
