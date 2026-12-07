@@ -1,4 +1,4 @@
-"""Offline settings custody for the existing standard U01 file journal.
+"""Offline settings custody for the existing named U01 file-journal profiles.
 
 Only clean, quiescent FFWJFILE images are read. Export retains namespace one;
 restore creates a separate native-format file and preserves the current other
@@ -31,11 +31,42 @@ MAX_GENERATION = 200_000
 MAX_SEQUENCE = (1 << 32) - 1
 MAX_SNAPSHOT_BYTES = 6154
 MAX_TRANSACTION_BYTES = 1024
-# The committed Limits::standard profile, not caller-selected geometry.
+# Settings have the same limits in both committed native profiles. Backups
+# carry settings only and remain independent of the current journal geometry.
 _LIMITS = {1: (16, 32, 16), 2: (32, 128, 16), 3: (32, 256, 4),
            4: (32, 256, 4), 5: (16, 8, 8)}
+JOURNAL_PROFILES = ("standard", "fleet")
+
+
+@dataclass(frozen=True, slots=True)
+class _JournalProfile:
+    segment_bytes: int
+    snapshot_bytes: int
+    limits: tuple[tuple[int, int, int], ...]
+
+    @property
+    def journal_bytes(self):
+        return FILE_HEADER_BYTES + 2 * self.segment_bytes
+
+
+# Exact Limits::standard and Limits::fleet_control_development. The latter
+# is an explicit native host-development profile, never a device admission or
+# an implicit migration of existing media. No arbitrary limits are accepted.
+_PROFILES = {
+    "standard": _JournalProfile(8192, 6154, ((0, 0, 0), (16, 32, 16), (32, 128, 16),
+                                             (32, 256, 4), (32, 256, 4), (16, 8, 8))),
+    "fleet": _JournalProfile(16384, 9910, ((0, 0, 0), (16, 32, 16), (32, 128, 33),
+                                          (32, 256, 4), (32, 464, 4), (16, 8, 8))),
+}
+_MAX_JOURNAL_BYTES = max(profile.journal_bytes for profile in _PROFILES.values())
 _HEX = re.compile(r"[0-9a-f]*\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _profile(name) -> _JournalProfile:
+    if type(name) is not str or name not in _PROFILES:
+        raise PackageError("invalid_journal_profile")
+    return _PROFILES[name]
 
 
 def _digest(value) -> bool:
@@ -112,8 +143,9 @@ class SettingsBackup:
 
 
 class _Reader:
-    def __init__(self, raw):
+    def __init__(self, raw, profile):
         self.raw, self.position = raw, 0
+        self.limits = profile.limits
 
     def take(self, count):
         end = self.position + count
@@ -128,27 +160,27 @@ class _Reader:
 
     def key(self, namespace):
         size = self.number(1)
-        if not 1 <= size <= _LIMITS[namespace][0]:
+        if not 1 <= size <= self.limits[namespace][0]:
             raise PackageError("journal_requires_recovery")
         return self.take(size)
 
     def value(self, namespace):
         size = self.number(2)
-        if size > _LIMITS[namespace][1]:
+        if size > self.limits[namespace][1]:
             raise PackageError("journal_requires_recovery")
         return self.take(size)
 
 
-def _put(state, namespace, key, value):
+def _put(state, namespace, key, value, profile):
     target = state[namespace]
-    if key not in target and len(target) >= _LIMITS[namespace][2]:
+    if key not in target and len(target) >= profile.limits[namespace][2]:
         raise PackageError("journal_requires_recovery")
     target[key] = value
 
 
-def _payload(raw, state, *, snapshot):
+def _payload(raw, state, *, snapshot, profile):
     """Validate every namespace while replaying a bounded native frame."""
-    reader = _Reader(raw)
+    reader = _Reader(raw, profile)
     count = reader.number(2)
     if count > len(raw) - 2:
         raise PackageError("journal_requires_recovery")
@@ -164,7 +196,7 @@ def _payload(raw, state, *, snapshot):
             else:
                 key = reader.key(namespace)
                 if tag == 1:
-                    _put(trial, namespace, key, reader.value(namespace))
+                    _put(trial, namespace, key, reader.value(namespace), profile)
                 elif key in trial[namespace]:
                     del trial[namespace][key]
                 else:
@@ -174,7 +206,7 @@ def _payload(raw, state, *, snapshot):
             secret = reader.value(2)
             if version == 0 or key in trial[2] and version <= trial[2][key][0]:
                 raise PackageError("journal_requires_recovery")
-            _put(trial, 2, key, (version, secret))
+            _put(trial, 2, key, (version, secret), profile)
         elif tag == 5:
             key = reader.key(2)
             if key not in trial[2] or trial[2][key][1] is None:
@@ -186,12 +218,12 @@ def _payload(raw, state, *, snapshot):
             key, value = reader.key(5), reader.number(8)
             if key in trial[5] and value < trial[5][key]:
                 raise PackageError("journal_requires_recovery")
-            _put(trial, 5, key, value)
+            _put(trial, 5, key, value, profile)
         elif tag == 8 and snapshot:
             key, version = reader.key(2), reader.number(8)
             if version == 0 or key in trial[2]:
                 raise PackageError("journal_requires_recovery")
-            _put(trial, 2, key, (version, None))
+            _put(trial, 2, key, (version, None), profile)
         else:
             raise PackageError("journal_requires_recovery")
     if reader.position != len(raw):
@@ -240,41 +272,43 @@ def _segment_header(segment):
     return generation, sequence
 
 
-def _journal(raw: bytes) -> _Journal:
-    if type(raw) is not bytes or len(raw) != JOURNAL_BYTES:
+def _journal(raw: bytes, *, journal_profile="standard") -> _Journal:
+    profile = _profile(journal_profile)
+    segment_bytes = profile.segment_bytes
+    if type(raw) is not bytes or len(raw) != profile.journal_bytes:
         raise PackageError("journal_geometry_mismatch")
     head = raw[:FILE_HEADER_BYTES]
     if (head[:8] != b"FFWJFILE" or head[8] != 1 or head[9:12] != bytes(3)
             or head[24:28] != bytes(4) or zlib.crc32(head[:28]) != int.from_bytes(head[28:32], "big")):
         raise PackageError("unsupported_journal_format")
-    if (int.from_bytes(head[12:16], "big") != SEGMENT_BYTES
-            or int.from_bytes(head[16:24], "big") != 2 * SEGMENT_BYTES):
+    if (int.from_bytes(head[12:16], "big") != segment_bytes
+            or int.from_bytes(head[16:24], "big") != 2 * segment_bytes):
         raise PackageError("journal_geometry_mismatch")
     candidates = []
     for index in range(2):
-        start = FILE_HEADER_BYTES + index * SEGMENT_BYTES
-        segment = raw[start:start + SEGMENT_BYTES]
-        if segment == b"\xff" * SEGMENT_BYTES or segment[:2] == b"\x00\x00":
+        start = FILE_HEADER_BYTES + index * segment_bytes
+        segment = raw[start:start + segment_bytes]
+        if segment == b"\xff" * segment_bytes or segment[:2] == b"\x00\x00":
             # Native migration/dirty-tail repair can retire an older format or
             # a dirty payload. It is no longer authority and is never replayed.
             continue
         generation, sequence = _segment_header(segment)
         state, offset, frames = {namespace: {} for namespace in range(1, 6)}, 16, 0
-        while offset < SEGMENT_BYTES:
-            if segment[offset:] == b"\xff" * (SEGMENT_BYTES - offset):
+        while offset < segment_bytes:
+            if segment[offset:] == b"\xff" * (segment_bytes - offset):
                 break
-            if offset + 12 > SEGMENT_BYTES:
+            if offset + 12 > segment_bytes:
                 raise PackageError("journal_requires_recovery")
             magic, kind, size, current, checksum = struct.unpack_from(">BBHII", segment, offset)
             end = offset + 12 + size
-            cap = MAX_SNAPSHOT_BYTES if frames == 0 else MAX_TRANSACTION_BYTES
+            cap = profile.snapshot_bytes if frames == 0 else MAX_TRANSACTION_BYTES
             if (magic != 0xa5 or kind != (2 if frames == 0 else 1) or size > cap
-                    or end > SEGMENT_BYTES or current != sequence or sequence >= MAX_SEQUENCE):
+                    or end > segment_bytes or current != sequence or sequence >= MAX_SEQUENCE):
                 raise PackageError("journal_requires_recovery")
             payload = segment[offset + 12:end]
             if zlib.crc32(segment[offset:offset + 8] + payload) != checksum:
                 raise PackageError("journal_requires_recovery")
-            state = _payload(payload, state, snapshot=frames == 0)
+            state = _payload(payload, state, snapshot=frames == 0, profile=profile)
             offset, sequence, frames = end, sequence + 1, frames + 1
         if frames == 0:
             raise PackageError("journal_requires_recovery")
@@ -286,18 +320,21 @@ def _journal(raw: bytes) -> _Journal:
     return candidates[0]
 
 
-def snapshot_settings(journal_bytes: bytes, settings_schema: int) -> SettingsBackup:
+def snapshot_settings(journal_bytes: bytes, settings_schema: int, *,
+                      journal_profile="standard") -> SettingsBackup:
     _schema(settings_schema)
-    current = _journal(journal_bytes)
+    current = _journal(journal_bytes, journal_profile=journal_profile)
     return SettingsBackup(settings_schema, hashlib.sha256(journal_bytes).hexdigest(),
                           tuple(sorted(current.state[1].items())))
 
 
-def restore_journal(current_bytes: bytes, backup: SettingsBackup) -> bytes:
+def restore_journal(current_bytes: bytes, backup: SettingsBackup, *, journal_profile="standard") -> bytes:
+    profile = _profile(journal_profile)
+    segment_bytes = profile.segment_bytes
     if type(backup) is not SettingsBackup:
         raise PackageError("invalid_settings_backup")
     backup = SettingsBackup.from_bytes(backup.to_bytes())
-    current = _journal(current_bytes)
+    current = _journal(current_bytes, journal_profile=journal_profile)
     settings = dict(backup.settings)
     if current.state[1] == settings:
         return current_bytes
@@ -312,15 +349,15 @@ def restore_journal(current_bytes: bytes, backup: SettingsBackup) -> bytes:
     frame_head = struct.pack(">BBHI", 0xa5, 2, len(payload), current.next_sequence)
     frame = frame_head + struct.pack(">I", zlib.crc32(frame_head + payload)) + payload
     segment = head + frame
-    if len(payload) > MAX_SNAPSHOT_BYTES or len(segment) > SEGMENT_BYTES:
+    if len(payload) > profile.snapshot_bytes or len(segment) > segment_bytes:
         raise PackageError("settings_restore_integrity")
     result = bytearray(current_bytes)
-    target = FILE_HEADER_BYTES + (1 - current.active) * SEGMENT_BYTES
-    result[target:target + SEGMENT_BYTES] = segment + b"\xff" * (SEGMENT_BYTES - len(segment))
-    previous = FILE_HEADER_BYTES + current.active * SEGMENT_BYTES
+    target = FILE_HEADER_BYTES + (1 - current.active) * segment_bytes
+    result[target:target + segment_bytes] = segment + b"\xff" * (segment_bytes - len(segment))
+    previous = FILE_HEADER_BYTES + current.active * segment_bytes
     result[previous:previous + 2] = b"\x00\x00"
     encoded = bytes(result)
-    checked = _journal(encoded)
+    checked = _journal(encoded, journal_profile=journal_profile)
     if checked.state != state or any(checked.state[ns] != current.state[ns] for ns in range(2, 6)):
         raise PackageError("settings_restore_integrity")
     return encoded
@@ -332,9 +369,12 @@ def _pin(expected) -> None:
 
 
 @contextmanager
-def _locked_journal(path, expected):
+def _locked_journal(path, expected, *, journal_profile="standard"):
+    profile = _profile(journal_profile)
     _pin(expected)
-    with _regular(path, JOURNAL_BYTES, private=True) as (fd, info):
+    with _regular(path, _MAX_JOURNAL_BYTES, private=True) as (fd, info):
+        if info.st_size != profile.journal_bytes:
+            raise PackageError("journal_geometry_mismatch")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -343,7 +383,7 @@ def _locked_journal(path, expected):
         raw = _read_exact(fd, info.st_size)
         if hashlib.sha256(raw).hexdigest() != expected:
             raise PackageError("journal_digest_mismatch")
-        _journal(raw)
+        _journal(raw, journal_profile=journal_profile)
         yield raw
 
 
@@ -397,12 +437,13 @@ def load_settings_backup(path, *, expected_backup_sha256: str) -> SettingsBackup
 
 
 def export_settings_backup(journal, output, *, settings_schema: int,
-                           expected_journal_sha256: str) -> dict:
+                           expected_journal_sha256: str, journal_profile="standard") -> dict:
+    _profile(journal_profile)
     _schema(settings_schema)
     _pin(expected_journal_sha256)
     try:
-        with _locked_journal(journal, expected_journal_sha256) as raw:
-            backup = snapshot_settings(raw, settings_schema)
+        with _locked_journal(journal, expected_journal_sha256, journal_profile=journal_profile) as raw:
+            backup = snapshot_settings(raw, settings_schema, journal_profile=journal_profile)
             encoded = backup.to_bytes()
             _publish(output, encoded)
             return {"schema": SETTINGS_RESULT_SCHEMA, "status": "exported",
@@ -415,15 +456,17 @@ def export_settings_backup(journal, output, *, settings_schema: int,
 
 
 def restore_settings_copy(current, output, backup: SettingsBackup, *,
-                          expected_journal_sha256: str, _output_directory: int | None = None) -> dict:
+                          expected_journal_sha256: str, journal_profile="standard",
+                          _output_directory: int | None = None) -> dict:
+    _profile(journal_profile)
     _pin(expected_journal_sha256)
     if type(backup) is not SettingsBackup:
         raise PackageError("invalid_settings_backup")
     encoded = backup.to_bytes()
     try:
-        with _locked_journal(current, expected_journal_sha256) as raw:
-            restored = restore_journal(raw, backup)
-            state = _journal(restored)
+        with _locked_journal(current, expected_journal_sha256, journal_profile=journal_profile) as raw:
+            restored = restore_journal(raw, backup, journal_profile=journal_profile)
+            state = _journal(restored, journal_profile=journal_profile)
             if _output_directory is None:
                 _publish(output, restored)
             else:
@@ -441,7 +484,8 @@ def restore_settings_copy(current, output, backup: SettingsBackup, *,
 
 
 def restore_settings_backup(current, backup, output, *, expected_journal_sha256: str,
-                            expected_backup_sha256: str) -> dict:
+                            expected_backup_sha256: str, journal_profile="standard") -> dict:
+    _profile(journal_profile)
     _pin(expected_journal_sha256)
     _pin(expected_backup_sha256)
     try:
@@ -450,6 +494,7 @@ def restore_settings_backup(current, backup, output, *, expected_journal_sha256:
             if hashlib.sha256(raw).hexdigest() != expected_backup_sha256:
                 raise PackageError("settings_backup_digest_mismatch")
             return restore_settings_copy(current, output, SettingsBackup.from_bytes(raw),
-                                         expected_journal_sha256=expected_journal_sha256)
+                                         expected_journal_sha256=expected_journal_sha256,
+                                         journal_profile=journal_profile)
     except (OSError, ValueError, TypeError, OverflowError):
         raise PackageError("settings_io_failed") from None

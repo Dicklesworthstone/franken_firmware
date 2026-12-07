@@ -560,13 +560,35 @@ scripts/update/ffw-package export-settings-backup \
 ```
 
 The input must be a private, ordinary, unlocked `FFWJFILE` v1 file using the
-native standard geometry: a 32-byte file header and two 8,192-byte segments.
+selected native journal profile. The default `standard` profile has a 32-byte
+file header and two 8,192-byte segments.
 The tool validates the envelope, checksums, active segment, committed records
 and all five namespaces before exporting namespace 1. Dirty tails, incomplete
 records, ambiguous active segments, unsupported geometry and inconsistent
 state require the existing journal recovery owner; this command refuses them.
 The caller supplies the independently known **application settings schema**;
 the generic journal format does not encode it.
+
+For an existing journal created by the native worker with its explicit fleet
+control development profile, add `--journal-profile fleet`:
+
+```bash
+scripts/update/ffw-package export-settings-backup \
+  --journal .local-real/fleet.journal --journal-profile fleet \
+  --journal-sha256 "$FLEET_JOURNAL_SHA256" --settings-schema 3 \
+  --output .local-real/fleet-settings.json
+```
+
+| Profile | Complete file | Segment size | Credential identities, including tombstones | Maximum opaque record value |
+|---|---:|---:|---:|---:|
+| `standard` | 16,416 bytes | 8,192 bytes | 16 | 256 bytes |
+| `fleet` | 32,800 bytes | 16,384 bytes | 33 | 464 bytes |
+
+These are the two committed native profiles; arbitrary sizes and limits are
+refused. `fleet` remains a host-development control profile, with no implied
+device qualification. The selected profile must match the current file exactly;
+restoration preserves its envelope and geometry. The command never grows a
+standard journal into a fleet journal or shrinks one in the other direction.
 
 Save the returned `backup_sha256` independently. The canonical
 `ffw.u01.settings-backup.v1` file binds the source journal digest, application
@@ -593,6 +615,15 @@ opaque records and monotonic marks. A changed state advances the native
 generation and sequence through a compacted snapshot and retires the previous
 segment; an identical settings state is copied byte-for-byte. Exhausted
 counters are refused. Original journals and backups are never overwritten.
+
+`restore-settings-backup` and `restore-route-settings` also accept
+`--journal-profile fleet` for their **current** journal. Settings limits are
+identical in both profiles, so the existing settings-only backup format can be
+used across profiles without copying the old journal's geometry or non-settings
+namespaces. Fleet restoration preserves all 33 current credential slots,
+including revocations, and full-size control records. Python callers use the
+`journal_profile="fleet"` keyword on the corresponding export, snapshot and
+restore functions. Omission retains the original standard behavior and receipts.
 
 The new `0600` file is read back and both it and its parent directory are
 synced before success. The `ffw.u01.settings-result.v1` receipt includes the

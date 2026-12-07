@@ -880,7 +880,9 @@ def main(argv: list[str] | None = None) -> int:
     settings_restore.add_argument("--backup", required=True)
     settings_restore.add_argument("--backup-sha256", required=True)
     for command in (settings_export, settings_restore, route_restore):
-        command.add_argument("--journal", required=True, help="Quiescent standard U01 journal file.")
+        command.add_argument("--journal", required=True, help="Quiescent U01 journal file in the selected native profile.")
+        command.add_argument("--journal-profile", choices=("standard", "fleet"), default="standard",
+                             help="Existing native journal profile; fleet is the explicit host-development control profile.")
         command.add_argument("--journal-sha256", required=True, help="Independently retained exact journal digest.")
         command.add_argument("--output", required=True, help="New private output file; existing files are refused.")
     rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
@@ -939,12 +941,14 @@ def main(argv: list[str] | None = None) -> int:
                 result = export_settings_backup(
                     args.journal, args.output, settings_schema=args.settings_schema,
                     expected_journal_sha256=args.journal_sha256,
+                    journal_profile=args.journal_profile,
                 )
             else:
                 result = restore_settings_backup(
                     args.journal, args.backup, args.output,
                     expected_journal_sha256=args.journal_sha256,
                     expected_backup_sha256=args.backup_sha256,
+                    journal_profile=args.journal_profile,
                 )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
@@ -996,7 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise PackageError("invalid_kit_policy") from None
             select = restore_route_settings if args.command == "restore-route-settings" else open_route_kit
             restore_options = ({"member": args.member, "current_journal": args.journal,
-                                "output": args.output, "expected_journal_sha256": args.journal_sha256}
+                                "output": args.output, "expected_journal_sha256": args.journal_sha256,
+                                "journal_profile": args.journal_profile}
                                if args.command == "restore-route-settings" else {})
             result = select(
                 args.kit, args.trust_store, args.kit_sha256, states,

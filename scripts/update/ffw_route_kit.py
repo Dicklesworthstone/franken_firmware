@@ -31,7 +31,7 @@ from ffw_rollout import (
     MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, validate_recovery_policy,
     validate_routes, validate_step_settings_backups,
 )
-from ffw_settings import MAX_SETTINGS_BACKUP_BYTES, SettingsBackup, restore_settings_copy
+from ffw_settings import MAX_SETTINGS_BACKUP_BYTES, SettingsBackup, _profile, restore_settings_copy
 
 ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v1"
 STEP_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v2"
@@ -521,6 +521,7 @@ def open_route_kit(
 def restore_route_settings(
     directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
     member: int, current_journal: str, output: str, expected_journal_sha256: str,
+    journal_profile="standard",
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
@@ -530,13 +531,14 @@ def restore_route_settings(
     All remaining releases and settings copies are admitted before an output is
     created. The original journal, route kit and runtime remain untouched.
     """
+    _profile(journal_profile)
     _observed(states)
     if type(member) is not int or not 1 <= member <= len(states) or not _digest(expected_journal_sha256):
         raise PackageError("invalid_kit_policy")
     return _open_route_kit(
         directory, trust_store, expected, states, allow_downgrade=allow_downgrade,
         settings_backups=settings_backups, step_settings_backups=step_settings_backups,
-        restore=(member, current_journal, output, expected_journal_sha256),
+        restore=(member, current_journal, output, expected_journal_sha256, journal_profile),
     )
 
 
@@ -565,7 +567,7 @@ def _open_route_kit(
     directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
-    restore: tuple[int, str, str, str] | None = None,
+    restore: tuple[int, str, str, str, str] | None = None,
 ) -> dict[str, Any]:
     _observed(states)
     if not _digest(expected):
@@ -708,7 +710,7 @@ def _open_route_kit(
                     raise PackageError("settings_copy_required")
                 if next_step is None or next_step["settings_restore_schema"] is None:
                     raise PackageError("settings_restore_not_required")
-                member, current_journal, output, expected_journal_sha256 = restore
+                member, current_journal, output, expected_journal_sha256, journal_profile = restore
                 if member != next_step["member"]:
                     raise PackageError("settings_restore_member_mismatch")
                 destination = Path(os.path.abspath(output))
@@ -717,6 +719,7 @@ def _open_route_kit(
                     restored = restore_settings_copy(
                         current_journal, output, copies[(member, next_step["route_step"])],
                         expected_journal_sha256=expected_journal_sha256,
+                        journal_profile=journal_profile,
                         _output_directory=parent,
                     )
                 result.update(schema="ffw.u02.recovery-route-settings.v1", status="prepared",
