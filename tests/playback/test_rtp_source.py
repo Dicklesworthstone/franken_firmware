@@ -128,8 +128,11 @@ class RtpSourceTests(unittest.TestCase):
         staged = self.root / "capture.wav"
         digest = stage_rate_conversion(staged, clip, 44100)
         self.assertEqual(hashlib.sha256(staged.read_bytes()).hexdigest(), digest)
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o400)
         data = bytearray(staged.read_bytes())
         data[-1] ^= 1
+        # Simulate tampering by the file owner despite the frozen staging mode.
+        staged.chmod(0o600)
         staged.write_bytes(data)
         with patch("subprocess.Popen") as spawn:
             with self.assertRaisesRegex(DecoderError, "admitted_source_mismatch"):

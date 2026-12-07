@@ -25,6 +25,7 @@ from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgra
                              validate_import)
 from cancellation import Cancellation, PlaybackCancelled
 import playlist
+import rtp_source
 import session_sources
 from session_program import SEGMENT_FRAMES
 
@@ -186,6 +187,17 @@ class SourceImportWorker:
             segments = full + int(tail != 0)
             valid = (source == self._source_bytes and _integer(max_tracks, 1, session_sources.MAX_TRACKS)
                      and segments <= max_tracks and (tail == 0 or tail >= 48 and (tail - 44) % 4 == 0))
+        elif command["command"] == "import_rtp":
+            cost = canonical - self._canonical_bytes
+            frames, tail = divmod(cost - 44, 4)
+            valid = _integer(frames, 1, rtp_source.MAX_FRAMES) and tail == 0
+            if command["rate"] == 48_000:
+                valid &= source == self._source_bytes
+            else:
+                native, remainder = divmod(source - self._source_bytes - 44, 4)
+                native -= rtp_source.CONVERSION_PADDING_FRAMES
+                valid &= (remainder == 0 and _integer(native, 1, rtp_source.MAX_FRAMES)
+                          and frames == (native * 48_000 + 44_099) // 44_100)
         else:
             expected_canonical = (44 + command["frames"] * 4 if command["decode"] else 0)
             valid = (1 <= source - self._source_bytes <= playlist.MAX_SOURCE_BYTES
@@ -255,22 +267,42 @@ class SourceImportWorker:
             if type(record.get("seq")) is not int or record["seq"] != command["seq"]:
                 raise SourceImportError("source_import_protocol_failed")
             attempt, source, canonical = self._counters(record, command, max_tracks)
-            if command["command"] == "import" and set(record) == common | {"prepared"}:
+            if command["command"] in {"import", "import_rtp"} and set(record) == common | {"prepared"}:
                 value = record["prepared"]
-                expected = (f"attempt-{attempt:04}/source.wav" if command["decode"] else
+                rtp = command["command"] == "import_rtp"
+                expected = (f"attempt-{attempt:04}/source.wav" if rtp or command["decode"] else
                             f"attempt-{attempt:04}/sources/track-000.container")
+                fields = {"path", "start_frame", "frames", "source_sha256", "pcm_sha256"}
+                if rtp:
+                    fields.add("rtp")
                 if (attempt != self._attempts + 1 or type(value) is not dict
-                        or set(value) != {"path", "start_frame", "frames", "source_sha256", "pcm_sha256"}
+                        or set(value) != fields
                         or value["path"] != expected
                         or type(value["start_frame"]) is not int
-                        or value["start_frame"] != (0 if command["decode"] else command["start_frame"])
-                        or type(value["frames"]) is not int or value["frames"] != command["frames"]
+                        or value["start_frame"] != (0 if rtp or command["decode"] else command["start_frame"])
+                        or not _integer(value["frames"], 1, rtp_source.MAX_FRAMES)
+                        or not rtp and value["frames"] != command["frames"]
                         or any(type(value[key]) is not str or not _HASH.fullmatch(value[key])
                                for key in ("source_sha256", "pcm_sha256"))):
                     raise SourceImportError("source_import_protocol_failed")
+                metadata = None
+                if rtp:
+                    try:
+                        metadata = rtp_source.validate_rtp_metadata(value["rtp"])
+                    except ValueError:
+                        raise SourceImportError("source_import_protocol_failed") from None
+                    native_cost = (44 + (metadata["source_frames"] + rtp_source.CONVERSION_PADDING_FRAMES) * 4
+                                   if command["rate"] == 44_100 else 0)
+                    if (metadata["clock_rate_hz"] != command["rate"]
+                            or metadata["payload_type"] != command["payload_type"]
+                            or metadata["canonical_frames"] != value["frames"]
+                            or metadata["canonical_pcm_sha256"] != value["pcm_sha256"]
+                            or canonical - self._canonical_bytes != 44 + value["frames"] * 4
+                            or source - self._source_bytes != native_cost):
+                        raise SourceImportError("source_import_protocol_failed")
                 prepared = PreparedImport(self._directory / "imports" / expected,
                                           value["start_frame"], value["frames"],
-                                          value["source_sha256"], value["pcm_sha256"])
+                                          value["source_sha256"], value["pcm_sha256"], metadata)
                 self._result = ImportResult(command["seq"], prepared=prepared)
             elif command["command"] == "import_program" and set(record) == common | {"prepared_program"}:
                 value = record["prepared_program"]
@@ -354,6 +386,7 @@ class SourceImportWorker:
         """Send one complete PIPE_BUF-bounded request without waiting or retrying."""
         normalized = validate_import(command)
         program = normalized["command"] == "import_program"
+        unknown_horizon = program or normalized["command"] == "import_rtp"
         if program:
             max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
             if not _integer(max_tracks, 1, session_sources.MAX_TRACKS):
@@ -362,8 +395,8 @@ class SourceImportWorker:
             raise SourceImportError("invalid_program_limits")
         try:
             session_sources._selection((playlist.TrackSpec(Path(normalized["path"]),
-                                                           0 if program else normalized["start_frame"],
-                                                           1 if program else normalized["frames"]),), profiles)
+                                                           0 if unknown_horizon else normalized["start_frame"],
+                                                           1 if unknown_horizon else normalized["frames"]),), profiles)
         except session_sources.SessionSourceError as error:
             raise SourceImportError(error.code) from None
         if self.busy:
@@ -523,7 +556,7 @@ def _worker_command(record):
     program = record.get("op") == "import_program"
     fields = {"op", "command", "profiles"} | ({"max_tracks"} if program else set())
     if (set(record) != fields or type(record["op"]) is not str
-            or record["op"] not in {"import", "import_program"}
+            or record["op"] not in {"import", "import_program", "import_rtp"}
             or type(record["command"]) is not dict or type(record["profiles"]) is not list
             or not 1 <= len(record["profiles"]) <= 8
             or program and not _integer(record["max_tracks"], 1, session_sources.MAX_TRACKS)):

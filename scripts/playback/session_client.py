@@ -722,6 +722,30 @@ class SessionClient:
             payload["after"] = after
         return self.command(payload, seq=seq, wait=wait)
 
+    def import_rtp(self, path, *, rate, payload_type, after=None, seq=None, wait=True):
+        """Admit a complete offline stereo L16 capture into the existing owner.
+
+        The worker validates packet continuity and sender timing, converts
+        44.1 kHz once when selected, and returns the actual canonical horizon.
+        Completion admits one queue entry without replacing current playback.
+        """
+        try:
+            path = os.fspath(path)
+            if not isinstance(path, str) or not path or "\x00" in path or "://" in path:
+                raise ValueError("invalid path")
+            path = os.path.abspath(path)
+            if (len(path.encode("utf-8")) > 1024 or type(rate) is not int
+                    or rate not in (44_100, 48_000) or type(payload_type) is not int
+                    or not (96 <= payload_type <= 127 or rate == 44_100 and payload_type == 10)
+                    or after is not None and not _integer(after)):
+                raise ValueError("invalid RTP source")
+        except (OSError, TypeError, ValueError, UnicodeError):
+            raise ClientError("invalid_rtp_import", session=self.session) from None
+        payload = {"command": "import_rtp", "path": path, "rate": rate, "payload_type": payload_type}
+        if after is not None:
+            payload["after"] = after
+        return self.command(payload, seq=seq, wait=wait)
+
     def command(self, payload, *, seq=None, wait=True):
         """Submit once; return observed completion/rejection, or explicit admission.
 
@@ -841,6 +865,14 @@ def main(argv=None):
         navigation.add_argument("--queue-revision", type=int, help="require this observed queue revision")
         navigation.add_argument("--seq", type=int, help="retry the exact request in the expected session")
         navigation.add_argument("--no-wait", action="store_true", help="return command admission only")
+    rtp = commands.add_parser("import-rtp", help="validate and enqueue an offline stereo L16 rtpdump capture")
+    rtp.add_argument("path")
+    rtp.add_argument("--rate", required=True, type=int, choices=(44100, 48000),
+                     help="negotiated stereo L16 clock rate")
+    rtp.add_argument("--payload-type", required=True, type=int, help="negotiated RTP payload type")
+    rtp.add_argument("--after", type=int, help="insert after this stable queue entry ID (default append)")
+    rtp.add_argument("--seq", type=int, help="retry the exact capture import in the expected session")
+    rtp.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
     args = parser.parse_args(argv)
     status = 0
     try:
@@ -885,6 +917,11 @@ def main(argv=None):
                 if args.operation == "move-program":
                     options["before_program"] = args.before_program
                 output = getattr(client, args.operation.replace("-", "_"))(**options)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "import-rtp":
+                output = client.import_rtp(args.path, rate=args.rate, payload_type=args.payload_type,
+                                           after=args.after, seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             else:

@@ -203,6 +203,34 @@ instance fence, `--no-wait`, result reconciliation, and source/queue capacity
 rules apply. Each segment remains a finite receiver run with rebuffering;
 see [whole-program admission](PLAYBACK_SESSION.md#import-an-entire-program-while-the-owner-keeps-running).
 
+### Add an offline RTP capture
+
+Use `import-rtp` to admit a finite, clear stereo L16 `rtpdump` 1.0 capture:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  --timeout 60 import-rtp capture.rtpdump --rate 48000 --payload-type 97
+```
+
+Select the capture's negotiated clock rate (`44100` or `48000`) and payload
+type (dynamic `96`–`127`, or static `10` for 44.1 kHz stereo L16). A 44.1 kHz
+capture undergoes actual FFmpeg conversion using the owner's configured
+decoder. The Python API is `client.import_rtp(path, rate=48000,
+payload_type=97, after=None, seq=None, wait=True)`.
+
+The completed import adds one source, one queue entry and one logical program,
+with the same `imported_track`, `imported_frames` and `affected_entry` fields
+as an excerpt import. Its `rtp` object records capture/PCM hashes, frame counts,
+packet accounting and optional sender-clock provenance. `result` reconciliation
+retains that metadata. Existing playback, selection, group and mix continue.
+
+`--after`, `--no-wait`, the shared preparation slot, and the session/sequence
+retry rules work as above. The complete capture must fit the selected group's
+finite receiver limits; an oversized capture is rejected without a partial
+queue entry. This is offline synthetic capture replay through the host path.
+See [RTP admission and provenance](PLAYBACK_SESSION.md#import-an-offline-rtp-capture)
+for format limits, conversion, storage budgets and checkpoint behavior.
+
 ## Navigate complete programs through attached clients
 
 The client can inspect the owner's logical programs without taking the writer

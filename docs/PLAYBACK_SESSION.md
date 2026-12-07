@@ -335,6 +335,12 @@ a socket service generates a new instance identity. The owner starts no
 receiver until requested. Future source imports inherit the saved byte
 reservations. `--decoder-binary` may name the decoder for those future imports.
 
+Imported RTP sources also retain their validated `rtp` metadata, including an
+optional RTCP `sender_clock`. Restore binds it to the verified canonical PCM
+hash and frame count. Capture and native-PCM hashes remain historical provenance;
+restore does not need the original dump. Sender timing describes the captured
+source. A later START chooses a fresh local presentation anchor.
+
 ## Import new media into the owner
 
 A session can admit a new local file after startup, including while playing:
@@ -447,6 +453,59 @@ checkpoint/restore even if the original media moves or changes.
 Each segment still uses a separate receiver run and presentation anchor, with
 a rebuffer interval. Whole-program import does not make this host capture path
 gapless or replace the pending continuous receiver implementation.
+
+### Import an offline RTP capture
+
+An owner can import a complete, finite clear stereo L16 `rtpdump` 1.0 file
+while its existing queue keeps playing:
+
+```json
+{"seq":10,"command":"import_rtp","path":"/absolute/path/capture.rtpdump","rate":48000,"payload_type":97}
+```
+
+`rate` and `payload_type` are required: rates are `44100` or `48000`, with
+dynamic payload types `96`–`127`; static type `10` is also accepted at 44.1 kHz.
+The command takes the complete packet timeline, so it accepts neither a frame
+range nor `decode`. Optional `after` inserts after a stable queue entry;
+omission appends. The ordinary local-file path rules apply. Attached clients
+can use [`import-rtp`](PLAYBACK_SERVICE.md#add-an-offline-rtp-capture).
+
+The worker validates a single SSRC, contiguous sequence numbers and timestamps,
+and byte-identical duplicates. It handles sequence/timestamp wrap and reordering
+within a 16-packet sequence window. Missing packets, conflicting duplicates,
+source changes or discontinuous sender clocks reject the complete import.
+Limits are 8 MiB per dump, 16,384 RTP/RTCP records, 128 RTCP sender reports,
+and 1,000,000 frames at both the native and canonical rates. The selected
+group's receiver limits also apply: prepared receivers require their complete
+JSONL capture to fit 4 MiB, which admits roughly ten seconds. The actual final
+horizon is checked before publication; the owner never truncates an oversized
+capture or divides it into separate receiver runs. This remains an offline
+synthetic host capture path with no live RTP endpoint.
+
+At 48 kHz, validated L16 samples become canonical stereo PCM16 without a
+decoder. At 44.1 kHz, the worker runs the configured FFmpeg converter against
+its private, hashed native-rate WAV and verifies the output length, EOF and
+successful decoder exit. The canonical frame count is
+`ceil(source_frames * 48000 / 44100)`. Converter padding supplies resampling
+context; it adds no frames to playback. The `rtp` object in the completed
+receipt and retained `result` uses schema `ffw.host-rtp-source.v1`, with separate
+capture, native-PCM and canonical-PCM hashes, rates, frame counts and packet
+accounting. Optional `sender_clock` records the validated RTCP mapping; 44.1 kHz
+imports also include conversion evidence. These records expose no source paths
+or network addresses and survive [checkpoint restore](#restore-a-stopped-owner).
+
+Completion reports `effect: "source_imported"`, `imported_track`,
+`imported_frames` and `affected_entry`. It atomically publishes one source,
+one queue entry and one logical program, retaining the current selection,
+cursor, group and mix. Queue advance or explicit selection and `play` can
+subsequently reach it. The shared preparation slot, 32-source/32-entry limits,
+preparation deadlines, insertion/group revalidation and identical-sequence
+retry behavior described above all apply. A replayed sequence never rereads,
+reconverts or enqueues the capture again. The raw dump is read into bounded
+memory; retained canonical WAVs charge the 64 MiB canonical budget. A 44.1 kHz
+import also charges its padded native WAV to the 64 MiB source budget. Both
+reservations are made before writing, remain charged after failure or
+cancellation, and carry into a restored owner.
 
 ## Queue local excerpts
 

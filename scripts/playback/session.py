@@ -30,6 +30,7 @@ from cancellation import Cancellation, PlaybackCancelled
 from mix import SCHEMA as MIX_SCHEMA, parse_plan, read_plan
 from pcm import MAX_FRAMES
 from rooms import read_group
+from rtp_source import validate_rtp_metadata
 from session_sources import SessionSourceError, prepare_tracks
 from session_program import SEGMENT_FRAMES, prepare_program
 from session_mix import SessionMix, SessionMixError
@@ -71,6 +72,7 @@ COMMAND_FIELDS = {
     "enqueue_program": {"source_program", "after_program", "queue_revision"},
     "move_program": {"program", "before_program", "queue_revision"},
     "remove_program": {"program", "queue_revision"},
+    "import_rtp": {"path", "rate", "payload_type", "after"},
 }
 
 
@@ -120,6 +122,7 @@ class Track:
     frames: int
     source_sha256: str = ""
     pcm_sha256: str = ""
+    rtp: dict | None = field(default=None, repr=False)
 
 
 def read_queue(path):
@@ -654,8 +657,14 @@ class Session:
         fields.update({"program", "program_frame", "program_frames", "target_program_frame",
                        "imported_program", "source_program", "affected_program", "enqueued_program",
                        "affected_entries"})
-        return {"command": saved["command"],
-                **{key: value for key, value in saved["response"].items() if key in fields}}
+        result = {"command": saved["command"],
+                  **{key: value for key, value in saved["response"].items() if key in fields}}
+        if "rtp" in saved["response"]:
+            # Reconnecting clients need the same source/clock evidence as the
+            # original completion. Validate this bounded exception to the
+            # scalar projection and detach it from the retained receipt.
+            result["rtp"] = validate_rtp_metadata(saved["response"]["rtp"])
+        return result
 
     def _reject_pending(self, reason, *, stop_confirmed, except_seq=None):
         for sequence, saved in tuple(self.results.items()):
@@ -709,7 +718,7 @@ class Session:
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
             return
-        if kind in {"import", "import_program"}:
+        if kind in {"import", "import_program", "import_rtp"}:
             self.import_source(command, active=active)
             return
         mix_record = None
@@ -835,6 +844,10 @@ class Session:
     def source_plans(self, command, *, frames=None):
         """Validate both publications before any source or queue state changes."""
         queue_command = {key: command[key] for key in ("command", "seq", "after") if key in command}
+        if command["command"] == "import_rtp":
+            # The capture's complete duration becomes known in the worker.
+            # Admit a slot now, then recheck the observed horizon at publication.
+            queue_command["command"] = "import"
         if command["command"] == "import_program":
             # Before preparation, admit one slot and the insertion target. The
             # worker receives the remaining capacity; all actual horizons and
@@ -856,12 +869,14 @@ class Session:
         queue_plan = self.queue.prepare_import(queue_command)
         if queue_plan.details["imported_track"] != len(self.tracks):
             raise SessionError("source_inventory_mismatch")
+        horizon = ((1 if frames is None else frames) if command["command"] == "import_rtp"
+                   else command["frames"])
         group_plan = None
         if self.groups is not None:
-            group_plan = self.groups.prepare_source(command["frames"])
+            group_plan = self.groups.prepare_source(horizon)
         else:
             try:
-                group.validate_session(command["frames"], 2_000_000_000, self.source_profiles())
+                group.validate_session(horizon, 2_000_000_000, self.source_profiles())
             except ValueError:
                 raise SourceImportError("receiver_frame_limit") from None
         return queue_plan, group_plan
@@ -869,20 +884,39 @@ class Session:
     def publish_source(self, command, prepared):
         if command["command"] == "import_program":
             return self.publish_program(command, prepared)
+        is_rtp = command["command"] == "import_rtp"
+        expected_start = 0 if is_rtp or command["decode"] else command["start_frame"]
         if (type(prepared) is not PreparedImport or not isinstance(prepared.path, Path)
                 or not prepared.path.is_absolute() or type(prepared.frames) is not int
-                or prepared.frames != command["frames"] or type(prepared.start_frame) is not int
-                or prepared.start_frame != (0 if command["decode"] else command["start_frame"])
+                or not 1 <= prepared.frames <= MAX_FRAMES
+                or not is_rtp and prepared.frames != command["frames"]
+                or type(prepared.start_frame) is not int or prepared.start_frame != expected_start
                 or any(type(digest) is not str or len(digest) != 64
                        or any(character not in "0123456789abcdef" for character in digest)
                        for digest in (prepared.source_sha256, prepared.pcm_sha256))):
             raise SourceImportError("invalid_prepared_import")
+        rtp = None
+        if is_rtp:
+            try:
+                rtp = validate_rtp_metadata(prepared.rtp)
+                if (rtp["clock_rate_hz"] != command["rate"]
+                        or rtp["payload_type"] != command["payload_type"]
+                        or rtp["canonical_frames"] != prepared.frames
+                        or rtp["canonical_pcm_sha256"] != prepared.pcm_sha256):
+                    raise ValueError("RTP source binding")
+                relative = prepared.path.relative_to(self.directory)
+                if ".." in relative.parts:
+                    raise ValueError("source path outside owner")
+            except (ValueError, TypeError):
+                raise SourceImportError("invalid_prepared_import") from None
+        elif prepared.rtp is not None:
+            raise SourceImportError("invalid_prepared_import")
         # Reconstruct plans against the state at publication. This is also the
         # transaction boundary for a background preparer: an insertion target
         # removed in the meantime or a changed group must be checked again.
-        queue_plan, group_plan = self.source_plans(command)
+        queue_plan, group_plan = self.source_plans(command, frames=prepared.frames)
         tracks = (*self.tracks, Track(prepared.path, prepared.start_frame, prepared.frames,
-                                      prepared.source_sha256, prepared.pcm_sha256))
+                                      prepared.source_sha256, prepared.pcm_sha256, rtp))
         programs = self.programs.append((prepared.frames,), whole_program=False)
         # These are pure owner-thread commits, with no callback or I/O between
         # validation and publication. The current entry/cursor/mix are retained.
@@ -892,6 +926,7 @@ class Session:
         self.tracks = tracks
         self.programs = programs
         self.complete(command, effect="source_imported", imported_frames=prepared.frames,
+                      **({"rtp": validate_rtp_metadata(rtp)} if is_rtp else {}),
                       **queue_plan.details)
 
     def publish_program(self, command, prepared):
@@ -1093,7 +1128,8 @@ class Session:
         state = {"schema": session_checkpoint.SCHEMA, "frame": self.frame,
                  "tracks": [{"path": str(track.path.relative_to(self.directory)),
                              "start_frame": track.start_frame, "frames": track.frames,
-                             "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
+                             "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256,
+                             **({"rtp": track.rtp} if track.rtp is not None else {})}
                             for track in self.tracks],
                  "queue": self.queue.export_state(),
                  "programs": self.programs.export_state(),
@@ -1349,7 +1385,8 @@ def prepare_arguments(args, *, checkpoint=None):
         except session_checkpoint.CheckpointError as error:
             raise SessionError(error.code) from None
         tracks = tuple(Track(directory / row["path"], row["start_frame"], row["frames"],
-                             row["source_sha256"], row["pcm_sha256"]) for row in state["tracks"])
+                             row["source_sha256"], row["pcm_sha256"], row.get("rtp"))
+                       for row in state["tracks"])
         selected = state["selection"]
         options = {"members": selected["members"], "profiles": selected["profiles"],
                    "group_id": selected["group_id"], "_restored_state": state,

@@ -27,6 +27,7 @@ import stat
 import group
 from pcm import MAX_FRAMES
 from rooms import GROUP_ID, select_group
+from rtp_source import validate_rtp_metadata
 from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
 from session_programs import ProgramCatalog, ProgramError
@@ -303,11 +304,20 @@ def _state(value):
         raise CheckpointError("invalid_checkpoint_state")
     paths = set()
     for track in value["tracks"]:
-        if (not _fields(track, {"path", "start_frame", "frames", "source_sha256", "pcm_sha256"})
+        fields = {"path", "start_frame", "frames", "source_sha256", "pcm_sha256"}
+        if (type(track) is not dict or set(track) not in (fields, fields | {"rtp"})
                 or not _integer(track["frames"], 1, MAX_FRAMES)
                 or not _integer(track["start_frame"], 0, (1 << 63) - 1 - track["frames"])
                 or not _digest(track["source_sha256"]) or not _digest(track["pcm_sha256"])):
             raise CheckpointError("invalid_checkpoint_track")
+        if "rtp" in track:
+            try:
+                rtp = validate_rtp_metadata(track["rtp"])
+                if (track["start_frame"] != 0 or rtp["canonical_frames"] != track["frames"]
+                        or rtp["canonical_pcm_sha256"] != track["pcm_sha256"]):
+                    raise ValueError("RTP source binding")
+            except (ValueError, TypeError):
+                raise CheckpointError("invalid_checkpoint_track") from None
         _relative(track["path"])
         if track["path"] in paths or track["path"] == CHECKPOINT_NAME:
             raise CheckpointError("invalid_checkpoint_track")
