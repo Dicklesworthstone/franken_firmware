@@ -45,7 +45,9 @@ from wave_source import read_wave
 SCHEMA = "ffw.playback-session.v1"
 MAX_TRACKS = 32
 MAX_COMMAND_BYTES = 2048
-MAX_COMMANDS = 1024
+# Lifetime command accounting is diagnostic, not a lease on the owner's life.
+# Per-poll work and transport/result/output capacities enforce the live bounds.
+MAX_COMMAND_COUNT = (1 << 53) - 1
 MAX_RESULTS = 128
 MAX_ATTEMPTS = 256
 MAX_SEQUENCE = (1 << 53) - 1
@@ -677,9 +679,7 @@ class Session:
         try:
             command = self.commands.read()
         except SessionError as error:
-            self.command_count += 1
-            if self.command_count > MAX_COMMANDS:
-                raise SessionError("command_limit") from None
+            self.command_count = min(MAX_COMMAND_COUNT, self.command_count + 1)
             self.reject(None, error.code)
             return
         if command is None:
@@ -691,9 +691,7 @@ class Session:
             else:
                 self.finish(command, stop_confirmed=True)
             return
-        self.command_count += 1
-        if self.command_count > MAX_COMMANDS:
-            raise SessionError("command_limit")
+        self.command_count = min(MAX_COMMAND_COUNT, self.command_count + 1)
         if (not isinstance(command, dict)
                 or type(command.get("seq")) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE
                 or not isinstance(command.get("command"), str)

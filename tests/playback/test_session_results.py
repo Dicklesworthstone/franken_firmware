@@ -260,15 +260,20 @@ class SessionResultTests(unittest.TestCase):
         self.assertEqual((result["event"], result["reason"], result["stop_confirmed"]),
                          ("rejected", "session_stopped", True))
 
-    def test_command_limit_failure_terminates_a_pending_play_without_admitting_it(self):
+    def test_saturated_command_count_keeps_pending_start_and_observed_stop_usable(self):
         playback = DelayedStart(before_start=2)
-        with mock.patch.object(session, "MAX_COMMANDS", 2):
-            code, rows, _, _ = self.run_owner(
-                [command(1, "play"), command(1, "play"), command(1, "play")], playback=playback)
-        self.assertEqual(code, 1)
+        with mock.patch.object(session, "MAX_COMMAND_COUNT", 2):
+            code, rows, _, owner = self.run_owner(
+                [command(1, "play"), command(1, "play"), command(1, "play"),
+                 command(2, "result", result_seq=1), command(3, "stop")], playback=playback)
+        self.assertEqual(code, 0)
+        self.assertEqual(owner.command_count, 2)
+        self.assertEqual(playback.calls, 1)
+        self.assertTrue(playback.stopped)
         result = terminal(rows, 1)[-1]
-        self.assertEqual((result["event"], result["reason"]), ("rejected", "command_limit"))
-        self.assertFalse(any(row["event"] == "started" for row in rows))
+        self.assertEqual((result["event"], result["state"]), ("completed", "playing"))
+        self.assertEqual(terminal(rows, 2)[-1]["result"], owner._result(1))
+        self.assertTrue(terminal(rows, 3)[-1]["stop_confirmed"])
 
 
 if __name__ == "__main__":
