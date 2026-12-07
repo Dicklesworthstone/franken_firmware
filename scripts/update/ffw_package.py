@@ -634,10 +634,20 @@ def plan_recovery_migration(
     backups = {} if settings_backups is None else settings_backups
     validate_recovery_policy(len(routes), allow_downgrade, backups)
     digest, verified = _verified_routes(routes, trust_store)
-    order, restores = recovery_migration_order(
-        verified, allow_downgrade=allow_downgrade, settings_backups=backups,
+    return _recovery_migration_plan(
+        verified, digest, allow_downgrade=allow_downgrade, settings_backups=backups,
     )
-    positions = [0] * len(routes)
+
+
+def _recovery_migration_plan(
+    verified: list[list[dict[str, Any]]], digest: str, *,
+    allow_downgrade: bool, settings_backups: dict[int, int],
+) -> dict[str, Any]:
+    """Format one admitted schedule for package planning and saved kit replay."""
+    order, restores = recovery_migration_order(
+        verified, allow_downgrade=allow_downgrade, settings_backups=settings_backups,
+    )
+    positions = [0] * len(verified)
     steps = []
     for member in order:
         position = positions[member - 1]
@@ -758,6 +768,18 @@ def main(argv: list[str] | None = None) -> int:
     reopen.add_argument("--security-floor", type=int, required=True)
     reopen.add_argument("--settings-schema", type=int, required=True)
     reopen.add_argument("--allow-downgrade", action="store_true")
+    route_prepare = commands.add_parser("prepare-route-kit", allow_abbrev=False)
+    for name in ("output-dir", "trust-store"):
+        route_prepare.add_argument("--" + name, required=True)
+    route_prepare.add_argument("--route", required=True, action="append", nargs="+", metavar="PACKAGE")
+    route_open = commands.add_parser("open-route-kit", allow_abbrev=False)
+    for name in ("kit", "kit-sha256", "trust-store"):
+        route_open.add_argument("--" + name, required=True)
+    route_open.add_argument(
+        "--member-state", required=True, action="append", nargs=4,
+        metavar=("POSITION", "INSTALLED_MANIFEST", "SECURITY_FLOOR", "SETTINGS_SCHEMA"),
+        help="Observed state in member order; position is the number of completed route transitions.",
+    )
     rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
     rollout.add_argument("--trust-store", required=True)
     rollout.add_argument(
@@ -781,20 +803,57 @@ def main(argv: list[str] | None = None) -> int:
         "--route", action="append", nargs="+", metavar="PACKAGE",
         help="One member's current package followed by up to four recovery releases; one package holds it.",
     )
-    recovery.add_argument(
-        "--allow-downgrade", action="store_true",
-        help="Allow lower release versions without lowering any security version.",
-    )
-    recovery.add_argument(
-        "--settings-backup", action="append", nargs=2, type=int, default=[],
-        metavar=("MEMBER", "SCHEMA"),
-        help="Declare a preserved settings schema for one member (1-based); repeat for other members.",
-    )
+    for command in (recovery, route_prepare, route_open):
+        command.add_argument(
+            "--allow-downgrade", action="store_true",
+            help="Allow lower release versions without lowering any security version.",
+        )
+        command.add_argument(
+            "--settings-backup", action="append", nargs=2, type=int, default=[],
+            metavar=("MEMBER", "SCHEMA"),
+            help="Declare a preserved settings schema for one member (1-based); repeat for other members.",
+        )
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
     try:
         args = parser.parse_args(argv)
+        if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit"):
+            backups = {}
+            if len(args.settings_backup) > MAX_MEMBERS:
+                raise RolloutError("invalid_settings_backup_member")
+            for member, schema in args.settings_backup:
+                if member in backups:
+                    raise RolloutError("duplicate_settings_backup")
+                backups[member] = schema
+        if args.command == "prepare-route-kit":
+            from ffw_route_kit import prepare_route_kit
+
+            result = prepare_route_kit(
+                args.route, args.output_dir, args.trust_store,
+                allow_downgrade=args.allow_downgrade, settings_backups=backups,
+            )
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
+        if args.command == "open-route-kit":
+            from ffw_route_kit import open_route_kit
+
+            if len(args.member_state) > MAX_MEMBERS:
+                raise PackageError("invalid_kit_policy")
+            try:
+                states = [
+                    {"route_position": int(position), "manifest_sha256": manifest,
+                     "security_floor": int(floor), "settings_schema": int(settings)}
+                    for position, manifest, floor, settings in args.member_state
+                ]
+            except ValueError:
+                raise PackageError("invalid_kit_policy") from None
+            result = open_route_kit(
+                args.kit, args.trust_store, args.kit_sha256, states,
+                allow_downgrade=args.allow_downgrade, settings_backups=backups,
+            )
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
         if args.command == "prepare-kit":
             from ffw_kit import prepare_kit
 
@@ -818,13 +877,6 @@ def main(argv: list[str] | None = None) -> int:
             print(_json_bytes(plan_migration(args.route, args.trust_store)).decode("ascii"), end="")
             return 0
         if args.command == "plan-recovery":
-            backups = {}
-            if len(args.settings_backup) > MAX_MEMBERS:
-                raise RolloutError("invalid_settings_backup_member")
-            for member, schema in args.settings_backup:
-                if member in backups:
-                    raise RolloutError("duplicate_settings_backup")
-                backups[member] = schema
             planner = plan_recovery_migration if args.route is not None else plan_recovery
             members = args.route if args.route is not None else args.member
             result = planner(

@@ -354,6 +354,102 @@ the kit, and use the latest observed state on each invocation. This is a host
 custody check. It issues no trial tickets, launches no payload and leaves actual
 device admission, group policy and boot decisions with the update engine.
 
+### Archive and resume a complete group recovery route
+
+Use `prepare-route-kit` to retain every signed intermediate needed by
+[bridge-assisted recovery](#recover-through-signed-compatibility-releases).
+It accepts the same ordered routes and explicit downgrade/backup policy as
+`plan-recovery --route`:
+
+```bash
+scripts/update/ffw-package prepare-route-kit \
+  --route build/ppc-current build/ppc-read-both build/ppc-emit-old build/ppc-recovery \
+  --route build/mips-current build/mips-read-both build/mips-emit-old build/mips-recovery \
+  --trust-store .local-real/release-trust.json --output-dir build/group-recovery-kit \
+  --allow-downgrade --settings-backup 1 2 --settings-backup 2 2
+```
+
+Preparation first verifies all packages and finds a complete compatible
+schedule. It then copies each distinct manifest's complete bundle once, under
+`packages/<manifest-sha256>/`, verifies the destination bytes independently and
+synchronizes them. Only then does it publish `kit.json`. Package ordering and
+the completion record are deterministic. Identical packages used by several
+members share one saved copy; original input directories remain unchanged.
+The output directory must be new, and a failed attempt preserves its partial
+files without publishing successful completion.
+
+Keep the returned `kit_sha256` independently of the kit. It binds the complete
+ordered routes, original step policies, declared backup schemas and preparation
+trust digest. The route record uses `ffw.u02.recovery-route-kit.v1` and has its
+own 128 KiB bound; ordinary bundle descriptors retain their 4 KiB bound. At most
+32 members, five packages per route and 160 distinct bundles can be retained.
+Payloads are copied in bounded chunks. Original package paths and signing keys
+are not stored, so the kit can be moved and reopened after those paths go offline.
+The existing two-package `prepare-kit` and `open-kit` formats remain supported.
+
+After a restart, use `open-route-kit` with the independently retained pin,
+current trust store and **observed state for every member in the original input
+order**, including held members. Each `--member-state` has four values:
+
+| Value | Meaning |
+|---|---|
+| `POSITION` | Number of completed transitions within that member's original route: zero for its starting package. |
+| `INSTALLED_MANIFEST` | Independently observed installed manifest SHA-256, which must equal the package at that exact position. |
+| `SECURITY_FLOOR` | Independently observed persisted security floor. |
+| `SETTINGS_SCHEMA` | Actual stored settings schema, including any separately verified restoration. |
+
+For example, with both members still at the beginning and their observed
+values in the named shell variables:
+
+```bash
+scripts/update/ffw-package open-route-kit --kit build/group-recovery-kit \
+  --kit-sha256 "$SAVED_KIT_SHA256" --trust-store .local-real/release-trust.json \
+  --member-state 0 "$PPC_MANIFEST" "$PPC_FLOOR" "$PPC_SETTINGS" \
+  --member-state 0 "$MIPS_MANIFEST" "$MIPS_FLOOR" "$MIPS_SETTINGS" \
+  --allow-downgrade --settings-backup 1 2 --settings-backup 2 2
+```
+
+A manifest can appear more than once in a route, such as `A → B → A → C`.
+The explicit position distinguishes those occurrences. Reopening never guesses
+that a previously selected step was installed. Supply updated observations
+after the separate update owner has confirmed a transition.
+
+Reopening replays the saved step indices and checks the external pin, then
+verifies every current and remaining package under one current trust snapshot.
+It recomputes a complete compatible continuation from all supplied positions
+before selecting a next step. Every future candidate must satisfy its member's
+observed security floor, the signed current security version and all subsequent
+increases. The first transition consumes the actual observed settings schema;
+later transitions consume the schema written by their immediate predecessor.
+An already installed held package is an observed peer, not a fresh installation
+request against its floor.
+
+Downgrade consent and any required backup declarations must be supplied again.
+Fresh backup declarations must match the schemas pinned during preparation.
+If an actual stored schema is already readable, reopening does not request an
+unnecessary restore. Settings copies and calibration are not archived by this
+command: their contents, durability and revocation history still require
+independent U01 custody checks before restoration.
+
+The result uses `ffw.u02.recovery-route-selection.v1`. `remaining_steps` gives
+the complete new schedule using the **original** per-member `route_step`
+indices, exact manifest hashes and required restores. `next_step` adds the
+fixed relative `bundle` path and the verified artifact digest, size and signed
+security version, so the update owner can open the retained bytes. When the
+supplied observations are at every route's end, `status` is `complete` and
+`next_step` is `null`; this describes the supplied route positions, not a
+device-health or installation claim.
+
+Completed packages that no member still needs may be retired or have their
+signers revoked without blocking continuation. Current, held and future
+packages remain mandatory and subject to current trust. Their directories and
+file descriptors stay in custody through the entire selection, so changes to
+an earlier verified package during later verification prevent success. No
+continuation is returned for an incomplete group observation, an incompatible
+current group, a rejected future step or a route whose remaining steps cannot
+all be scheduled. Selection changes no device, kit progress or settings and
+retains `device_admission: "not_evaluated"`.
+
 ## Plan a rolling group update
 
 Use `plan-rollout` to find an order in which a group can take signed updates
