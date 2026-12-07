@@ -75,6 +75,7 @@ COMMAND_FIELDS = {
     "move_program": {"program", "before_program", "queue_revision"},
     "remove_program": {"program", "queue_revision"},
     "import_rtp": {"path", "rate", "payload_type", "after"},
+    "cancel_import": {"import_seq"},
 }
 
 
@@ -419,6 +420,7 @@ class Session:
         self.pending_queue = None
         self.pending_group = None
         self.pending_import = None
+        self.pending_import_cancel = None
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
@@ -594,6 +596,9 @@ class Session:
             return None
         saved = self.results.get(self.pending_import["seq"])
         pending = saved is not None and not saved["terminal"]
+        if pending and self.pending_import_cancel is not None:
+            return {"seq": self.pending_import["seq"], "state": "cancelling",
+                    "cancel_seq": self.pending_import_cancel["seq"]}
         return {"seq": self.pending_import["seq"], "state": "preparing" if pending else "discarding"}
 
     def _response(self, record, *, remember=True):
@@ -655,7 +660,7 @@ class Session:
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
                   "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
                   "group_id", "imported_track", "imported_frames", "track_count",
-                  "imported_tracks", "imported_entries", "imported_sources"}
+                  "imported_tracks", "imported_entries", "imported_sources", "import_seq", "cancel_seq"}
         fields.update({"program", "program_frame", "program_frames", "target_program_frame",
                        "imported_program", "source_program", "affected_program", "enqueued_program",
                        "affected_entries"})
@@ -718,6 +723,9 @@ class Session:
             return
         if kind in {"import", "import_program", "import_rtp"}:
             self.import_source(command, active=active)
+            return
+        if kind == "cancel_import":
+            self.cancel_import(command)
             return
         mix_record = None
         if kind == "mix":
@@ -1003,6 +1011,64 @@ class Session:
                 return
             self.reject(command, error.code)
 
+    def cancel_import(self, command):
+        """Fence one unpublished source without stopping the current audio.
+
+        Admission is separate from completion: retain the preparation slot and
+        both command receipts until the worker proves terminal job cleanup.
+        A successful preparation racing an admitted cancel is discarded too.
+        """
+        target = command.get("import_seq")
+        if type(target) is not int or not 1 <= target <= MAX_SEQUENCE:
+            self.reject(command, "invalid_import_sequence")
+            return
+        pending = self.pending_import
+        if pending is None or pending["seq"] != target:
+            self.reject(command, "source_import_not_pending")
+            return
+        saved = self.results.get(target)
+        if saved is None or saved["terminal"]:
+            self.reject(command, "source_import_not_pending")
+            return
+        if self.pending_import_cancel is not None:
+            self.reject(command, "source_import_cancel_pending")
+            return
+        cancel = getattr(self.importer, "cancel", None)
+        if getattr(self.importer, "asynchronous", False) is not True or not callable(cancel):
+            self.reject(command, "source_import_cancel_unavailable")
+            return
+        try:
+            requested = cancel(target)
+            if requested is False:
+                self.reject(command, "source_import_already_finished")
+                return
+            if requested is not True:
+                raise SourceImportError("invalid_import_result")
+        except SourceImportError as error:
+            reason = ("source_import_cleanup_failed" if getattr(error, "cleanup_failed", False)
+                      else error.code)
+            if getattr(error, "cleanup_failed", False) or error.code == "invalid_import_result":
+                self.importer = None
+                self.pending_import = None
+                self.exit_code = 1
+                self.reject(pending, reason)
+            self.reject(command, reason)
+            return
+        self.pending_import_cancel = dict(command)
+        self._response({"event": "accepted", "seq": command["seq"], "command": "cancel_import",
+                        "import_seq": target})
+
+    def _settle_import_cancel(self, command, *, reason=None):
+        if command is None or self.done:
+            return
+        saved = self.results.get(command["seq"])
+        if saved is None or saved["terminal"]:
+            return
+        if reason is None:
+            self.complete(command, effect="source_import_cancelled", import_seq=command["import_seq"])
+        else:
+            self.reject(command, reason, import_seq=command["import_seq"])
+
     def service_import(self):
         """Consume at most one bounded worker result at an owner checkpoint.
 
@@ -1015,6 +1081,7 @@ class Session:
         if (command is None or self.importer is None or self.transition is not None
                 or self.pending_queue is not None or self.pending_group is not None):
             return
+        cancellation = self.pending_import_cancel
         try:
             result = self.importer.poll()
             if result is None:
@@ -1027,20 +1094,33 @@ class Session:
             if error is not None:
                 raise error
             self.pending_import = None
+            self.pending_import_cancel = None
             saved = self.results.get(command["seq"])
             if self.done or saved is None or saved["terminal"]:
+                return
+            if cancellation is not None:
+                expected = PreparedProgram if command["command"] == "import_program" else PreparedImport
+                if type(prepared) is not expected:
+                    raise SourceImportError("invalid_import_result")
+                self.reject(command, "source_import_cancelled", cancel_seq=cancellation["seq"])
+                self._settle_import_cancel(cancellation)
                 return
             self.publish_source(command, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
             self.pending_import = None
+            self.pending_import_cancel = None
             if (getattr(error, "cleanup_failed", False)
                     or error.code in {"invalid_import_result", "invalid_prepared_import"}):
                 self.importer = None
                 self.exit_code = 1
             saved = self.results.get(command["seq"])
+            reason = ("source_import_cleanup_failed" if getattr(error, "cleanup_failed", False)
+                      else error.code)
             if not self.done and saved is not None and not saved["terminal"]:
-                self.reject(command, "source_import_cleanup_failed" if getattr(error, "cleanup_failed", False)
-                            else error.code)
+                self.reject(command, reason,
+                            **({"cancel_seq": cancellation["seq"]} if cancellation is not None else {}))
+            self._settle_import_cancel(cancellation,
+                                       reason=None if reason == "source_import_cancelled" else reason)
 
     def mix_applied(self, observation):
         sequence, frame, ramp = self.mixer.applied(observation)

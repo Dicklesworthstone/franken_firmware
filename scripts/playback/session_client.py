@@ -754,6 +754,24 @@ class SessionClient:
         """
         return self.command({"command": "halt"}, seq=seq, wait=wait)
 
+    def _check_import_cancel(self, import_seq):
+        if not _integer(import_seq):
+            raise ClientError("invalid_import_sequence", session=self.session)
+        if self.session is None:
+            # An import sequence belongs to an existing incarnation. Learning
+            # a new incarnation during this command could cancel another job.
+            raise ClientError("session_required")
+
+    def cancel_import(self, import_seq, *, seq=None, wait=True):
+        """Cancel one pending import without ending playback or the owner.
+
+        Bind this client through an earlier connection or expected_session.
+        Completion confirms producer cleanup; admission alone does not. The
+        cancellation has its own sequence, separate from the target import.
+        """
+        self._check_import_cancel(import_seq)
+        return self.command({"command": "cancel_import", "import_seq": import_seq}, seq=seq, wait=wait)
+
     def command(self, payload, *, seq=None, wait=True):
         """Submit once; return observed completion/rejection, or explicit admission.
 
@@ -772,6 +790,8 @@ class SessionClient:
             raise ClientError("invalid_command", session=self.session) from None
         if len(encoded) > MAX_REQUEST_BYTES - 256:
             raise ClientError("request_too_large", session=self.session)
+        if payload["command"] == "cancel_import":
+            self._check_import_cancel(payload.get("import_seq"))
         fingerprint = hashlib.sha256(encoded).digest()
         if seq is not None:
             if not _integer(seq):
@@ -826,7 +846,7 @@ class SessionClient:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", required=True, help="private Unix socket of an existing playback service")
-    parser.add_argument("--session", help="require this exact service incarnation; required for external --seq retry")
+    parser.add_argument("--session", help="require this exact service incarnation; required for cancel-import and external --seq retry")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help="total operation deadline in seconds (greater than 0, at most 60; default 10)")
     commands = parser.add_subparsers(dest="operation", required=True)
@@ -847,6 +867,10 @@ def main(argv=None):
     halt = commands.add_parser("halt", help="stop and rewind the current program while keeping the owner available")
     halt.add_argument("--seq", type=int, help="retry the exact halt request in the expected session")
     halt.add_argument("--no-wait", action="store_true", help="return command admission only")
+    cancel = commands.add_parser("cancel-import", help="cancel one pending import in the required --session")
+    cancel.add_argument("import_seq", type=int, help="target import sequence from that session")
+    cancel.add_argument("--seq", type=int, help="retry the exact cancellation command in the expected session")
+    cancel.add_argument("--no-wait", action="store_true", help="return admission before producer cleanup completes")
     source = commands.add_parser("import", help="freeze a new local excerpt and enqueue it in the same owner")
     source.add_argument("path")
     source.add_argument("--frames", required=True, type=int, help="finite length in 48 kHz stereo frames")
@@ -887,7 +911,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     status = 0
     try:
-        with SessionClient(args.socket, expected_session=args.session, timeout=args.timeout) as client:
+        client = SessionClient(args.socket, expected_session=args.session, timeout=args.timeout)
+        payload = None
+        if args.operation == "command":
+            try:
+                if len(args.json.encode("utf-8")) > MAX_REQUEST_BYTES:
+                    raise ValueError("oversize command")
+                payload = _decode(args.json.encode("utf-8"))
+            except (UnicodeError, ValueError, RecursionError):
+                raise ClientError("invalid_command", session=client.session) from None
+        # A one-shot CLI has no earlier connection binding its target import.
+        # Enforce the same fence for both the convenience and raw JSON forms
+        # before __enter__ learns the current service incarnation.
+        if args.operation == "cancel-import":
+            client._check_import_cancel(args.import_seq)
+        elif isinstance(payload, dict) and payload.get("command") == "cancel_import":
+            client._check_import_cancel(payload.get("import_seq"))
+        with client:
             if args.operation == "status":
                 output = {"schema": SCHEMA, "event": "state", "session": client.session,
                           "state": client.state(), "cursor": client.cursor,
@@ -907,6 +947,10 @@ def main(argv=None):
                 output = client.events(args.after, wait_timeout=args.wait)
             elif args.operation == "halt":
                 output = client.halt(seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "cancel-import":
+                output = client.cancel_import(args.import_seq, seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation == "import":
@@ -940,12 +984,6 @@ def main(argv=None):
                 if output["event"] == "rejected":
                     status = 2
             else:
-                try:
-                    if len(args.json.encode("utf-8")) > MAX_REQUEST_BYTES:
-                        raise ValueError("oversize command")
-                    payload = _decode(args.json.encode("utf-8"))
-                except (UnicodeError, ValueError, RecursionError):
-                    raise ClientError("invalid_command", session=client.session) from None
                 output = client.command(payload, seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2

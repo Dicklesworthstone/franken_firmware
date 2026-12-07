@@ -21,7 +21,7 @@ import sys
 import time
 
 from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram, SourceImportError,
-                             MAX_ATTEMPTS, MAX_SOURCE_BYTES, MAX_CANONICAL_BYTES,
+                             MAX_ATTEMPTS, MAX_SOURCE_BYTES, MAX_CANONICAL_BYTES, MAX_SEQUENCE,
                              validate_import)
 from cancellation import Cancellation, PlaybackCancelled
 import playlist
@@ -104,6 +104,7 @@ class SourceImportWorker:
         self._directory = Path(directory).absolute()
         self._source_bytes, self._canonical_bytes, self._attempts = source_bytes, canonical_bytes, 0
         self._pending = self._retired = self._result = self._fault = None
+        self._cancel_requested = None
         self._buffer = bytearray()
         self._ready = self._stopped = self._eof = self._closed = False
         self._terminal_received = self._storage_confirmed = False
@@ -334,6 +335,8 @@ class SourceImportWorker:
             elif set(record) == common | {"error", "cleanup_failed"}:
                 if (type(record["error"]) is not str or not _ERROR.fullmatch(record["error"])
                         or type(record["cleanup_failed"]) is not bool
+                        or record["error"] == "source_import_cancelled"
+                        and self._cancel_requested != command["seq"]
                         or record["error"] in {"cleanup_failed", "process_ownership_lost",
                                                "source_import_cleanup_failed"}
                         and not record["cleanup_failed"]):
@@ -427,6 +430,45 @@ class SourceImportWorker:
             self._fail("source_import_protocol_failed", cleanup=True)
             raise self._fault
         self._pending = normalized, time.monotonic(), max_tracks
+        self._cancel_requested = None
+
+    def cancel(self, seq):
+        """Request cancellation without waiting, signalling or retiring the worker.
+
+        True means the request was sent or is already pending. False means the
+        matching job already has a terminal receipt buffered. A success racing
+        an accepted request still remains a success: only the worker knows
+        whether cancellation was observed before preparation completed. poll()
+        settles the original job once, after cleanup and storage accounting.
+        """
+        if not _integer(seq, 1, MAX_SEQUENCE):
+            raise SourceImportError("invalid_import_sequence")
+        if self._pending is None or self._pending[0]["seq"] != seq:
+            raise SourceImportError("source_import_not_pending")
+        self._pump()
+        if self._fault is not None:
+            raise self._fault
+        if self._closed or self._stop_requested:
+            raise SourceImportError("source_import_worker_unavailable")
+        if self._cancel_requested == seq:
+            return True
+        if self._result is not None:
+            return False
+        data = _encode({"op": "cancel_import", "seq": seq})
+        if len(data) > self._pipe_limit:
+            raise SourceImportError("source_import_record_limit")
+        try:
+            written = os.write(self._process.stdin.fileno(), data)
+        except (BlockingIOError, InterruptedError):
+            raise SourceImportError("source_import_busy") from None
+        except OSError:
+            self._fail("source_import_cleanup_failed", cleanup=True)
+            raise self._fault from None
+        if written != len(data):
+            self._fail("source_import_protocol_failed", cleanup=True)
+            raise self._fault
+        self._cancel_requested = seq
+        return True
 
     def poll(self):
         """Return one completion or failure; subsequent polls return None."""
@@ -513,6 +555,18 @@ class _WorkerStopped(BaseException):
     pass
 
 
+class _ImportCancelled(BaseException):
+    """Unwind owned decoder contexts without translating cancellation to I/O."""
+
+
+def _cancel_sequence(record):
+    if record.get("op") != "cancel_import":
+        return None
+    if set(record) != {"op", "seq"} or not _integer(record["seq"], 1, MAX_SEQUENCE):
+        raise SourceImportError("source_import_protocol_failed")
+    return record["seq"]
+
+
 class _WorkerInput:
     def __init__(self, cancellation):
         self.cancellation = cancellation
@@ -521,26 +575,39 @@ class _WorkerInput:
 
     def read(self):
         self.cancellation.check()
-        try:
-            data = os.read(0, MAX_RECORD_BYTES)
-        except (BlockingIOError, InterruptedError):
-            return None
-        if not data:
-            raise _WorkerStopped()
-        self.buffer.extend(data)
-        if len(self.buffer) > MAX_RECORD_BYTES:
+        if b"\n" not in self.buffer:
+            try:
+                data = os.read(0, MAX_RECORD_BYTES)
+            except (BlockingIOError, InterruptedError):
+                return None
+            if not data:
+                raise _WorkerStopped()
+            self.buffer.extend(data)
+        # A job and its cancellation can arrive in one pipe read. Keep bounded
+        # trailing bytes for the next checkpoint instead of losing that frame.
+        if len(self.buffer) > 2 * MAX_RECORD_BYTES:
             raise SourceImportError("source_import_record_limit")
         if b"\n" not in self.buffer:
+            if len(self.buffer) >= MAX_RECORD_BYTES:
+                raise SourceImportError("source_import_record_limit")
             return None
         line, _, rest = self.buffer.partition(b"\n")
-        if rest:
-            raise SourceImportError("source_import_protocol_failed")
-        self.buffer.clear()
+        if len(line) + 1 > MAX_RECORD_BYTES:
+            raise SourceImportError("source_import_record_limit")
+        self.buffer = bytearray(rest)
         return _decode(line)
 
-    def checkpoint(self):
-        if self.read() is not None:
+    def checkpoint(self, seq):
+        record = self.read()
+        if record is None:
+            return
+        cancelled = _cancel_sequence(record)
+        if cancelled is None:
             raise SourceImportError("source_import_protocol_failed")
+        if cancelled == seq:
+            raise _ImportCancelled()
+        # A late cancellation may follow a completed job into the next one's
+        # checkpoints. Never carry it forward or cancel a different sequence.
 
 
 def _emit(record):
@@ -596,10 +663,15 @@ def _worker_main(config):
                 if record is None:
                     select.select([0], [], [], 0.02)
                     continue
+                if _cancel_sequence(record) is not None:
+                    # The result may have won the race while the parent was
+                    # sending cancel. Its original terminal receipt is final.
+                    continue
                 command, profiles, max_tracks = _worker_command(record)
                 outcome = {}
                 try:
-                    prepared = importer.prepare(command, profiles, checkpoint=incoming.checkpoint,
+                    prepared = importer.prepare(command, profiles,
+                                                checkpoint=lambda: incoming.checkpoint(command["seq"]),
                                                 max_tracks=max_tracks)
                     if type(prepared) is PreparedProgram:
                         packed = b"".join(PROGRAM_SEGMENT.pack(
@@ -612,6 +684,9 @@ def _worker_main(config):
                 except SourceImportError as error:
                     clean = not error.cleanup_failed
                     outcome = {"error": error.code, "cleanup_failed": error.cleanup_failed}
+                except _ImportCancelled as error:
+                    clean = not getattr(error, "cleanup_failed", False)
+                    outcome = {"error": "source_import_cancelled", "cleanup_failed": not clean}
                 _emit({"event": "result", "seq": command["seq"], "attempts": importer.attempts,
                        "source_bytes": importer.source_bytes, "canonical_bytes": importer.canonical_bytes,
                        **outcome})

@@ -256,6 +256,40 @@ queue entry. This is offline synthetic capture replay through the host path.
 See [RTP admission and provenance](PLAYBACK_SESSION.md#import-an-offline-rtp-capture)
 for format limits, conversion, storage budgets and checkpoint behavior.
 
+### Cancel a pending source import
+
+Keep the `session` and `seq` from the original import's admission receipt. To
+cancel import 8 while the existing program continues playing:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/attachable-session-001/control.sock \
+  --session INSTANCE_FROM_IMPORT_RECEIPT --timeout 60 cancel-import 8
+```
+
+The CLI requires `--session` because an import sequence only identifies work in
+that owner instance. This applies to the raw JSON `cancel_import` command too.
+The Python method is `client.cancel_import(import_seq, seq=None, wait=True)`.
+It requires `expected_session` or a previous connection through the same client;
+a client that submitted the import can immediately cancel its returned sequence.
+Reconnecting retains that instance fence and refuses a replacement owner.
+
+By default, the client waits for the cancellation's own terminal receipt, which
+confirms cleanup and reports `effect: "source_import_cancelled"` with the target
+`import_seq`. The original import separately receives
+`reason: "source_import_cancelled"`. `--no-wait` returns transport admission
+only; keep the cancellation's separate `seq` for `result` reconciliation or an
+exact `--seq` retry. A lost reply or deadline after a possible write leaves the
+cancellation outcome unknown, just like other mutations.
+
+While cleanup is pending, status exposes `source_import.state: "cancelling"`
+and its `cancel_seq`. The source slot remains busy, while playback, mix, room
+selection and queue controls stay usable. Completed preparation can win before
+cancellation is admitted; that cancellation receives
+`source_import_already_finished` and the import settles normally. A late request
+for an old target cannot affect a newer import. See the
+[owner cancellation contract](PLAYBACK_SESSION.md#cancel-an-unfinished-import)
+for publication races, storage reservations and shutdown behavior.
+
 ## Navigate complete programs through attached clients
 
 The client can inspect the owner's logical programs without taking the writer

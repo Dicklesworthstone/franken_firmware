@@ -66,6 +66,12 @@ sequences remain stale and cannot execute again; an unavailable query is rejecte
 as `result_unavailable`. This cache belongs to the running controller and does
 not restore authority or command results across process restarts.
 
+Command traffic has no lifetime quota: repeated status checks, result queries,
+retries and rejected requests cannot exhaust the owner's control lifetime.
+Each owner checkpoint processes at most one command, and the existing bounded
+input, output and result buffers continue to protect playback progress. Media
+capacity and receiver-attempt limits still apply independently.
+
 ## Play a whole local program
 
 Use `--program` to load a complete 48 kHz stereo PCM16 WAV into the queue:
@@ -227,6 +233,7 @@ the 32-source inventory and retained-byte limits still apply.
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
+| `cancel_import` with `import_seq` | Cancel one pending excerpt, program or RTP import; complete only after producer cleanup, preserving current playback. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. The last entry cannot be removed. |
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
@@ -413,7 +420,8 @@ and publish memory state. At most one import is pending; another import is
 rejected as `source_import_busy`. Status, queue editing, pause, seek, group
 selection and mix commands remain available while preparation runs. `status`
 and the socket state snapshot expose `source_import` with its sequence and
-`state: "preparing"`, or `null` when no import is pending.
+`state: "preparing"`, `state: "cancelling"` with `cancel_seq` after cancellation
+is admitted, or `null` when no import is pending.
 
 Publication revalidates the requested insertion target, current queue capacity
 and selected group's receiver limits. Removing that target or selecting an
@@ -441,6 +449,46 @@ successful process exit. Missing cleanup evidence makes the CLI exit nonzero;
 killing the worker alone does not establish decoder cleanup. The service still
 gives healthy clients a bounded opportunity to receive its observed receiver
 STOP and import-rejection receipts.
+
+### Cancel an unfinished import
+
+Use the original import's sequence to cancel its preparation without stopping
+the owner or current audio. This works for `import`, `import_program` and
+`import_rtp`. For example, to cancel import 8:
+
+```json
+{"seq":10,"command":"cancel_import","import_seq":8}
+```
+
+The cancellation has its own sequence and receipt. `accepted` means the worker
+has been asked to cancel; it does not establish decoder cleanup. Both commands
+remain pending and the preparation slot stays occupied until a terminal worker
+result arrives. Status reports
+`{"seq":8,"state":"cancelling","cancel_seq":10}` in `source_import`.
+Current playback, cursor, queue, room selection and mix remain available.
+
+Confirmed cancellation rejects the original import with
+`reason: "source_import_cancelled"` and `cancel_seq: 10`, then completes command
+10 with `effect: "source_import_cancelled"` and `import_seq: 8`. Those identities
+also survive result reconciliation. The source is never published, including
+when successful preparation races with an already accepted cancellation. A
+subsequent import can reuse the same worker after this terminal observation.
+Retained files and reservations from the cancelled attempt remain charged to
+the bounded session storage budget and survive checkpoint/restore.
+
+If the worker has already reported completion when cancellation is requested,
+the cancellation is rejected as `source_import_already_finished` and the original
+import settles normally. A target that is no longer pending receives
+`source_import_not_pending`. Retrying the same retained cancellation sequence
+replays its receipt; issuing another cancellation while one is pending receives
+`source_import_cancel_pending`. Neither an old retry nor an old target can cancel
+a later import.
+
+A worker failure preserves its actual cause for both commands. Unconfirmed
+cleanup rejects cancellation, disables further imports and makes the eventual
+owner exit fail. Terminal shutdown rejects unfinished commands as
+`session_stopped`, then waits for worker retirement before checkpoint publication.
+An admitted cancellation alone never establishes a clean shutdown.
 
 ### Import an entire program while the owner keeps running
 
