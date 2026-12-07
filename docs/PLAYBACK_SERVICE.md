@@ -74,6 +74,14 @@ start `session_server.py` with `--binary`, `--restore-session OLD_RUN` and
 and cursor. Discover its new instance ID and socket from `service_ready`.
 See the [checkpoint and restore guide](PLAYBACK_SESSION.md#restore-a-stopped-owner).
 
+Add `--compact-restore` to that restart command to retain only complete source
+programs needed by the saved queue and recover retired source capacity in the
+new owner. Queue entry IDs, order, cursor, room controls and repeat policy are
+preserved. Query `sources` again after discovering the new service instance:
+source indices and source-program IDs may change. The old run remains intact.
+See [compact restore](PLAYBACK_SESSION.md#reclaim-retired-sources-in-a-fresh-owner)
+for the file checks and fresh byte accounting.
+
 ## Use the client
 
 `scripts/playback/session_client.py` provides both a standard-library Python API

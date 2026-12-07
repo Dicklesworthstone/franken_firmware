@@ -613,6 +613,45 @@ hash and frame count. Capture and native-PCM hashes remain historical provenance
 restore does not need the original dump. Sender timing describes the captured
 source. A later START chooses a fresh local presentation anchor.
 
+### Reclaim retired sources in a fresh owner
+
+Ordinary restore retains every admitted source and its lifetime byte charges,
+including sources no longer queued. To recover that capacity, explicitly add
+`--compact-restore` when starting a new owner from a stopped checkpoint:
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --restore-session build/saved-run --compact-restore \
+  --output-dir build/compacted-run --checkpoint-on-stop
+```
+
+The new private run retains every complete original source program with at
+least one queued segment. If only a song's final segment is queued, its earlier
+segments are still copied so whole-song seeking and later reuse remain valid.
+Duplicate queue entries share those retained sources. An empty queue retains
+no media and starts with zero source charges.
+
+Queue entry IDs, order, revision, selected entry, cursor and the entry-ID
+high-water mark remain unchanged. Saved room groups, mix controls, repeat
+policy and history also survive. Source track indices and `source_program`
+IDs can change in this new owner: query `sources` again before referring to
+them. An attachable service also has its usual fresh instance identity.
+
+Each full copied WAV is charged to the new owner's source-snapshot pool;
+canonical-output charges start at zero because this restore does not decode
+media. The retained WAVs must fit the 64 MiB source pool, otherwise restore
+refuses with `compact_snapshot_byte_limit` before creating the destination.
+Future imports use the remaining source slots and byte capacity. This is a
+fresh owner with fresh accounting; it does not refund a running owner's
+reservations or alter the old run.
+
+All checkpoint metadata is still validated, including metadata for retired
+sources. Retired media files may be unavailable, but every segment of each
+retained original program and the saved room catalog must pass the existing
+hash, PCM and file-custody checks. The owner starts paused only after copying
+and verifying its retained files. The flag requires `--restore-session` and is
+also supported by `session_server.py`.
+
 ## Import new media into the owner
 
 A session can admit a new local file after startup, including while playing:

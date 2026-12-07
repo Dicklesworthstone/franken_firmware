@@ -14,7 +14,7 @@ publication never requires deleting another file or replacing a checkpoint.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -416,9 +416,11 @@ def _selection(state, catalog):
         raise CheckpointError("receiver_frame_limit") from None
 
 
-def _verify_artifacts(root, state, checkpoint, *, sync=False):
+def _verify_artifacts(root, state, checkpoint, *, sync=False, track_indices=None):
     total, seals = 0, []
-    for track in state["tracks"]:
+    tracks = (state["tracks"] if track_indices is None
+              else (state["tracks"][index] for index in track_indices))
+    for track in tracks:
         with _artifact(root, track["path"], MAX_SOURCE_BYTES) as source:
             total += source.size
             if total > min(MAX_ARTIFACT_BYTES, sum(state["storage"].values())):
@@ -472,6 +474,50 @@ def _load(root, checkpoint):
         _verify_artifacts(root, state, checkpoint)
         source.verify()
     return state
+
+
+def _compact_state(state):
+    """Keep whole original programs needed by the queue, across a new owner.
+
+    Entry identities and their high-water mark stay unchanged. Only source
+    ordinals change, together with every queue/group reference to them.
+    """
+    groups = state.get("programs", [[index] for index in range(len(state["tracks"]))])
+    queued = {entry["track"] for entry in state["queue"]["entries"]}
+    groups = [group for group in groups if any(index in queued for index in group)]
+    retained = tuple(index for group in groups for index in group)
+    mapping = {previous: current for current, previous in enumerate(retained)}
+    compacted = deepcopy(state)
+    compacted["tracks"] = [compacted["tracks"][index] for index in retained]
+    compacted["queue"]["track_count"] = len(retained)
+    for entry in compacted["queue"]["entries"]:
+        entry["track"] = mapping[entry["track"]]
+    if "programs" in compacted:
+        compacted["programs"] = [[mapping[index] for index in group] for group in groups]
+    return compacted, retained
+
+
+@contextmanager
+def _compact_restore_state(root, checkpoint):
+    # Keep the full manifest and the selected artifacts in custody through the
+    # final copied-file verification. Retired bytes are unnecessary, but every
+    # metadata field and the original room/profile contract remain validated.
+    with _artifact(root, CHECKPOINT_NAME, MAX_CHECKPOINT_BYTES) as manifest:
+        original = _state(_json(manifest.read(checkpoint)))
+        state, retained = _compact_state(original)
+        seals = _verify_artifacts(root, original, checkpoint, track_indices=retained)
+        copied_bytes = sum(seal[2][3] for seal in seals[:len(retained)])
+        if copied_bytes > MAX_STORAGE_BYTES:
+            raise CheckpointError("compact_snapshot_byte_limit")
+        # All copied full WAVs are fresh frozen source snapshots, as at raw
+        # startup. No decoder output is produced in this new directory. This
+        # conservative classification needs no guessed historical provenance.
+        state["storage"] = {"source_bytes": copied_bytes, "canonical_bytes": 0}
+        state = _state(state)
+        manifest.verify()
+        yield state
+        _verify_seals(root, seals)
+        manifest.verify()
 
 
 def _io_failure(error):
@@ -543,53 +589,64 @@ def load_checkpoint(directory, *, checkpoint=None):
         raise _io_failure(error) from None
 
 
-def restore_checkpoint(source_dir, new_dir, *, checkpoint=None):
+def restore_checkpoint(source_dir, new_dir, *, checkpoint=None, compact=False):
     """Copy admitted snapshots to a new private run and return remapped state.
 
     File hashes, PCM ranges, catalog membership and model state are checked
     before any destination directory is created, then checked on the actual
     copies. A failed copy remains unqualified and never starts any process.
     No checkpoint is published for the new owner until it later stops cleanly.
+
+    Explicit compact mode retains only complete original source-program groups
+    referenced by the queue. It starts fresh accounting in this new directory:
+    copied full WAV bytes charge the 64 MiB source-snapshot pool, and canonical
+    output charges start at zero. A larger retained set refuses compact mode;
+    ordinary restore preserves its original geometry and lifetime charges.
+    Old runs are never changed, and no live owner receives refunded capacity.
     """
     _callback(checkpoint)
+    if type(compact) is not bool:
+        raise CheckpointError("invalid_compact_restore")
     try:
         with _root(source_dir) as original:
-            state = _load(original, checkpoint)
-            with _root(new_dir, create=True) as target:
-                copy_seals = []
-                for index, track in enumerate(state["tracks"]):
-                    name = f"source-{index:03}.wav"
-                    with _artifact(original, track["path"], MAX_SOURCE_BYTES) as source:
-                        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                             0o600, dir_fd=target.fd)
-                        try:
-                            source.hash_or_copy(track["source_sha256"], checkpoint, destination=descriptor)
-                            os.fchmod(descriptor, 0o400)
-                            os.fsync(descriptor)
-                        finally:
-                            os.close(descriptor)
-                    track["path"] = name
-                    copy_seals.append((name, MAX_SOURCE_BYTES, _stamp(os.stat(
-                        name, dir_fd=target.fd, follow_symlinks=False))))
-                catalog = state["selection"]["catalog"]
-                if catalog is not None:
-                    with _artifact(original, catalog["path"], MAX_CATALOG_BYTES) as source:
-                        descriptor = os.open("rooms.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                             0o600, dir_fd=target.fd)
-                        try:
-                            source.hash_or_copy(catalog["sha256"], checkpoint, destination=descriptor)
-                            os.fchmod(descriptor, 0o400)
-                            os.fsync(descriptor)
-                        finally:
-                            os.close(descriptor)
-                    catalog["path"] = "rooms.json"
-                    copy_seals.append(("rooms.json", MAX_CATALOG_BYTES, _stamp(os.stat(
-                        "rooms.json", dir_fd=target.fd, follow_symlinks=False))))
-                _verify_seals(target, copy_seals)
-                _verify_artifacts(target, state, checkpoint, sync=True)
-                target.sync()
-                original.verify()
-                target.verify()
-                return state
+            admitted = (_compact_restore_state(original, checkpoint) if compact
+                        else nullcontext(_load(original, checkpoint)))
+            with admitted as state:
+                with _root(new_dir, create=True) as target:
+                    copy_seals = []
+                    for index, track in enumerate(state["tracks"]):
+                        name = f"source-{index:03}.wav"
+                        with _artifact(original, track["path"], MAX_SOURCE_BYTES) as source:
+                            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                 0o600, dir_fd=target.fd)
+                            try:
+                                source.hash_or_copy(track["source_sha256"], checkpoint, destination=descriptor)
+                                os.fchmod(descriptor, 0o400)
+                                os.fsync(descriptor)
+                            finally:
+                                os.close(descriptor)
+                        track["path"] = name
+                        copy_seals.append((name, MAX_SOURCE_BYTES, _stamp(os.stat(
+                            name, dir_fd=target.fd, follow_symlinks=False))))
+                    catalog = state["selection"]["catalog"]
+                    if catalog is not None:
+                        with _artifact(original, catalog["path"], MAX_CATALOG_BYTES) as source:
+                            descriptor = os.open("rooms.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                 0o600, dir_fd=target.fd)
+                            try:
+                                source.hash_or_copy(catalog["sha256"], checkpoint, destination=descriptor)
+                                os.fchmod(descriptor, 0o400)
+                                os.fsync(descriptor)
+                            finally:
+                                os.close(descriptor)
+                        catalog["path"] = "rooms.json"
+                        copy_seals.append(("rooms.json", MAX_CATALOG_BYTES, _stamp(os.stat(
+                            "rooms.json", dir_fd=target.fd, follow_symlinks=False))))
+                    _verify_seals(target, copy_seals)
+                    _verify_artifacts(target, state, checkpoint, sync=True)
+                    target.sync()
+                    original.verify()
+                    target.verify()
+                    return state
     except (OSError, ValueError, TypeError, UnicodeError) as error:
         raise _io_failure(error) from None

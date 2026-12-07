@@ -1694,6 +1694,8 @@ def argument_parser(*, description=__doc__):
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
     source.add_argument("--empty", action="store_true", help="start without media and import or enqueue it later")
+    parser.add_argument("--compact-restore", action="store_true",
+                        help="with --restore-session, keep queued original programs and start fresh source accounting")
     parser.add_argument("--decode", action="store_true",
                         help="prepare all local WAV/FLAC/MP3/Ogg/AAC/M4A excerpts with FFmpeg before receivers start")
     parser.add_argument("--decoder-binary", type=Path,
@@ -1715,6 +1717,11 @@ def prepare_arguments(args, *, checkpoint=None):
     """Admit and freeze the same source inventory for every session transport."""
     if checkpoint is not None:
         checkpoint()
+    compact = getattr(args, "compact_restore", False)
+    if type(compact) is not bool:
+        raise SessionError("invalid_compact_restore")
+    if compact and getattr(args, "restore_session", None) is None:
+        raise SessionError("compact_restore_requires_checkpoint")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         raise SessionError("binary_unavailable")
     if getattr(args, "restore_session", None) is not None:
@@ -1724,7 +1731,9 @@ def prepare_arguments(args, *, checkpoint=None):
             raise SessionError("checkpoint_has_own_configuration")
         directory = args.output_dir.absolute()
         try:
-            state = session_checkpoint.restore_checkpoint(args.restore_session, directory, checkpoint=checkpoint)
+            state = session_checkpoint.restore_checkpoint(
+                args.restore_session, directory, checkpoint=checkpoint,
+                **({"compact": True} if compact else {}))
         except session_checkpoint.CheckpointError as error:
             raise SessionError(error.code) from None
         tracks = tuple(Track(directory / row["path"], row["start_frame"], row["frames"],
