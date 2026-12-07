@@ -202,6 +202,38 @@ explicitly when its publication is no longer wanted. Empty queues, including
 their retained sources and entry-ID history, survive orderly checkpoint/restore.
 See the [queue clearing contract](PLAYBACK_SESSION.md#clear-the-queue-and-choose-again).
 
+### Discover retained programs after clear or restore
+
+The `sources` read lists original admitted programs independently of the current
+queue. It remains useful after `clear-queue` or restoration of an empty queue:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock sources
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock \
+  --session INSTANCE_FROM_SOURCES enqueue-program 1
+python3 scripts/playback/session_client.py --socket build/empty-service/control.sock \
+  --session INSTANCE_FROM_SOURCES command '{"command":"play"}'
+```
+
+Use an actual `source_program` ID from the first response in place of `1`.
+The Python method is `client.sources()`. It collects bounded pages into
+`source_revision` and `source_programs`, validating each original program's
+source indices, segment lengths and total frames. The result identifies all
+retained source groupings without revealing local paths. An empty inventory
+returns an empty list.
+
+This is a reader operation: it does not claim the writer lease, consume a
+playback command sequence or interrupt another controller. All pages share one
+deadline and source revision. An intervening successful import causes an
+explicit mismatch; queue-only changes do not. The client never returns a partial
+catalog or silently retries across an inventory change. Raw socket clients use
+`sources` with `offset` and, after the first page, `source_revision`.
+
+Keep the instance ID when using a returned source ID in a separate CLI call.
+A single `SessionClient` already retains that identity across reads, mutations
+and reconnects. See the [retained source contract](PLAYBACK_SESSION.md#discover-and-reuse-retained-sources)
+for paging and checkpoint behavior.
+
 ### Pick rooms from a running owner's catalog
 
 `catalog` lists the frozen room IDs, labels, receiver profiles and saved group

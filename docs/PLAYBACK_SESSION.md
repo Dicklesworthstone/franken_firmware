@@ -257,6 +257,7 @@ the 32-source inventory and retained-byte limits still apply.
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
 | `programs` with optional `offset` and `queue_revision` | Inspect up to four logical program occurrences; pages after offset zero require the first page's revision. |
+| `sources` with optional `offset` and `source_revision` | Inspect retained original programs independently of the queue, including after clear or restore; later pages require the first page's source revision. |
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
@@ -345,6 +346,39 @@ pending import continues across a clear and can later populate the empty queue,
 paused. Use `cancel_import` to withdraw that separate operation. An orderly
 checkpoint can preserve either a never-populated owner or a cleared queue with
 retained media; both restore paused without starting receivers.
+
+## Discover and reuse retained sources
+
+The queue describes upcoming occurrences. `sources` describes every original
+program still admitted to the owner, even when none of its entries remain
+queued:
+
+```json
+{"seq":22,"command":"sources"}
+```
+
+The completed receipt's `sources` page contains `source_revision`, `offset`,
+`next_offset`, and up to four `source_programs`. Each row has the stable
+`source_program` ID, ordered `tracks`, corresponding `segment_frames`, and the
+total `frames`. These describe the original grouping, so removing or reordering
+queue segments never changes what `enqueue_program` will recreate. No local
+pathname or decoder diagnostics are exposed.
+
+Follow a non-null `next_offset` using a fresh command sequence and the first
+page's `source_revision`. The revision is the admitted source count. A successful
+source publication changes it; queue edits, playback, failed preparation and
+cancellation do not. Later pages without a revision return
+`source_revision_required`; a changed or invalid revision returns
+`source_revision_mismatch`. Clients must inspect again instead of combining
+pages from different inventories. Empty startup returns an empty catalog at
+revision zero.
+
+After clearing or restoring an empty queue, inspect `sources`, then use a
+returned ID with `enqueue_program` and send `play`. This works after the original
+input files have moved or disappeared: checkpoint restoration already verifies
+and copies the retained playback files and their original program boundaries.
+Source IDs belong to their owner instance, so attached clients should retain
+the service identity along with the catalog.
 
 ## Pause and resume evidence
 

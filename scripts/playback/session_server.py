@@ -50,6 +50,7 @@ def main(argv=None):
                                             result=lambda sequence: owner._result(sequence),
                                             catalog=groups.catalog_page if groups is not None else None,
                                             programs=lambda offset, revision: owner.program_page(offset, revision),
+                                            sources=lambda offset, revision: owner.source_page(offset, revision),
                                             lease_seconds=args.lease_seconds)
                     owner = session.Session(args.binary.resolve(), args.output_dir.absolute(),
                                             tracks, options, control, control, signals, source_importer=importer)

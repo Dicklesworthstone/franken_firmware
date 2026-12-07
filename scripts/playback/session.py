@@ -68,6 +68,7 @@ COMMAND_FIELDS = {
     "import": {"path", "frames", "start_frame", "decode", "after"},
     "import_program": {"path", "decode", "after"},
     "programs": {"offset", "queue_revision"},
+    "sources": {"offset", "source_revision"},
     "next_program": {"queue_revision"}, "previous_program": {"queue_revision"},
     "select_program": {"program", "queue_revision"},
     "seek_program": {"program", "frame", "queue_revision"},
@@ -504,6 +505,26 @@ class Session:
                 "offset": offset, "next_offset": offset + 4 if offset + 4 < len(rows) else None,
                 "programs": rows[offset:offset + 4]}
 
+    def source_page(self, offset=0, source_revision=None):
+        """Read retained source programs independently of queue occurrences.
+
+        Only successful source publication changes this revision. Reads do no
+        media I/O and remain valid across selection, removal and queue clearing.
+        A later page must bind to the first page's exact source inventory.
+        """
+        if type(offset) is not int or not 0 <= offset < MAX_TRACKS or offset % 4:
+            raise QueueError("invalid_source_offset")
+        if offset and source_revision is None:
+            raise QueueError("source_revision_required")
+        revision = len(self.tracks)
+        if (source_revision is not None
+                and (type(source_revision) is not int or source_revision != revision)):
+            raise QueueError("source_revision_mismatch")
+        rows = self.programs.sources()["source_programs"]
+        return {"source_revision": revision, "offset": offset,
+                "next_offset": offset + 4 if offset + 4 < len(rows) else None,
+                "source_programs": rows[offset:offset + 4]}
+
     def program_edit(self, command):
         """Resolve a whole-program control to the existing STOP-fenced queue path."""
         if "queue_revision" in command:
@@ -788,6 +809,13 @@ class Session:
             except QueueError as error:
                 self.reject(command, error.code)
                 return
+        source_page = None
+        if kind == "sources":
+            try:
+                source_page = self.source_page(command.get("offset", 0), command.get("source_revision"))
+            except QueueError as error:
+                self.reject(command, error.code)
+                return
         if (kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in PROGRAM_EDIT_COMMANDS
                 or kind in {"next", "previous", "seek_queue"}):
             try:
@@ -808,7 +836,7 @@ class Session:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
-                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "halt", "mix", "clear_queue"}
+                and kind not in {"status", "queue", "programs", "sources", "result", "stop", "pause", "halt", "mix", "clear_queue"}
                 and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue"
                      or kind in PROGRAM_COMMANDS)
                 and (group_selection is None
@@ -826,6 +854,8 @@ class Session:
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
         elif kind == "programs":
             self.complete(command, programs=program_page)
+        elif kind == "sources":
+            self.complete(command, sources=source_page)
         elif kind == "result":
             self.complete(command, result=requested)
         elif kind == "mix":

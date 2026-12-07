@@ -93,6 +93,19 @@ class ProgramCatalog:
         """Return detached JSON source groups, independent of playback order."""
         return [list(group) for group in self._groups]
 
+    def sources(self):
+        """Describe retained original programs without depending on the queue.
+
+        Source ordinals and their partitions are immutable after publication.
+        The admitted track count therefore fences this append-only inventory,
+        including after a clear or a verified checkpoint restoration.
+        """
+        return {"source_revision": len(self.frames), "source_programs": [
+            {"source_program": group[0] + 1, "tracks": list(group),
+             "segment_frames": [self.frames[track] for track in group],
+             "frames": sum(self.frames[track] for track in group)}
+            for group in self._groups]}
+
     @classmethod
     def restore_state(cls, state, *, frames):
         """Restore exact JSON grouping; never infer a missing boundary."""

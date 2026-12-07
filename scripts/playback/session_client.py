@@ -42,7 +42,8 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}\Z")
 _REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
             "heartbeat": "renewed", "release": "released", "command": "queued",
-            "result": "result", "subscribe": "subscribed", "catalog": "catalog", "programs": "programs"}
+            "result": "result", "subscribe": "subscribed", "catalog": "catalog", "programs": "programs",
+            "sources": "sources"}
 _EVENTS = {"ready", "accepted", "completed", "rejected", "started",
            "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
 
@@ -581,6 +582,56 @@ class SessionClient:
                     raise ProtocolError("invalid_response", session=self.session)
             raise ProtocolError("invalid_response", session=self.session)
 
+    def sources(self):
+        """Read one complete retained source inventory without a writer lease.
+
+        Source programs survive queue clearing and checkpoint restoration. Each
+        source belongs to exactly one original program; validate that complete
+        partition instead of guessing grouping from the source count or queue.
+        A concurrent import fails the read rather than mixing inventory pages.
+        """
+        with self._operation() as deadline:
+            self._connect(deadline)
+            revision = None
+            programs, expected_track = [], 0
+            for offset in range(0, 32, 4):
+                page = self._roundtrip("sources", deadline, offset=offset, source_revision=revision)
+                rows, observed_revision = page.get("source_programs"), page.get("source_revision")
+                if (type(page.get("offset")) is not int or page["offset"] != offset
+                        or type(observed_revision) is not int or not 0 <= observed_revision <= 32
+                        or revision is not None and observed_revision != revision
+                        or type(rows) is not list or len(rows) > 4
+                        or "next_offset" not in page):
+                    raise ProtocolError("invalid_response", session=self.session)
+                if not rows and (offset or observed_revision or page["next_offset"] is not None):
+                    raise ProtocolError("invalid_response", session=self.session)
+                revision = observed_revision
+                for row in rows:
+                    if (type(row) is not dict or set(row) != {
+                            "source_program", "tracks", "segment_frames", "frames"}
+                            or type(row["source_program"]) is not int
+                            or row["source_program"] != expected_track + 1
+                            or type(row["tracks"]) is not list or not 1 <= len(row["tracks"]) <= 32
+                            or any(type(track) is not int for track in row["tracks"])
+                            or row["tracks"] != list(range(expected_track, expected_track + len(row["tracks"])))
+                            or expected_track + len(row["tracks"]) > revision
+                            or type(row["segment_frames"]) is not list
+                            or len(row["segment_frames"]) != len(row["tracks"])
+                            or any(type(frames) is not int or not 1 <= frames <= 1_000_000
+                                   for frames in row["segment_frames"])
+                            or type(row["frames"]) is not int or row["frames"] != sum(row["segment_frames"])):
+                        raise ProtocolError("invalid_response", session=self.session)
+                    expected_track += len(row["tracks"])
+                    programs.append(row)
+                if page["next_offset"] is None:
+                    if expected_track != revision:
+                        raise ProtocolError("invalid_response", session=self.session)
+                    return {"source_revision": revision, "source_programs": programs}
+                if (len(rows) != 4 or expected_track >= revision
+                        or type(page["next_offset"]) is not int or page["next_offset"] != offset + 4):
+                    raise ProtocolError("invalid_response", session=self.session)
+            raise ProtocolError("invalid_response", session=self.session)
+
     def _program_control(self, kind, *, program=None, frame=None, source_program=None,
                          after_program=None, before_program=None, queue_revision=None, seq=None, wait=True):
         if (queue_revision is not None and not _integer(queue_revision, zero=True)
@@ -869,6 +920,7 @@ def main(argv=None):
     commands.add_parser("status", help="read the owner's observed state")
     commands.add_parser("queue", help="read queue metadata")
     commands.add_parser("programs", help="read complete programs at one queue revision")
+    commands.add_parser("sources", help="list retained source programs, including media removed from the queue")
     result = commands.add_parser("result", help="reconcile a sequence without submitting another command")
     result.add_argument("seq", type=int)
     events = commands.add_parser("events", help="read a bounded event prefix through the current cursor")
@@ -911,7 +963,7 @@ def main(argv=None):
         if name == "seek-program":
             navigation.add_argument("frame", type=int, help="position in this program's 48 kHz frames")
         if name == "enqueue-program":
-            navigation.add_argument("source_program", type=int, help="original source program ID from programs")
+            navigation.add_argument("source_program", type=int, help="retained source program ID from sources")
             navigation.add_argument("--after-program", type=int, help="insert after this occurrence (default append)")
         if name == "move-program":
             navigation.add_argument("--before-program", type=int, help="move before this occurrence (default append)")
@@ -958,6 +1010,9 @@ def main(argv=None):
             elif args.operation == "programs":
                 output = {"schema": SCHEMA, "event": "programs", "session": client.session,
                           "programs": client.programs()}
+            elif args.operation == "sources":
+                output = {"schema": SCHEMA, "event": "sources", "session": client.session,
+                          "sources": client.sources()}
             elif args.operation == "result":
                 output = {"schema": SCHEMA, "event": "result", "session": client.session,
                           "seq": args.seq, "result": client.result(args.seq)}
