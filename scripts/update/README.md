@@ -380,8 +380,10 @@ files without publishing successful completion.
 
 Keep the returned `kit_sha256` independently of the kit. It binds the complete
 ordered routes, original step policies, declared backup schemas and preparation
-trust digest. The route record uses `ffw.u02.recovery-route-kit.v1` and has its
-own 128 KiB bound; ordinary bundle descriptors retain their 4 KiB bound. At most
+trust digest. Member-wide backup policies use `ffw.u02.recovery-route-kit.v1`;
+step-specific policies use `ffw.u02.recovery-route-kit.v2` to bind each original
+transition's declaration. Both have a 128 KiB bound; ordinary bundle descriptors
+retain their 4 KiB bound. At most
 32 members, five packages per route and 160 distinct bundles can be retained.
 Payloads are copied in bounded chunks. Original package paths and signing keys
 are not stored, so the kit can be moved and reopened after those paths go offline.
@@ -425,11 +427,47 @@ An already installed held package is an observed peer, not a fresh installation
 request against its floor.
 
 Downgrade consent and any required backup declarations must be supplied again.
-Fresh backup declarations must match the schemas pinned during preparation.
+Fresh backup declarations must match the schemas and policy form pinned during preparation.
 If an actual stored schema is already readable, reopening does not request an
 unnecessary restore. Settings copies and calibration are not archived by this
 command: their contents, durability and revocation history still require
 independent U01 custody checks before restoration.
+
+For a route whose settings schemas change from 5 to 3 to 2 and whose targets
+can read only their respective schemas, pin separate preserved copies:
+
+```bash
+scripts/update/ffw-package prepare-route-kit \
+  --route build/current-schema5 build/bridge-schema3 build/recovery-schema2 \
+  --trust-store .local-real/release-trust.json --output-dir build/settings-recovery-kit \
+  --allow-downgrade --settings-backup-step 1 1 3 --settings-backup-step 1 2 2
+```
+
+`--settings-backup-step MEMBER ROUTE_STEP SCHEMA` binds the copy to an original
+one-based transition, independently of the order in which other members move.
+The v2 kit stores these declarations with the exact signed manifest routes under
+the external kit pin. Member-wide and step-specific declarations may be used for
+different members, but cannot be mixed for the same member.
+
+After independently confirming installation of the bridge at original position
+1, reopen with the remaining transition's **original** index, 2:
+
+```bash
+scripts/update/ffw-package open-route-kit --kit build/settings-recovery-kit \
+  --kit-sha256 "$SAVED_KIT_SHA256" --trust-store .local-real/release-trust.json \
+  --member-state 1 "$BRIDGE_MANIFEST" "$PERSISTED_FLOOR" 3 \
+  --allow-downgrade --settings-backup-step 1 2 2
+```
+
+Do not renumber that declaration to step 1 after resuming. Each supplied member,
+original step and schema must match its pinned declaration before completed
+steps are filtered out. Correct declarations for completed transitions may be
+supplied again, allowing reuse of the full original policy. They do not authorize
+another transition. Required remaining restores need fresh matching declarations;
+already readable observed settings avoid an unnecessary restore. The complete
+remaining route is checked before returning any next step, so a missing backup
+for a later transition refuses the continuation too. Existing v1 kits continue
+to use their original member-wide policy.
 
 The result uses `ffw.u02.recovery-route-selection.v1`. `remaining_steps` gives
 the complete new schedule using the **original** per-member `route_step`
@@ -630,12 +668,33 @@ can be mixed with explicitly permitted downgrades.
 
 Settings checks use the schema written by the preceding release. The existing
 `--settings-backup MEMBER SCHEMA` option declares one preserved schema per
-member, now using the one-based `--route` position. The planner prefers the
-predecessor's stored settings and records a restore only when necessary. If a
-route needs that backup more than once, each restoration appears at its exact
-step. A route needing a different backup schema is refused. The recovery owner
-must independently validate backup bytes and revocation history before every
-restore; this command does not create, migrate or restore settings.
+member, using the one-based `--route` position. For a route needing different
+copies at different transitions, use repeatable
+`--settings-backup-step MEMBER ROUTE_STEP SCHEMA` declarations instead:
+
+```bash
+scripts/update/ffw-package plan-recovery --trust-store .local-real/release-trust.json \
+  --route build/current-schema5 build/bridge-schema3 build/recovery-schema2 \
+  --allow-downgrade --settings-backup-step 1 1 3 --settings-backup-step 1 2 2
+```
+
+This example can recover from settings schema 5 through a schema-3-only bridge
+to a schema-2-only target using independently preserved copies of schemas 3 and
+2. The Python route APIs accept `step_settings_backups={(1, 1): 3, (1, 2): 2}`.
+The first tuple element identifies the member; the second identifies its
+original one-based transition. Declaration order does not change scheduling.
+
+The planner prefers the predecessor's stored settings and records a restore
+only when necessary. A member-wide backup can be reused at several transitions;
+each step-specific backup applies only to its named transition. Missing or
+incompatible required copies refuse the complete route. Duplicate step keys,
+nonexistent or held-member steps, invalid schemas and mixed policy forms for the
+same member are rejected. Other members may independently use the member-wide
+form. Step-specific declarations are route-only and cannot be used with direct
+`--member` recovery. There are at most 128 declarations, one per possible
+transition. The recovery owner must independently validate backup bytes and
+revocation history before every restore; these declarations do not create,
+migrate, validate or restore settings bytes.
 
 Route input produces `ffw.u02.recovery-migration.v1`. `members` binds each
 member to `route_manifest_sha256` in supplied order. Each occurrence in

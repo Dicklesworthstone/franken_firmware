@@ -22,9 +22,13 @@ from ffw_package import (
     _external_trust_store, _identity, _json_bytes, _read_exact,
     _recovery_migration_plan, _regular, _verified_routes, _write_new, verify_bundle,
 )
-from ffw_rollout import MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, validate_recovery_policy, validate_routes
+from ffw_rollout import (
+    MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, validate_recovery_policy,
+    validate_routes, validate_step_settings_backups,
+)
 
 ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v1"
+STEP_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v2"
 MAX_ROUTE_KIT_RECORD = 128 * 1024
 _STEP_FIELDS = {
     "member", "route_step", "current_manifest_sha256", "target_manifest_sha256",
@@ -74,6 +78,30 @@ def _backups(records: Any, count: int) -> dict[int, int]:
     return result
 
 
+def _step_backups(
+    records: Any, routes: list[list[str]], backups: dict[int, int],
+) -> dict[tuple[int, int], int]:
+    """Read declarations against original routes, including completed steps."""
+    if (not isinstance(records, list)
+            or not 1 <= len(records) <= sum(len(route) - 1 for route in routes)):
+        raise PackageError("invalid_kit")
+    result = {}
+    for entry in records:
+        if not isinstance(entry, dict) or set(entry) != {"member", "route_step", "schema"}:
+            raise PackageError("invalid_kit")
+        member, step = entry["member"], entry["route_step"]
+        if type(member) is not int or type(step) is not int or (member, step) in result:
+            raise PackageError("invalid_kit")
+        result[(member, step)] = entry["schema"]
+    try:
+        validate_step_settings_backups(
+            len(routes), backups, result, route_lengths=[len(route) for route in routes],
+        )
+    except RolloutError:
+        raise PackageError("invalid_kit") from None
+    return result
+
+
 def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
     """Replay all recorded route indices; no saved step is executable authority."""
     if len(raw) > MAX_ROUTE_KIT_RECORD:
@@ -81,10 +109,13 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
     if hashlib.sha256(raw).hexdigest() != expected:
         raise PackageError("kit_digest_mismatch")
     record = strict_json(raw)
-    if (not isinstance(record, dict)
-            or set(record) != {"schema", "prepared_with_trust_sha256", "allow_downgrade",
-                              "settings_backups", "plan"}
-            or record["schema"] != ROUTE_KIT_SCHEMA
+    if not isinstance(record, dict):
+        raise PackageError("invalid_kit")
+    schema = record.get("schema")
+    fields = {"schema", "prepared_with_trust_sha256", "allow_downgrade", "settings_backups", "plan"}
+    if schema == STEP_ROUTE_KIT_SCHEMA:
+        fields.add("step_settings_backups")
+    if (set(record) != fields or schema not in (ROUTE_KIT_SCHEMA, STEP_ROUTE_KIT_SCHEMA)
             or not _digest(record["prepared_with_trust_sha256"])
             or type(record["allow_downgrade"]) is not bool):
         raise PackageError("invalid_kit")
@@ -111,6 +142,8 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
             raise PackageError("invalid_kit")
         routes.append(route)
     backups = _backups(record["settings_backups"], len(routes))
+    step_backups = (_step_backups(record["step_settings_backups"], routes, backups)
+                    if schema == STEP_ROUTE_KIT_SCHEMA else {})
     order, steps = plan["recovery_order"], plan["steps"]
     if (not isinstance(order, list) or not isinstance(steps, list)
             or len(order) != sum(len(route) - 1 for route in routes) or len(steps) != len(order)):
@@ -129,7 +162,8 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
                 or (step["downgrade"] and not record["allow_downgrade"])):
             raise PackageError("invalid_kit")
         restore = step["settings_restore_schema"]
-        if restore is not None and (type(restore) is not int or restore != backups.get(member)):
+        declared = step_backups.get((member, position + 1), backups.get(member))
+        if restore is not None and (type(restore) is not int or restore != declared):
             raise PackageError("invalid_kit")
         positions[member - 1] += 1
     if positions != [len(route) - 1 for route in routes]:
@@ -140,11 +174,16 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
 def prepare_route_kit(
     routes: list[list[str]], output: str, trust_store: str, *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
     """Copy every verified release, once per digest, before publishing a kit."""
     validate_routes(routes)
     backups = {} if settings_backups is None else settings_backups
+    step_backups = {} if step_settings_backups is None else step_settings_backups
     validate_recovery_policy(len(routes), allow_downgrade, backups)
+    validate_step_settings_backups(
+        len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
+    )
     try:
         with _external_trust_store(trust_store, Crypto()) as trust, contextlib.ExitStack() as custody:
             digest, verified = _verified_routes(routes, trust_store)
@@ -152,13 +191,20 @@ def prepare_route_kit(
                 raise PackageError("input_changed")
             plan = _recovery_migration_plan(
                 verified, digest, allow_downgrade=allow_downgrade, settings_backups=backups,
+                step_settings_backups=step_backups,
             )
             record = {
-                "schema": ROUTE_KIT_SCHEMA, "prepared_with_trust_sha256": digest,
+                "schema": STEP_ROUTE_KIT_SCHEMA if step_backups else ROUTE_KIT_SCHEMA,
+                "prepared_with_trust_sha256": digest,
                 "allow_downgrade": allow_downgrade,
                 "settings_backups": [{"member": m, "schema": backups[m]} for m in sorted(backups)],
                 "plan": plan,
             }
+            if step_backups:
+                record["step_settings_backups"] = [
+                    {"member": member, "route_step": step, "schema": step_backups[(member, step)]}
+                    for member, step in sorted(step_backups)
+                ]
             data = _json_bytes(record)
             pin = hashlib.sha256(data).hexdigest()
             _check_record(data, pin)
@@ -233,13 +279,16 @@ def _observed(states: Any) -> None:
 def open_route_kit(
     directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
     """Select the next copied release only after admitting the complete suffix."""
     _observed(states)
     if not _digest(expected):
         raise PackageError("invalid_kit_policy")
     backups = {} if settings_backups is None else settings_backups
+    step_backups = {} if step_settings_backups is None else step_settings_backups
     validate_recovery_policy(len(states), allow_downgrade, backups)
+    validate_step_settings_backups(len(states), backups, step_backups)
     try:
         with (
             _directory(directory) as kit_dir,
@@ -253,8 +302,17 @@ def open_route_kit(
             bindings = record["plan"]["members"]
             if len(states) != len(bindings):
                 raise PackageError("member_state_count_mismatch")
+            original_routes = [binding["route_manifest_sha256"] for binding in bindings]
+            validate_step_settings_backups(
+                len(bindings), backups, step_backups,
+                route_lengths=[len(route) for route in original_routes],
+            )
             declared = _backups(record["settings_backups"], len(bindings))
-            if any(declared.get(member) != schema for member, schema in backups.items()):
+            declared_steps = (_step_backups(record["step_settings_backups"], original_routes, declared)
+                              if record["schema"] == STEP_ROUTE_KIT_SCHEMA else {})
+            if (any(declared.get(member) != schema for member, schema in backups.items())
+                    or any(declared_steps.get(identity) != schema
+                           for identity, schema in step_backups.items())):
                 raise PackageError("kit_backup_mismatch")
             all_hashes = {digest for binding in bindings for digest in binding["route_manifest_sha256"]}
             suffixes = []
@@ -287,9 +345,18 @@ def open_route_kit(
                      "settings_schema": state["settings_schema"]},
                     *receipts[1:],
                 ])
+            # Fresh consent is matched to original pinned identities before
+            # completed declarations are discarded. Only the private suffix
+            # planner uses local indices; public receipts keep original steps.
+            remaining_backups = {
+                (member, step - states[member - 1]["route_position"]): schema
+                for (member, step), schema in step_backups.items()
+                if step > states[member - 1]["route_position"]
+            }
             plan = _recovery_migration_plan(
                 planning, digest, allow_downgrade=allow_downgrade and record["allow_downgrade"],
                 settings_backups=backups,
+                step_settings_backups=remaining_backups,
             )
             steps = []
             for step in plan["steps"]:

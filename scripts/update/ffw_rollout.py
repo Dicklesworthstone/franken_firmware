@@ -234,6 +234,36 @@ def validate_recovery_policy(
             raise RolloutError("invalid_settings_backup_schema", member)
 
 
+def validate_step_settings_backups(
+    members: int, settings_backups: dict[int, int],
+    step_settings_backups: dict[tuple[int, int], int], *,
+    route_lengths: Sequence[int] | None = None,
+) -> None:
+    """Bind bounded declarations to exact transitions, never list offsets.
+
+    Reopening first checks types and global bounds before file I/O, then checks
+    actual route lengths from the pinned record before verifying any packages.
+    A member uses either its legacy backup or individual step declarations.
+    """
+    if not isinstance(step_settings_backups, dict):
+        raise RolloutError("invalid_recovery_policy")
+    if len(step_settings_backups) > members * (MAX_ROUTE_IMAGES - 1):
+        raise RolloutError("invalid_settings_backup_step")
+    for identity, schema in step_settings_backups.items():
+        if type(identity) is not tuple or len(identity) != 2:
+            raise RolloutError("invalid_settings_backup_step")
+        member, step = identity
+        if type(member) is not int or not 1 <= member <= members:
+            raise RolloutError("invalid_settings_backup_member")
+        if (type(step) is not int or not 1 <= step < MAX_ROUTE_IMAGES
+                or route_lengths is not None and step >= route_lengths[member - 1]):
+            raise RolloutError("invalid_settings_backup_step", member)
+        if type(schema) is not int or not 1 <= schema < 1 << 16:
+            raise RolloutError("invalid_settings_backup_schema", member)
+        if member in settings_backups:
+            raise RolloutError("conflicting_settings_backup", member)
+
+
 def recovery_order(
     pairs: list[tuple[dict[str, Any], dict[str, Any]]], *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
@@ -284,6 +314,7 @@ def _check_recovery_step(
 def recovery_migration_order(
     routes: list[list[dict[str, Any]]], *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> tuple[list[int], dict[tuple[int, int], int]]:
     """Interleave explicit recovery routes, admitting every intermediate release.
 
@@ -292,21 +323,28 @@ def recovery_migration_order(
     that route). A single-package route holds a member; adjacent releases must
     differ. Every transition uses the settings written by its predecessor,
     never the initial schema, and may not lower that predecessor's security
-    version. Thus a bridge cannot waive a raised security floor. A declared
-    backup can be reused only at steps that explicitly appear in the result;
-    its bytes, current validity and safe restoration remain external to this
-    package preflight.
+    version. Thus a bridge cannot waive a raised security floor. A member may
+    retain one legacy backup schema or declare different schemas for exact
+    transitions. Only necessary restores appear in the result; backup bytes,
+    current validity and safe restoration remain external to this preflight.
     """
     validate_routes(routes)
     backups = {} if settings_backups is None else settings_backups
+    step_backups = {} if step_settings_backups is None else step_settings_backups
     validate_recovery_policy(len(routes), allow_downgrade, backups)
+    validate_step_settings_backups(
+        len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
+    )
     _check_group([(route[0], route[-1]) for route in routes], "target")
     restores = {}
     for member, route in enumerate(routes, 1):
         for step, (current, target) in enumerate(zip(route, route[1:]), 1):
             if len(routes) > 1 and "synchronized_groups" not in target["features"]:
                 raise RolloutError("route_group_feature_missing", member)
-            backup = _check_recovery_step(member, current, target, allow_downgrade, backups.get(member))
+            backup = _check_recovery_step(
+                member, current, target, allow_downgrade,
+                step_backups.get((member, step), backups.get(member)),
+            )
             if backup is not None:
                 restores[(member, step)] = backup
     return _route_order(

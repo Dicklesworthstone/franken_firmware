@@ -33,8 +33,9 @@ from ffw_manifest import (
 )
 
 from ffw_rollout import (
-    MAX_MEMBERS, RolloutError, migration_order, recovery_migration_order,
+    MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, migration_order, recovery_migration_order,
     recovery_order, upgrade_order, validate_recovery_policy, validate_routes,
+    validate_step_settings_backups,
 )
 from ffw_trust import MAX_TRUST_STORE, TrustStore, parse_trust_store
 
@@ -628,24 +629,32 @@ def plan_recovery(
 def plan_recovery_migration(
     routes: list[list[str]], trust_store: str, *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
     """Verify and schedule complete recovery routes, with explicit step policies."""
     validate_routes(routes)
     backups = {} if settings_backups is None else settings_backups
+    step_backups = {} if step_settings_backups is None else step_settings_backups
     validate_recovery_policy(len(routes), allow_downgrade, backups)
+    validate_step_settings_backups(
+        len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
+    )
     digest, verified = _verified_routes(routes, trust_store)
     return _recovery_migration_plan(
         verified, digest, allow_downgrade=allow_downgrade, settings_backups=backups,
+        step_settings_backups=step_backups,
     )
 
 
 def _recovery_migration_plan(
     verified: list[list[dict[str, Any]]], digest: str, *,
     allow_downgrade: bool, settings_backups: dict[int, int],
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
     """Format one admitted schedule for package planning and saved kit replay."""
     order, restores = recovery_migration_order(
         verified, allow_downgrade=allow_downgrade, settings_backups=settings_backups,
+        step_settings_backups=step_settings_backups,
     )
     positions = [0] * len(verified)
     steps = []
@@ -813,12 +822,19 @@ def main(argv: list[str] | None = None) -> int:
             metavar=("MEMBER", "SCHEMA"),
             help="Declare a preserved settings schema for one member (1-based); repeat for other members.",
         )
+        command.add_argument(
+            "--settings-backup-step", action="append", nargs=3, type=int, default=[],
+            metavar=("MEMBER", "STEP", "SCHEMA"),
+            help="Declare a backup for one original route transition (1-based); cannot mix styles for one member.",
+        )
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
     try:
         args = parser.parse_args(argv)
         if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit"):
+            if args.command == "plan-recovery" and args.member is not None and args.settings_backup_step:
+                raise PackageError("invalid_arguments")
             backups = {}
             if len(args.settings_backup) > MAX_MEMBERS:
                 raise RolloutError("invalid_settings_backup_member")
@@ -826,12 +842,20 @@ def main(argv: list[str] | None = None) -> int:
                 if member in backups:
                     raise RolloutError("duplicate_settings_backup")
                 backups[member] = schema
+            step_backups = {}
+            if len(args.settings_backup_step) > MAX_MEMBERS * (MAX_ROUTE_IMAGES - 1):
+                raise RolloutError("invalid_settings_backup_step")
+            for member, step, schema in args.settings_backup_step:
+                if (member, step) in step_backups:
+                    raise RolloutError("duplicate_settings_backup_step")
+                step_backups[(member, step)] = schema
         if args.command == "prepare-route-kit":
             from ffw_route_kit import prepare_route_kit
 
             result = prepare_route_kit(
                 args.route, args.output_dir, args.trust_store,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
+                step_settings_backups=step_backups,
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
@@ -851,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             result = open_route_kit(
                 args.kit, args.trust_store, args.kit_sha256, states,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
+                step_settings_backups=step_backups,
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
@@ -882,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
             result = planner(
                 members, args.trust_store,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
+                **({"step_settings_backups": step_backups} if args.route is not None else {}),
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
