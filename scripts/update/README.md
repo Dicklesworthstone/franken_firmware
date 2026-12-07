@@ -695,6 +695,40 @@ to original step 2. Completed-only copies may be retired; a copy needed again
 later remains mandatory. Ordinary `open-route-kit` also checks v4 copies and
 returns their bindings without creating a journal.
 
+### Bind recovery to the native journal's update state
+
+For a current journal maintained by the native U02 engine, add
+`--require-journal-update-state` to `restore-route-settings`. It works with
+either `--journal-profile standard` or `--journal-profile fleet`. The check
+runs under the same exclusive journal lock used to prepare the settings copy:
+
+- The committed `u02.inst` record must match every installed-summary field
+  and the manifest digest of the authenticated package at the observed route
+  position. A matching digest alone is insufficient.
+- The actual `u02.floor` monotonic mark must equal the supplied security-floor
+  observation. A missing mark means zero, as in the native engine.
+- Any `u02.upd` record refuses with `journal_update_owner_required`. The native
+  owner must resolve an outstanding update or trial before preparing a settings
+  copy; this command does not interpret or clear that transaction.
+- An existing `u02.fail` record must have the native version and length. If its
+  digest appears anywhere in this member's remaining route, preparation refuses
+  with `candidate_previously_failed`, even when the failed release is a later
+  transition. A valid unrelated failure is retained.
+
+Missing installed state, malformed records, an installed-summary mismatch or
+a floor mismatch refuses before output creation. Successful receipts add
+`settings_restore.journal_update_state` containing
+`installed_manifest_sha256`, `security_floor` and `failed_manifest_sha256`
+(null when no failed marker exists). All update records, monotonic marks and
+other non-settings namespaces remain unchanged in the prepared journal.
+
+The flag binds only the selected member's supplied journal. Observations for
+other members still come from the caller, and the actual application settings
+schema remains an independent observation: an installed firmware summary does
+not prove which schema is currently stored. A prepared journal does not confirm
+installation or advance native update state. Without the flag, the existing
+generic-journal behavior and receipt remain unchanged.
+
 ## Plan a rolling group update
 
 Use `plan-rollout` to find an order in which a group can take signed updates

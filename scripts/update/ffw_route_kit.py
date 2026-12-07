@@ -32,6 +32,7 @@ from ffw_rollout import (
     validate_routes, validate_step_settings_backups,
 )
 from ffw_settings import MAX_SETTINGS_BACKUP_BYTES, SettingsBackup, _profile, restore_settings_copy
+from ffw_update_state import UpdateStatePolicy
 
 ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v1"
 STEP_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v2"
@@ -522,6 +523,7 @@ def restore_route_settings(
     directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
     member: int, current_journal: str, output: str, expected_journal_sha256: str,
     journal_profile="standard",
+    require_journal_update_state: bool = False,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
@@ -530,15 +532,20 @@ def restore_route_settings(
     The caller independently identifies and pins that member's stopped journal.
     All remaining releases and settings copies are admitted before an output is
     created. The original journal, route kit and runtime remain untouched.
+    Optional native update binding checks installed claims, floor and recovery
+    state under that journal's lock; actual settings schema remains a separate
+    observation.
     """
     _profile(journal_profile)
     _observed(states)
-    if type(member) is not int or not 1 <= member <= len(states) or not _digest(expected_journal_sha256):
+    if (type(member) is not int or not 1 <= member <= len(states) or not _digest(expected_journal_sha256)
+            or type(require_journal_update_state) is not bool):
         raise PackageError("invalid_kit_policy")
     return _open_route_kit(
         directory, trust_store, expected, states, allow_downgrade=allow_downgrade,
         settings_backups=settings_backups, step_settings_backups=step_settings_backups,
-        restore=(member, current_journal, output, expected_journal_sha256, journal_profile),
+        restore=(member, current_journal, output, expected_journal_sha256, journal_profile,
+                 require_journal_update_state),
     )
 
 
@@ -567,7 +574,7 @@ def _open_route_kit(
     directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
-    restore: tuple[int, str, str, str, str] | None = None,
+    restore: tuple[int, str, str, str, str, bool] | None = None,
 ) -> dict[str, Any]:
     _observed(states)
     if not _digest(expected):
@@ -710,9 +717,15 @@ def _open_route_kit(
                     raise PackageError("settings_copy_required")
                 if next_step is None or next_step["settings_restore_schema"] is None:
                     raise PackageError("settings_restore_not_required")
-                member, current_journal, output, expected_journal_sha256, journal_profile = restore
+                member, current_journal, output, expected_journal_sha256, journal_profile, bind_update = restore
                 if member != next_step["member"]:
                     raise PackageError("settings_restore_member_mismatch")
+                update_policy = None
+                if bind_update:
+                    update_policy = UpdateStatePolicy.from_verified(
+                        verified[member - 1][0], states[member - 1]["security_floor"],
+                        [release["manifest_sha256"] for release in verified[member - 1][1:]],
+                    )
                 destination = Path(os.path.abspath(output))
                 with _directory(destination.parent) as parent:
                     _outside_kit(parent, kit_dir)
@@ -721,6 +734,7 @@ def _open_route_kit(
                         expected_journal_sha256=expected_journal_sha256,
                         journal_profile=journal_profile,
                         _output_directory=parent,
+                        _update_state_policy=update_policy,
                     )
                 result.update(schema="ffw.u02.recovery-route-settings.v1", status="prepared",
                               settings_restore=restored)

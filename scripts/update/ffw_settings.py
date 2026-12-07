@@ -19,6 +19,7 @@ import zlib
 from ffw_errors import PackageError
 from ffw_manifest import strict_json
 from ffw_package import _check_stable, _directory, _json_bytes, _read_exact, _regular
+from ffw_update_state import UpdateStatePolicy
 
 
 SETTINGS_BACKUP_SCHEMA = "ffw.u01.settings-backup.v1"
@@ -457,21 +458,26 @@ def export_settings_backup(journal, output, *, settings_schema: int,
 
 def restore_settings_copy(current, output, backup: SettingsBackup, *,
                           expected_journal_sha256: str, journal_profile="standard",
-                          _output_directory: int | None = None) -> dict:
+                          _output_directory: int | None = None,
+                          _update_state_policy: UpdateStatePolicy | None = None) -> dict:
     _profile(journal_profile)
     _pin(expected_journal_sha256)
     if type(backup) is not SettingsBackup:
         raise PackageError("invalid_settings_backup")
+    if _update_state_policy is not None and type(_update_state_policy) is not UpdateStatePolicy:
+        raise PackageError("invalid_journal_update_policy")
     encoded = backup.to_bytes()
     try:
         with _locked_journal(current, expected_journal_sha256, journal_profile=journal_profile) as raw:
+            binding = (None if _update_state_policy is None else
+                       _update_state_policy.check(_journal(raw, journal_profile=journal_profile).state))
             restored = restore_journal(raw, backup, journal_profile=journal_profile)
             state = _journal(restored, journal_profile=journal_profile)
             if _output_directory is None:
                 _publish(output, restored)
             else:
                 _publish(output, restored, _output_directory=_output_directory)
-            return {"schema": SETTINGS_RESULT_SCHEMA, "status": "restored",
+            result = {"schema": SETTINGS_RESULT_SCHEMA, "status": "restored",
                     "current_journal_sha256": expected_journal_sha256,
                     "backup_sha256": hashlib.sha256(encoded).hexdigest(),
                     "restored_journal_sha256": hashlib.sha256(restored).hexdigest(),
@@ -479,6 +485,9 @@ def restore_settings_copy(current, output, backup: SettingsBackup, *,
                     "settings_count": len(backup.settings), "generation": state.generation,
                     "sequence": state.next_sequence - 1, "changed": restored != raw,
                     "device_admission": "not_evaluated"}
+            if binding is not None:
+                result["journal_update_state"] = binding
+            return result
     except (OSError, ValueError, TypeError, OverflowError):
         raise PackageError("settings_io_failed") from None
 

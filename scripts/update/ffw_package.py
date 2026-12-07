@@ -873,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     route_restore.add_argument("--member", required=True, type=int,
                               help="The owner of the current journal; must be the next selected member.")
+    route_restore.add_argument("--require-journal-update-state", action="store_true",
+                               help="Bind the selected member's native installed image, security floor and failed-candidate state to the admitted route.")
     settings_export = commands.add_parser("export-settings-backup", allow_abbrev=False)
     settings_export.add_argument("--settings-schema", required=True, type=int,
                                  help="Independently known application schema of the journal's settings.")
@@ -1001,7 +1003,8 @@ def main(argv: list[str] | None = None) -> int:
             select = restore_route_settings if args.command == "restore-route-settings" else open_route_kit
             restore_options = ({"member": args.member, "current_journal": args.journal,
                                 "output": args.output, "expected_journal_sha256": args.journal_sha256,
-                                "journal_profile": args.journal_profile}
+                                "journal_profile": args.journal_profile,
+                                "require_journal_update_state": args.require_journal_update_state}
                                if args.command == "restore-route-settings" else {})
             result = select(
                 args.kit, args.trust_store, args.kit_sha256, states,
