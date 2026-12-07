@@ -46,6 +46,7 @@ _REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
             "sources": "sources"}
 _EVENTS = {"ready", "accepted", "completed", "rejected", "started",
            "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
+_REPEAT_MODES = ("off", "program", "queue")
 
 
 class ClientError(ValueError):
@@ -872,6 +873,19 @@ class SessionClient:
         """
         return self.command({"command": "halt"}, seq=seq, wait=wait)
 
+    def _check_repeat(self, mode):
+        if type(mode) is not str or mode not in _REPEAT_MODES:
+            raise ClientError("invalid_repeat_mode", session=self.session)
+
+    def set_repeat(self, mode, *, seq=None, wait=True):
+        """Set natural-completion behavior without interrupting current audio.
+
+        ``off`` finishes the queue, ``program`` repeats the current complete
+        program, and ``queue`` wraps after the final queued program. Completion
+        acknowledges the policy change; it does not start, stop or seek audio.
+        """
+        return self.command({"command": "set_repeat", "mode": mode}, seq=seq, wait=wait)
+
     def clear_queue(self, *, seq=None, wait=True):
         """Clear queued occurrences after observed STOP, retaining admitted sources.
 
@@ -909,6 +923,8 @@ class SessionClient:
         if (not isinstance(payload, dict) or "seq" in payload
                 or not isinstance(payload.get("command"), str) or type(wait) is not bool):
             raise ClientError("invalid_command", session=self.session)
+        if payload["command"] == "set_repeat":
+            self._check_repeat(payload.get("mode"))
         try:
             encoded = _encode(payload)
             payload = _decode(encoded)
@@ -994,6 +1010,10 @@ def main(argv=None):
     halt = commands.add_parser("halt", help="stop and rewind the current program while keeping the owner available")
     halt.add_argument("--seq", type=int, help="retry the exact halt request in the expected session")
     halt.add_argument("--no-wait", action="store_true", help="return command admission only")
+    repeat = commands.add_parser("set-repeat", help="set repeat behavior at natural program or queue completion")
+    repeat.add_argument("mode", choices=_REPEAT_MODES)
+    repeat.add_argument("--seq", type=int, help="retry the exact repeat request in the expected session")
+    repeat.add_argument("--no-wait", action="store_true", help="return command admission only")
     clear = commands.add_parser("clear-queue", help="stop and clear the queue while retaining the owner and sources")
     clear.add_argument("--seq", type=int, help="retry the exact clear command in the expected session")
     clear.add_argument("--no-wait", action="store_true", help="return admission before receiver STOP completes")
@@ -1073,6 +1093,8 @@ def main(argv=None):
             client._check_import_cancel(args.import_seq)
         elif isinstance(payload, dict) and payload.get("command") == "cancel_import":
             client._check_import_cancel(payload.get("import_seq"))
+        if isinstance(payload, dict) and payload.get("command") == "set_repeat":
+            client._check_repeat(payload.get("mode"))
         with client:
             if args.operation == "status":
                 output = {"schema": SCHEMA, "event": "state", "session": client.session,
@@ -1096,6 +1118,10 @@ def main(argv=None):
                 output = client.events(args.after, wait_timeout=args.wait)
             elif args.operation == "halt":
                 output = client.halt(seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "set-repeat":
+                output = client.set_repeat(args.mode, seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation == "clear-queue":

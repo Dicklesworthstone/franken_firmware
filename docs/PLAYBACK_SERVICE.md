@@ -176,6 +176,36 @@ cannot stop a later attempt. An unconfirmed STOP still fails the owner; only a
 completed halt establishes a reusable paused session. To end the service, use
 the terminal `stop` command.
 
+### Repeat the current song or queue
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  set-repeat program
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  set-repeat queue
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  set-repeat off
+```
+
+The Python method is `client.set_repeat(mode, seq=None, wait=True)`. `program`
+repeats the complete current logical occurrence after its last segment;
+`queue` wraps after the final entry; `off` restores ordinary queue completion.
+The command changes policy without stopping, seeking or starting audio, and
+is also usable on an empty or ended owner. It uses the normal writer lease,
+instance fencing, `--no-wait` and exact `--seq` retry rules.
+
+Completion reports `effect: "repeat_changed"`, the chosen `repeat` and whether
+it `changed`. This acknowledges the policy, not a new playback START. A retry
+replays its original receipt without reapplying an older mode. Status and
+events expose the current policy. Checkpoint/restore preserves it while
+remaining paused; older checkpoints default to `off`.
+
+Explicit pause, halt, selection and stop retain their ordinary behavior.
+Failures and interrupted attempts never trigger a repeat. The existing finite
+receiver runs, rebuffering and 256-attempt session limit still apply. See
+[repeat behavior](PLAYBACK_SESSION.md#repeat-a-song-or-the-queue) for occurrence
+boundaries and queue revisions.
+
 ### Clear playback and keep the service
 
 Use `clear-queue` to return to a paused empty queue without replacing the owner:

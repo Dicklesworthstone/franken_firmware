@@ -253,6 +253,7 @@ the 32-source inventory and retained-byte limits still apply.
 | `play` / `resume` | Start the selected excerpt at the known paused position, using fresh transport keys, stream identity and a common future anchor. |
 | `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
 | `halt` | Confirm receiver STOP and rewind the current logical program to its first frame, keeping the owner paused and available. |
+| `set_repeat` with `mode` | Set natural-completion behavior to `off`, `program`, or `queue` without interrupting the current attempt. |
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
 | `seek_queue` with `frame` and optional `queue_revision` | Seek in the complete current queue at 48,000 frames per second. Repeated entries count separately. A revision mismatch rejects a stale view. Active output must confirm STOP before a successor starts. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
@@ -319,6 +320,48 @@ unconfirmed stop terminates the owner with failure and prevents a successor.
 `stop`, stdin closure and signals retain their terminal behavior.
 With `--checkpoint-on-stop`, the checkpoint is written on terminal shutdown,
 not on `halt`.
+
+## Repeat a song or the queue
+
+Set repeat policy independently of play, pause and selection:
+
+```json
+{"seq":21,"command":"set_repeat","mode":"program"}
+```
+
+| Mode | Behavior after successful natural completion |
+|---|---|
+| `off` | Advance normally, then end after the final queue entry. This is the default. |
+| `program` | Finish every remaining segment of the current logical occurrence, then select its first segment at frame zero and play it again. |
+| `queue` | Advance normally, then select the first queued entry at frame zero after the final entry completes. |
+
+Program repeat uses the current committed occurrence, so a song split into
+ten-second segments repeats as a song. If explicit segment edits split it into
+separate occurrences, repeat follows the occurrence shown by `programs`.
+Repeated occurrences keep their existing entry and source IDs; no new sources
+are decoded or enqueued. Each receiver run still has a fresh transport identity
+and a rebuffer interval.
+
+`set_repeat` accepts only the three exact strings and completes with
+`effect: "repeat_changed"`, `repeat` and a boolean `changed`. Repeating the
+current mode succeeds with `changed: false`. Status, lifecycle events and
+terminal command receipts expose `repeat`; retained retries and `result`
+reconciliation preserve the originally observed policy. The setting itself
+does not change the queue revision. Automatic advance or wrap to another entry
+uses the ordinary selection revision rules.
+
+Policy changes are allowed while playing, paused, ended or empty. They do not
+stop receivers, seek, start an ended queue or supersede a pending prepared
+replacement. Explicit next, previous, selection, seek, pause, halt, clear and
+stop retain their existing behavior. Only clean natural completion can repeat;
+an interrupted or failed attempt never loops automatically. The existing
+256-attempt owner limit remains in force, including repeated runs.
+
+Orderly checkpoint/restore retains repeat policy and the selected program and
+cursor. Restoration remains paused; the policy takes effect after an explicit
+play or resume. Older checkpoints without this field restore with `off`.
+The attached client exposes the same setting through
+[`set-repeat`](PLAYBACK_SERVICE.md#repeat-the-current-song-or-queue).
 
 ## Clear the queue and choose again
 

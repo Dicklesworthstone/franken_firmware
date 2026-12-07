@@ -298,9 +298,14 @@ def _artifact(root, relative, limit):
 
 def _state(value):
     fields = {"schema", "tracks", "queue", "mix", "selection", "frame", "storage", "history"}
-    if (type(value) is not dict or set(value) not in (fields, fields | {"programs"})
+    if (type(value) is not dict or not fields <= set(value) <= fields | {"programs", "repeat"}
             or value["schema"] != SCHEMA or type(value["tracks"]) is not list
             or not 0 <= len(value["tracks"]) <= MAX_TRACKS):
+        raise CheckpointError("invalid_checkpoint_state")
+    # Preserve legacy manifests exactly: their missing repeat policy is treated
+    # as off by the owner, without rewriting their saved shape or digest.
+    if "repeat" in value and (type(value["repeat"]) is not str
+                              or value["repeat"] not in {"off", "program", "queue"}):
         raise CheckpointError("invalid_checkpoint_state")
     paths = set()
     for track in value["tracks"]:

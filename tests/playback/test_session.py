@@ -137,7 +137,8 @@ class SessionTests(unittest.TestCase):
                     [command(1, "play"), command(2, "seek", frame=800), command(3, "play")], [stop])
                 self.assertEqual(result, 1)
                 self.assertEqual(len(playback.calls), 1)
-                self.assertEqual(events[-1], {"event": "failed", "reason": "stop_unconfirmed", "stop_confirmed": False})
+                self.assertEqual(events[-1], {"event": "failed", "repeat": "off",
+                                              "reason": "stop_unconfirmed", "stop_confirmed": False})
 
     def test_next_and_previous_preserve_offsets_and_fence_every_attempt(self):
         tracks = (session.Track(Path("first.wav"), 37, 1000), session.Track(Path("second.wav"), 29, 900))
@@ -173,7 +174,7 @@ class SessionTests(unittest.TestCase):
         result, events, playback, _ = self.run_owner([command(1, "play")], [256])
         self.assertEqual(result, 0)
         self.assertEqual(playback.order, ["start", "observed_stop"])
-        self.assertEqual(events[-1], {"event": "stopped", "stop_confirmed": True, "reason": "eof"})
+        self.assertEqual(events[-1], {"event": "stopped", "repeat": "off", "stop_confirmed": True, "reason": "eof"})
 
     def test_malformed_commands_and_out_of_range_seek_never_mutate_queue(self):
         values = [None, True, [], {"seq": 1, "command": []}, command(2, "seek", frame=True),

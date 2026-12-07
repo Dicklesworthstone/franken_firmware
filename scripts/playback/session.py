@@ -85,6 +85,7 @@ COMMAND_FIELDS = {
     "import_rtp": {"path", "rate", "payload_type", "after"},
     "cancel_import": {"import_seq"},
     "clear_queue": set(),
+    "set_repeat": {"mode"},
 }
 
 
@@ -415,6 +416,7 @@ class Session:
         self.commands, self.events, self.signals = commands, events, signals
         self.play = group.play if play is None else play
         self.frame, self.state = (0 if self.queue.entries else None), "paused"
+        self.repeat = "off"
         self.sequence = self.command_count = self.attempt = 0
         self.transition = self.start_command = None
         self.pending_queue = None
@@ -439,12 +441,15 @@ class Session:
                 groups, frames=tuple(track.frames for track in self.tracks))
             self.mixer = None if restored["mix"] is None else SessionMix.restore_state(restored["mix"])
             self.frame = restored["frame"]
+            self.repeat = restored.get("repeat", "off")
+            if type(self.repeat) is not str or self.repeat not in {"off", "program", "queue"}:
+                raise SessionError("invalid_repeat_mode")
             history = restored["history"]
             self.failure_count, self.last_failure = history["failure_count"], history["last_failure"]
             self.previous_exit_code = history["exit_code"]
 
     def emit(self, event, **details):
-        self.events.emit({"event": event, **details})
+        self.events.emit({"event": event, "repeat": self.repeat, **details})
 
     @property
     def track(self):
@@ -581,7 +586,7 @@ class Session:
         frame = None if self.state in {"playing", "failed"} else self.frame
         program = self.programs.current(self.queue)
         if program is None:
-            return {"state": self.state, "track": None,
+            return {"state": self.state, "repeat": self.repeat, "track": None,
                     "group_id": self.options.get("group_id"),
                     "entry": None, "queue_index": None, "queue_revision": self.queue.revision,
                     "frame": None, "queue_frame": None, "queue_frames": 0,
@@ -596,7 +601,7 @@ class Session:
         for entry, start, end in self.queue_ranges():
             if entry == self.queue.current_id and frame is not None:
                 queue_frame = start + frame
-        return {"state": self.state, "track": self.track,
+        return {"state": self.state, "repeat": self.repeat, "track": self.track,
                 "group_id": self.options.get("group_id"),
                 "entry": self.queue.current_id, "queue_index": self.queue.current_index,
                 "queue_revision": self.queue.revision,
@@ -688,7 +693,7 @@ class Session:
             return None
         # Never recursively embed earlier result queries. The projection stays
         # bounded regardless of the number of times a client reconciles.
-        fields = {"seq", "event", "state", "track", "frame", "resume_available",
+        fields = {"seq", "event", "state", "repeat", "changed", "track", "frame", "resume_available",
                   "queue_frame", "queue_frames", "target_frame", "target_queue_frame",
                   "reason", "outcome", "stop_confirmed", "attempt",
                   "effect", "applied_frame", "ramp_frames", "entry", "queue_index",
@@ -765,6 +770,10 @@ class Session:
         if kind == "cancel_import":
             self.cancel_import(command)
             return
+        if kind == "set_repeat" and (type(command.get("mode")) is not str
+                                     or command["mode"] not in {"off", "program", "queue"}):
+            self.reject(command, "invalid_repeat_mode", repeat=self.repeat)
+            return
         if (not self.queue.entries
                 and kind in {"play", "resume", "seek", "seek_queue", "next", "previous"} | PROGRAM_COMMANDS):
             self.reject(command, "queue_empty")
@@ -835,7 +844,8 @@ class Session:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
-                and kind not in {"status", "queue", "programs", "sources", "result", "stop", "pause", "halt", "mix", "clear_queue"}
+                and kind not in {"status", "queue", "programs", "sources", "result", "stop", "pause", "halt", "mix", "clear_queue",
+                                 "set_repeat"}
                 and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue"
                      or kind in PROGRAM_COMMANDS)
                 and (group_selection is None
@@ -854,6 +864,10 @@ class Session:
                 settings["group"] = self.groups.metadata()
             self.complete(command, attempt=self.attempt, failure_count=self.failure_count,
                           last_failure=self.last_failure, source_import=self.import_status(), **settings)
+        elif kind == "set_repeat":
+            changed = self.repeat != command["mode"]
+            self.repeat = command["mode"]
+            self.complete(command, effect="repeat_changed", changed=changed)
         elif kind == "queue":
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
         elif kind == "programs":
@@ -1408,7 +1422,7 @@ class Session:
                                      "sha256": self.groups.catalog_sha256}}
             if self.groups.room_override is not None:
                 selection["room_ids"] = list(self.groups.room_override)
-        state = {"schema": session_checkpoint.SCHEMA, "frame": self.frame,
+        state = {"schema": session_checkpoint.SCHEMA, "frame": self.frame, "repeat": self.repeat,
                  "tracks": [{"path": str(track.path.relative_to(self.directory)),
                              "start_frame": track.start_frame, "frames": track.frames,
                              "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256,
@@ -1594,8 +1608,16 @@ class Session:
         self.state = "ended"
         self.emit("track_completed", attempt=self.attempt, track=self.track, frame=self.frame,
                   entry=self.queue.current_id, queue_revision=self.queue.revision)
-        if self.queue.current_index + 1 < len(self.queue.metadata()["entries"]):
-            self.queue.commit(self.queue.prepare({"command": "select", "entry": self.queue.neighbor("next")}))
+        following = None
+        program = self.programs.current(self.queue)
+        if self.repeat == "program" and self.queue.current_id == program["entries"][-1]:
+            following = program["entries"][0]
+        elif self.queue.current_index + 1 < len(self.queue.entries):
+            following = self.queue.neighbor("next")
+        elif self.repeat == "queue":
+            following = self.queue.entries[0].entry
+        if following is not None:
+            self.queue.commit(self.queue.prepare({"command": "select", "entry": following}))
             self.frame, self.want_play = 0, True
         else:
             self.emit("queue_ended", **self.position())
