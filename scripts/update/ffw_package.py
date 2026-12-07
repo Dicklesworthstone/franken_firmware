@@ -525,12 +525,55 @@ def _verify_bundle(
         ), **image}
 
 
+def _verify_route_bundle(
+    path: str | os.PathLike[str], trust_store: str,
+    policies: dict[str, InitramfsPolicy] | None, encoded: dict[str, bytes],
+) -> dict[str, Any]:
+    """Select a caller's image policy by exact manifest bytes, then authenticate.
+
+    This preliminary bounded read conveys no trust. It selects independent
+    pins before the normal verifier hashes/inspects the artifact, and retains
+    the manifest handle so replacement cannot change which policy is used.
+    """
+    if policies is None:
+        return verify_bundle(path, trust_store_path=trust_store)
+    with _directory(path) as directory, _regular(
+        "manifest.ffwm", MAX_MANIFEST, directory=directory,
+    ) as (fd, info):
+        manifest = hashlib.sha256(_read_exact(fd, info.st_size)).hexdigest()
+        if manifest not in policies:
+            raise PackageError("initramfs_policy_coverage")
+        policy, raw = policies[manifest], encoded[manifest]
+        receipt = verify_bundle(path, trust_store_path=trust_store, initramfs=policy)
+        if receipt["manifest_sha256"] != manifest or policy.to_bytes() != raw:
+            raise PackageError("input_changed")
+        return {**receipt, "initramfs_policy": {
+            "policy_sha256": hashlib.sha256(raw).hexdigest(), "policy_size": len(raw),
+        }}
+
+
+def _initramfs_bindings(verified: Sequence[Sequence[dict[str, Any]]]) -> dict[str, Any]:
+    """Expose bounded image-policy identity only when images were inspected."""
+    bindings = {}
+    for route in verified:
+        for receipt in route:
+            if "initramfs_policy" in receipt:
+                manifest = receipt["manifest_sha256"]
+                bindings[manifest] = {"manifest_sha256": manifest, **receipt["initramfs_policy"]}
+    return ({"initramfs_policies": [bindings[manifest] for manifest in sorted(bindings)]}
+            if bindings else {})
+
+
 def _verified_routes(
-    members: Sequence[Sequence[str]], trust_store: str,
+    members: Sequence[Sequence[str]], trust_store: str, *,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     """Verify every package against one independently pinned trust snapshot."""
     if not 1 <= len(members) <= MAX_MEMBERS:
         raise RolloutError("invalid_member_count")
+    from ffw_initramfs import freeze_policies
+
+    policies, encoded = freeze_policies(initramfs_policies)
     verified: dict[str, dict[str, Any]] = {}
     try:
         with _regular(trust_store, MAX_TRUST_STORE) as (fd, info):
@@ -540,31 +583,35 @@ def _verified_routes(
                 for path in paths:
                     if path not in verified:
                         try:
-                            receipt = verify_bundle(path, trust_store_path=trust_store)
+                            receipt = _verify_route_bundle(path, trust_store, policies, encoded)
                         except PackageError as error:
                             raise RolloutError(error.code, member) from None
                         if receipt["trust_store_sha256"] != digest:
                             raise PackageError("input_changed")
                         verified[path] = receipt
                 routes.append([verified[path] for path in paths])
+            if policies is not None and set(policies) != {r["manifest_sha256"] for r in verified.values()}:
+                raise PackageError("initramfs_policy_coverage")
     except OSError:
         raise PackageError("file_io") from None
     return digest, routes
 
 
 def _verified_pairs(
-    members: list[tuple[str, str]], trust_store: str,
+    members: list[tuple[str, str]], trust_store: str, *,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
-    digest, routes = _verified_routes(members, trust_store)
+    digest, routes = _verified_routes(members, trust_store, initramfs_policies=initramfs_policies)
     return digest, [(before, after) for before, after in routes]
 
 
 def plan_migration(
-    routes: list[list[str]], trust_store: str,
+    routes: list[list[str]], trust_store: str, *,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Bind every supplied release to one trust snapshot and one group schedule."""
     validate_routes(routes)
-    digest, verified = _verified_routes(routes, trust_store)
+    digest, verified = _verified_routes(routes, trust_store, initramfs_policies=initramfs_policies)
     order = migration_order(verified)
     return {
         "schema": "ffw.u02.migration.v1", "status": "planned",
@@ -573,15 +620,16 @@ def plan_migration(
             {"member": member, "route_manifest_sha256": [r["manifest_sha256"] for r in route]}
             for member, route in enumerate(verified, 1)
         ],
-        "device_admission": "not_evaluated",
+        "device_admission": "not_evaluated", **_initramfs_bindings(verified),
     }
 
 
 def plan_rollout(
-    members: list[tuple[str, str]], trust_store: str,
+    members: list[tuple[str, str]], trust_store: str, *,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Plan against verified bytes under a single independently pinned trust snapshot."""
-    digest, pairs = _verified_pairs(members, trust_store)
+    digest, pairs = _verified_pairs(members, trust_store, initramfs_policies=initramfs_policies)
     order = upgrade_order(pairs)
     return {
         "schema": "ffw.u02.rollout.v1", "status": "planned",
@@ -591,18 +639,19 @@ def plan_rollout(
              "candidate_manifest_sha256": new["manifest_sha256"]}
             for i, (old, new) in enumerate(pairs, 1)
         ],
-        "device_admission": "not_evaluated",
+        "device_admission": "not_evaluated", **_initramfs_bindings(pairs),
     }
 
 
 def plan_recovery(
     members: list[tuple[str, str]], trust_store: str, *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Plan a serial recovery without lowering security or inventing a backup."""
     backups = {} if settings_backups is None else settings_backups
     validate_recovery_policy(len(members), allow_downgrade, backups)
-    digest, pairs = _verified_pairs(members, trust_store)
+    digest, pairs = _verified_pairs(members, trust_store, initramfs_policies=initramfs_policies)
     order, restores = recovery_order(
         pairs, allow_downgrade=allow_downgrade, settings_backups=backups,
     )
@@ -622,7 +671,7 @@ def plan_recovery(
              "target_manifest_sha256": target["manifest_sha256"]}
             for i, (current, target) in enumerate(pairs, 1)
         ],
-        "device_admission": "not_evaluated",
+        "device_admission": "not_evaluated", **_initramfs_bindings(pairs),
     }
 
 
@@ -630,6 +679,7 @@ def plan_recovery_migration(
     routes: list[list[str]], trust_store: str, *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Verify and schedule complete recovery routes, with explicit step policies."""
     validate_routes(routes)
@@ -639,11 +689,12 @@ def plan_recovery_migration(
     validate_step_settings_backups(
         len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
     )
-    digest, verified = _verified_routes(routes, trust_store)
-    return _recovery_migration_plan(
+    digest, verified = _verified_routes(routes, trust_store, initramfs_policies=initramfs_policies)
+    plan = _recovery_migration_plan(
         verified, digest, allow_downgrade=allow_downgrade, settings_backups=backups,
         step_settings_backups=step_backups,
     )
+    return {**plan, **_initramfs_bindings(verified)}
 
 
 def _recovery_migration_plan(
@@ -830,6 +881,12 @@ def main(argv: list[str] | None = None) -> int:
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
+    for command in (rollout, migration, recovery, route_prepare):
+        command.add_argument(
+            "--initramfs-policy", action="append", nargs=3,
+            metavar=("MANIFEST_SHA256", "FILES_JSON", "INIT_SHA256"),
+            help="Require pinned initramfs contents for every unique release; repeat once per manifest digest.",
+        )
     try:
         args = parser.parse_args(argv)
         if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit"):
@@ -849,6 +906,10 @@ def main(argv: list[str] | None = None) -> int:
                 if (member, step) in step_backups:
                     raise RolloutError("duplicate_settings_backup_step")
                 step_backups[(member, step)] = schema
+        if args.command in ("plan-rollout", "plan-migration", "plan-recovery", "prepare-route-kit"):
+            from ffw_initramfs import load_policy_options
+
+            image_policies = load_policy_options(args.initramfs_policy)
         if args.command == "prepare-route-kit":
             from ffw_route_kit import prepare_route_kit
 
@@ -856,6 +917,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.route, args.output_dir, args.trust_store,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
                 step_settings_backups=step_backups,
+                initramfs_policies=image_policies,
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
@@ -896,10 +958,14 @@ def main(argv: list[str] | None = None) -> int:
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
         if args.command == "plan-rollout":
-            print(_json_bytes(plan_rollout(args.member, args.trust_store)).decode("ascii"), end="")
+            print(_json_bytes(plan_rollout(
+                args.member, args.trust_store, initramfs_policies=image_policies,
+            )).decode("ascii"), end="")
             return 0
         if args.command == "plan-migration":
-            print(_json_bytes(plan_migration(args.route, args.trust_store)).decode("ascii"), end="")
+            print(_json_bytes(plan_migration(
+                args.route, args.trust_store, initramfs_policies=image_policies,
+            )).decode("ascii"), end="")
             return 0
         if args.command == "plan-recovery":
             planner = plan_recovery_migration if args.route is not None else plan_recovery
@@ -907,6 +973,7 @@ def main(argv: list[str] | None = None) -> int:
             result = planner(
                 members, args.trust_store,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
+                initramfs_policies=image_policies,
                 **({"step_settings_backups": step_backups} if args.route is not None else {}),
             )
             print(_json_bytes(result).decode("ascii"), end="")

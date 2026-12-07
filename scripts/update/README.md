@@ -157,6 +157,65 @@ payload. Without the two image options, opaque-package hashing and the existing
 FFWM wire format work as before. Image checks do not run the code or qualify its
 float ABI, instruction use, retained kernel, driver contract or physical board.
 
+### Require image inspection throughout planning and recovery
+
+`plan-rollout`, `plan-migration`, both forms of `plan-recovery`, and
+`prepare-route-kit` accept repeatable image policies tied to exact signed
+manifest bytes:
+
+```bash
+scripts/update/ffw-package prepare-route-kit \
+  --route build/ppc-current build/ppc-recovery \
+  --trust-store .local-real/release-trust.json --output-dir build/checked-recovery-kit \
+  --allow-downgrade \
+  --initramfs-policy "$CURRENT_MANIFEST_SHA256" build/current-payloads.json "$CURRENT_INIT_SHA256" \
+  --initramfs-policy "$RECOVERY_MANIFEST_SHA256" build/recovery-payloads.json "$RECOVERY_INIT_SHA256"
+```
+
+Each `--initramfs-policy MANIFEST_SHA256 FILES_JSON INIT_SHA256` supplies the
+same independent file-tree pins and PID-1 digest used by single-package image
+verification. Supply one policy for **every distinct manifest** in the complete
+input, including current, intermediate, final and held releases. Repeated uses
+of a manifest share one policy. Missing, unused or duplicate declarations are
+refused. Different releases and ISAs can have different expected trees and
+executables. Every package is authenticated and its archive inspected under
+one pinned trust snapshot before a plan is returned or a kit directory is
+created. A bad later image therefore cannot leave a usable partial plan.
+
+The Python planners and `prepare_route_kit` take
+`initramfs_policies={manifest_sha256: InitramfsPolicy(...)}`. Omitting the
+argument, or passing `None`, preserves opaque package verification. An explicit
+empty mapping requests checked mode and fails the full-coverage requirement.
+Checked planning receipts add `initramfs_policies`, with each exact manifest,
+policy SHA-256 and encoded byte count; existing plan schemas and ordering rules
+remain the same.
+
+Checked route kits use `ffw.u02.recovery-route-kit.v3`. They retain deterministic
+sanitized policies under `policies/<manifest-sha256>.json`; `kit.json` binds their
+digests and lengths under the independently saved `kit_sha256`. A policy stores
+only its schema, expected PID-1 hash, and extra file paths, modes and hashes.
+Build-source paths and signing material are excluded. The kit also retains
+member-wide or step-specific settings-backup declarations. Policy storage is
+bounded at 160 files, 1 MiB per policy, 8 MiB combined, and 4,096 extra files per
+policy; the kit record remains bounded at 128 KiB.
+
+Use the ordinary `open-route-kit` command with the saved kit pin, current trust
+store, observed member states and fresh recovery consent. It automatically
+enforces v3's retained policies; there is no switch that drops image checking
+or substitutes fresh unbound pins. Original packages, payload manifests and
+build binaries can be offline. Reopening rechecks all current and remaining
+archives, copied-policy hashes, current signatures, observed security floors,
+settings requirements and route compatibility before selecting any next step.
+Completed-only package and policy copies may be retired once independently
+confirmed progress makes them unnecessary. A repeated manifest needed again
+later remains required.
+
+For checked kits, `next_step` also reports the inspected `initramfs` summary and
+`policy_sha256`, and the selection lists current and remaining policy bindings.
+The existing v1/v2 route kits and two-package kit commands retain their original
+behavior. These archive checks establish image contents and target admission;
+they do not boot an image or perform device installation.
+
 ## Signing-key rotation and revocation
 
 Use an independently provisioned trust-store file when releases span more than

@@ -15,12 +15,17 @@ from typing import Any
 
 from ffw_crypto import Crypto
 from ffw_errors import PackageError
+from ffw_initramfs import (
+    InitramfsPolicy, MAX_POLICIES, MAX_POLICY_BYTES, MAX_TOTAL_POLICY_BYTES,
+    freeze_policies,
+)
 from ffw_kit import _copy_package, _digest
 from ffw_manifest import strict_json
 from ffw_package import (
     MAX_ARTIFACT, MAX_DESCRIPTOR, MAX_MANIFEST, _check_stable, _directory, _entries,
-    _external_trust_store, _identity, _json_bytes, _read_exact,
-    _recovery_migration_plan, _regular, _verified_routes, _write_new, verify_bundle,
+    _external_trust_store, _identity, _initramfs_bindings, _json_bytes, _read_exact,
+    _recovery_migration_plan, _regular, _verified_routes, _verify_route_bundle, _write_new,
+    verify_bundle,
 )
 from ffw_rollout import (
     MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, validate_recovery_policy,
@@ -29,6 +34,7 @@ from ffw_rollout import (
 
 ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v1"
 STEP_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v2"
+IMAGE_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v3"
 MAX_ROUTE_KIT_RECORD = 128 * 1024
 _STEP_FIELDS = {
     "member", "route_step", "current_manifest_sha256", "target_manifest_sha256",
@@ -80,10 +86,11 @@ def _backups(records: Any, count: int) -> dict[int, int]:
 
 def _step_backups(
     records: Any, routes: list[list[str]], backups: dict[int, int],
+    *, allow_empty: bool = False,
 ) -> dict[tuple[int, int], int]:
     """Read declarations against original routes, including completed steps."""
     if (not isinstance(records, list)
-            or not 1 <= len(records) <= sum(len(route) - 1 for route in routes)):
+            or not (0 if allow_empty else 1) <= len(records) <= sum(len(route) - 1 for route in routes)):
         raise PackageError("invalid_kit")
     result = {}
     for entry in records:
@@ -102,6 +109,73 @@ def _step_backups(
     return result
 
 
+def _image_policies(records: Any, routes: list[list[str]]) -> dict[str, dict[str, Any]]:
+    """Require one bounded policy binding for every original unique image."""
+    if not isinstance(records, list) or not 1 <= len(records) <= MAX_POLICIES:
+        raise PackageError("invalid_kit")
+    result = {}
+    total = 0
+    for entry in records:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"manifest_sha256", "policy_sha256", "policy_size"}
+                or not _digest(entry["manifest_sha256"]) or not _digest(entry["policy_sha256"])
+                or type(entry["policy_size"]) is not int
+                or not 1 <= entry["policy_size"] <= MAX_POLICY_BYTES
+                or entry["manifest_sha256"] in result):
+            raise PackageError("invalid_kit")
+        result[entry["manifest_sha256"]] = entry
+        total += entry["policy_size"]
+    if (total > MAX_TOTAL_POLICY_BYTES
+            or set(result) != {manifest for route in routes for manifest in route}):
+        raise PackageError("invalid_kit")
+    return result
+
+
+def _copy_policies(directory: int, encoded: dict[str, bytes], custody: contextlib.ExitStack) -> None:
+    """Own sanitized policy bytes through the kit's final durable publication."""
+    os.mkdir("policies", 0o700, dir_fd=directory)
+    policies = custody.enter_context(_directory("policies", directory))
+    names = {manifest + ".json" for manifest in encoded}
+    for manifest, raw in sorted(encoded.items()):
+        filename = manifest + ".json"
+        _write_new(policies, filename, raw)
+        fd, info = custody.enter_context(_regular(filename, MAX_POLICY_BYTES, directory=policies))
+        if _read_exact(fd, info.st_size) != raw:
+            raise PackageError("output_integrity")
+    _names(policies, names, names)
+    os.fsync(policies)
+    custody.callback(_check_stable, policies, os.fstat(policies), "policies", directory)
+
+
+def _retained_policies(
+    directory: int, bindings: dict[str, dict[str, Any]], required: set[str],
+    custody: contextlib.ExitStack,
+) -> dict[str, InitramfsPolicy]:
+    """Revalidate only current/future pins, keeping their exact files in custody."""
+    policies = custody.enter_context(_directory("policies", directory))
+    before = os.fstat(policies)
+    _names(policies, {manifest + ".json" for manifest in bindings},
+           {manifest + ".json" for manifest in required})
+    result = {}
+    for manifest in sorted(required):
+        binding = bindings[manifest]
+        fd, info = custody.enter_context(_regular(manifest + ".json", MAX_POLICY_BYTES, directory=policies))
+        if info.st_size != binding["policy_size"]:
+            raise PackageError("kit_policy_digest_mismatch")
+        raw = _read_exact(fd, info.st_size)
+        if hashlib.sha256(raw).hexdigest() != binding["policy_sha256"]:
+            raise PackageError("kit_policy_digest_mismatch")
+        try:
+            policy = InitramfsPolicy.from_bytes(raw)
+            if policy.to_bytes() != raw:
+                raise PackageError("invalid_initramfs_policy")
+        except PackageError:
+            raise PackageError("invalid_kit_policy") from None
+        result[manifest] = policy
+    custody.callback(_check_stable, policies, before, "policies", directory)
+    return result
+
+
 def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
     """Replay all recorded route indices; no saved step is executable authority."""
     if len(raw) > MAX_ROUTE_KIT_RECORD:
@@ -113,9 +187,11 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
         raise PackageError("invalid_kit")
     schema = record.get("schema")
     fields = {"schema", "prepared_with_trust_sha256", "allow_downgrade", "settings_backups", "plan"}
-    if schema == STEP_ROUTE_KIT_SCHEMA:
+    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA):
         fields.add("step_settings_backups")
-    if (set(record) != fields or schema not in (ROUTE_KIT_SCHEMA, STEP_ROUTE_KIT_SCHEMA)
+    if schema == IMAGE_ROUTE_KIT_SCHEMA:
+        fields.add("initramfs_policies")
+    if (set(record) != fields or schema not in (ROUTE_KIT_SCHEMA, STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA)
             or not _digest(record["prepared_with_trust_sha256"])
             or type(record["allow_downgrade"]) is not bool):
         raise PackageError("invalid_kit")
@@ -142,8 +218,11 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
             raise PackageError("invalid_kit")
         routes.append(route)
     backups = _backups(record["settings_backups"], len(routes))
-    step_backups = (_step_backups(record["step_settings_backups"], routes, backups)
-                    if schema == STEP_ROUTE_KIT_SCHEMA else {})
+    step_backups = (_step_backups(record["step_settings_backups"], routes, backups,
+                                  allow_empty=schema == IMAGE_ROUTE_KIT_SCHEMA)
+                    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA) else {})
+    if schema == IMAGE_ROUTE_KIT_SCHEMA:
+        _image_policies(record["initramfs_policies"], routes)
     order, steps = plan["recovery_order"], plan["steps"]
     if (not isinstance(order, list) or not isinstance(steps, list)
             or len(order) != sum(len(route) - 1 for route in routes) or len(steps) != len(order)):
@@ -175,6 +254,7 @@ def prepare_route_kit(
     routes: list[list[str]], output: str, trust_store: str, *,
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
+    initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Copy every verified release, once per digest, before publishing a kit."""
     validate_routes(routes)
@@ -184,9 +264,10 @@ def prepare_route_kit(
     validate_step_settings_backups(
         len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
     )
+    policies, encoded = freeze_policies(initramfs_policies)
     try:
         with _external_trust_store(trust_store, Crypto()) as trust, contextlib.ExitStack() as custody:
-            digest, verified = _verified_routes(routes, trust_store)
+            digest, verified = _verified_routes(routes, trust_store, initramfs_policies=policies)
             if digest != trust[1]:
                 raise PackageError("input_changed")
             plan = _recovery_migration_plan(
@@ -194,13 +275,15 @@ def prepare_route_kit(
                 step_settings_backups=step_backups,
             )
             record = {
-                "schema": STEP_ROUTE_KIT_SCHEMA if step_backups else ROUTE_KIT_SCHEMA,
+                "schema": (IMAGE_ROUTE_KIT_SCHEMA if policies is not None
+                           else STEP_ROUTE_KIT_SCHEMA if step_backups else ROUTE_KIT_SCHEMA),
                 "prepared_with_trust_sha256": digest,
                 "allow_downgrade": allow_downgrade,
                 "settings_backups": [{"member": m, "schema": backups[m]} for m in sorted(backups)],
                 "plan": plan,
+                **_initramfs_bindings(verified),
             }
-            if step_backups:
+            if step_backups or policies is not None:
                 record["step_settings_backups"] = [
                     {"member": member, "route_step": step, "schema": step_backups[(member, step)]}
                     for member, step in sorted(step_backups)
@@ -228,6 +311,8 @@ def prepare_route_kit(
             except FileExistsError:
                 raise PackageError("output_exists") from None
             directory = custody.enter_context(_directory(destination.name, parent))
+            if policies is not None:
+                _copy_policies(directory, encoded, custody)
             os.mkdir("packages", 0o700, dir_fd=directory)
             packages = custody.enter_context(_directory("packages", directory))
             for manifest in sorted(unique):
@@ -236,7 +321,9 @@ def prepare_route_kit(
                     os.mkdir(manifest, 0o700, dir_fd=packages)
                     target = custody.enter_context(_directory(manifest, packages))
                     _copy_package(source, target, receipt, custody)
-                checked = verify_bundle(destination / "packages" / manifest, trust_store_path=trust_store)
+                checked = (_verify_route_bundle(destination / "packages" / manifest, trust_store, policies, encoded)
+                           if policies is not None else verify_bundle(
+                               destination / "packages" / manifest, trust_store_path=trust_store))
                 if checked != receipt:
                     raise PackageError("input_changed")
                 custody.callback(_check_stable, target, os.fstat(target), manifest, packages)
@@ -249,7 +336,8 @@ def prepare_route_kit(
             )
             if _read_exact(record_fd, record_info.st_size) != data:
                 raise PackageError("output_integrity")
-            _names(directory, {"kit.json", "packages"}, {"kit.json", "packages"})
+            entries = {"kit.json", "packages"} | ({"policies"} if policies is not None else set())
+            _names(directory, entries, entries)
             custody.callback(_check_stable, directory, os.fstat(directory), destination.name, parent)
             os.fsync(directory)
             os.fsync(parent)
@@ -297,8 +385,10 @@ def open_route_kit(
             _external_trust_store(trust_store, Crypto()) as trust,
             contextlib.ExitStack() as custody,
         ):
-            _names(kit_dir, {"kit.json", "packages"}, {"kit.json", "packages"})
             record = _check_record(_read_exact(fd, info.st_size), expected)
+            image_checked = record["schema"] == IMAGE_ROUTE_KIT_SCHEMA
+            entries = {"kit.json", "packages"} | ({"policies"} if image_checked else set())
+            _names(kit_dir, entries, entries)
             bindings = record["plan"]["members"]
             if len(states) != len(bindings):
                 raise PackageError("member_state_count_mismatch")
@@ -308,8 +398,9 @@ def open_route_kit(
                 route_lengths=[len(route) for route in original_routes],
             )
             declared = _backups(record["settings_backups"], len(bindings))
-            declared_steps = (_step_backups(record["step_settings_backups"], original_routes, declared)
-                              if record["schema"] == STEP_ROUTE_KIT_SCHEMA else {})
+            declared_steps = (_step_backups(record["step_settings_backups"], original_routes, declared,
+                                           allow_empty=image_checked)
+                              if record["schema"] in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA) else {})
             if (any(declared.get(member) != schema for member, schema in backups.items())
                     or any(declared_steps.get(identity) != schema
                            for identity, schema in step_backups.items())):
@@ -325,10 +416,16 @@ def open_route_kit(
             # Completed unused copies may have been retired. Their absence or
             # signer revocation cannot block an otherwise valid continuation.
             _names(packages_dir, all_hashes, required)
+            policies = None
+            if image_checked:
+                policy_bindings = _image_policies(record["initramfs_policies"], original_routes)
+                policies = _retained_policies(kit_dir, policy_bindings, required, custody)
+                custody.callback(_check_stable, packages_dir, os.fstat(packages_dir), "packages", kit_dir)
+                custody.callback(_check_stable, kit_dir, os.fstat(kit_dir), directory)
             for manifest in sorted(required):
                 custody.enter_context(_bundle_custody(manifest, packages_dir))
             paths = [[str(Path(directory) / "packages" / digest) for digest in route] for route in suffixes]
-            digest, verified = _verified_routes(paths, trust_store)
+            digest, verified = _verified_routes(paths, trust_store, initramfs_policies=policies)
             if digest != trust[1]:
                 raise PackageError("input_changed")
             for member, (expected_route, receipts) in enumerate(zip(suffixes, verified), 1):
@@ -373,6 +470,9 @@ def open_route_kit(
                     **steps[0], "artifact_sha256": target["artifact_sha256"],
                     "artifact_size": target["artifact_size"], "security_version": target["security_version"],
                 }
+                if image_checked:
+                    next_step.update(initramfs=target["initramfs"],
+                                     policy_sha256=target["initramfs_policy"]["policy_sha256"])
             return {
                 "schema": "ffw.u02.recovery-route-selection.v1",
                 "status": "selected" if steps else "complete", "kit_sha256": expected,
@@ -380,6 +480,7 @@ def open_route_kit(
                 "observed_members": [{"member": member, **state} for member, state in enumerate(states, 1)],
                 "remaining_order": plan["recovery_order"], "remaining_steps": steps,
                 "next_step": next_step, "device_admission": "not_evaluated",
+                **_initramfs_bindings(verified),
             }
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
