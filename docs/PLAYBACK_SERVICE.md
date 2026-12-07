@@ -43,6 +43,14 @@ observed group cleanup as the stdin controller. The service gives healthy
 clients a bounded final delivery interval before closing its sockets. A client
 that did not receive the terminal result must retain an unknown outcome.
 
+Temporary errors accepting a new connection, including descriptor exhaustion
+or socket memory pressure, defer admission for 50 ms. Existing clients retain
+their control and event paths while playback continues. The idle owner avoids
+spinning on a pending connection during that interval. Raw `hello`, `state`
+and `claim` responses include an `admission` summary with a saturating failure
+count, the last bounded error category and `retry_after_ms`. Permanent listener
+faults still fail the owner through its normal observed cleanup path.
+
 To keep settled playback state across service restarts, add
 `--checkpoint-on-stop` to the server command. After the old process exits,
 start `session_server.py` with `--binary`, `--restore-session OLD_RUN` and

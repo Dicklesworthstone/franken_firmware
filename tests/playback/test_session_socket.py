@@ -1,4 +1,5 @@
 """Real Unix-socket tests for bounded attachable Session control."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -240,6 +241,36 @@ class SocketControlTests(unittest.TestCase):
         for peer in clients:
             self.assertEqual(self.request(peer, "hello")["event"], "hello")
         self.assertEqual(len(self.owner._clients), control.MAX_CLIENTS)
+
+    def test_listener_pressure_preserves_writer_and_later_accepts_waiting_peer(self):
+        writer = self.connect()
+        lease = self.claim(writer)
+        listener = mock.Mock(wraps=self.owner._listener)
+        listener.accept.side_effect = OSError(errno.EMFILE, "descriptor pressure")
+        with mock.patch.object(self.owner, "_listener", listener):
+            status = self.request(writer, "state")
+            self.assertEqual(status["state"], self.state)
+            self.assertEqual(status["admission"], {
+                "failures": 1, "last_error": "process_descriptor_limit", "retry_after_ms": 50})
+            pending = self.connect()
+            identifier = self.send(pending, "hello")
+            self.owner.service()
+            self.collect(pending)
+            self.assertEqual(self.records[pending], [])
+            self.assertEqual(len(self.owner._clients), 1)
+            self.assertEqual(self.command(writer, lease, 1, "pause")["event"], "queued")
+            self.assertEqual(self.owner.read(), {"seq": 1, "command": "pause"})
+            self.assertEqual(listener.accept.call_count, 1)
+
+            listener.accept.side_effect = None
+            self.clock[0] += control.ACCEPT_RETRY_SECONDS
+            hello = self.reply(pending, identifier)
+            self.assertEqual(hello["event"], "hello")
+            self.assertEqual(hello["admission"]["retry_after_ms"], 0)
+            self.assertEqual(len(self.owner._clients), 2)
+            self.assertEqual(self.request(pending, "claim")["reason"], "writer_busy")
+            self.assertEqual(self.command(writer, lease, 2, "stop")["event"], "queued")
+            self.assertEqual(self.owner.read(), {"seq": 2, "command": "stop"})
 
     def test_each_client_gets_one_decode_per_checkpoint(self):
         first, second = self.connect(), self.connect()

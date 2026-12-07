@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import errno
 import json
 import math
 import os
@@ -39,6 +40,20 @@ MAX_ACCEPTS_PER_SERVICE = 2
 MAX_REPLAY_PER_SERVICE = 2
 MAX_WRITE_BYTES = 8192
 WAIT_SECONDS = 0.05
+ACCEPT_RETRY_SECONDS = 0.05
+
+# Failed admission affects a new connection, not the already admitted writer
+# or media session. Invalid descriptors/configuration are deliberately absent:
+# those errors still fail the owner rather than pretending the listener works.
+_TRANSIENT_ACCEPT_ERRORS = {
+    errno.EMFILE: "process_descriptor_limit",
+    errno.ENFILE: "system_descriptor_limit",
+    errno.ENOBUFS: "socket_buffer_pressure",
+    errno.ENOMEM: "memory_pressure",
+    errno.ECONNABORTED: "connection_aborted",
+    errno.ECONNRESET: "connection_reset",
+    errno.EINTR: "interrupted",
+}
 
 _FIELDS = {
     "hello": {"op", "id"},
@@ -149,6 +164,9 @@ class SocketControl:
         self._cursor = 0
         self._closed = False
         self._listener = None
+        self._accept_after = float("-inf")
+        self._admission_failures = 0
+        self._last_admission_error = None
         # No callback is evaluated during construction. The owner can bind its
         # snapshot/result methods immediately after this adapter is constructed.
         try:
@@ -243,6 +261,15 @@ class SocketControl:
     def _lease_valid(self, client, lease):
         return _integer(lease) and self._holder is client and lease == self._lease
 
+    def _admission_state(self, now):
+        # Publish a fixed-size summary, never a stream of per-failure events.
+        # Keep the last observed error after recovery so inspection cannot
+        # erase evidence of resource pressure merely by waiting for a retry.
+        delay = min(ACCEPT_RETRY_SECONDS, max(0.0, self._accept_after - now))
+        return {"failures": self._admission_failures,
+                "last_error": self._last_admission_error,
+                "retry_after_ms": math.ceil(delay * 1000)}
+
     def _request(self, client, request, now):
         if not isinstance(request, dict) or not _integer(request.get("id")):
             self._drop(client)
@@ -259,7 +286,8 @@ class SocketControl:
             state = self._state()
             fields = {"cursor": self._cursor, "oldest_cursor": self.oldest_cursor,
                       "next_seq": self._next_sequence(state),
-                      "pending_commands": len(self._commands)}
+                      "pending_commands": len(self._commands),
+                      "admission": self._admission_state(now)}
             if operation == "state":
                 fields["state"] = state
             self._reply(client, request_id, operation, **fields)
@@ -300,7 +328,8 @@ class SocketControl:
             self._reply(client, request_id, "claimed", lease=self._lease,
                         lease_seconds=self.lease_seconds,
                         next_seq=self._next_sequence(self._state()), cursor=self._cursor,
-                        pending_commands=len(self._commands))
+                        pending_commands=len(self._commands),
+                        admission=self._admission_state(now))
         elif operation in {"heartbeat", "release", "command"}:
             if not self._lease_valid(client, request["lease"]):
                 self._error(client, request_id, "lease_invalid")
@@ -425,22 +454,45 @@ class SocketControl:
         if client.closing and not client.outgoing:
             self._drop(client)
 
+    def _defer_admission(self, error, now):
+        reason = _TRANSIENT_ACCEPT_ERRORS.get(error.errno)
+        if reason is None:
+            raise error
+        self._admission_failures = min(MAX_SAFE_INT, self._admission_failures + 1)
+        self._last_admission_error = reason
+        self._accept_after = now + ACCEPT_RETRY_SECONDS
+
+    def _accept_clients(self, now):
+        if now < self._accept_after:
+            return
+        for _ in range(MAX_ACCEPTS_PER_SERVICE):
+            try:
+                endpoint, _ = self._listener.accept()
+            except BlockingIOError:
+                break
+            except OSError as error:
+                self._defer_admission(error, now)
+                break
+            try:
+                endpoint.setblocking(False)
+            except OSError as error:
+                # This descriptor has not entered the admitted client set.
+                # Retire it even when the setup error is fatal to the owner.
+                endpoint.close()
+                self._defer_admission(error, now)
+                break
+            if len(self._clients) >= MAX_CLIENTS:
+                endpoint.close()
+            else:
+                self._clients.append(_Client(endpoint))
+
     def service(self):
         """One bounded nonblocking pass; untrusted peers cannot stall playback."""
         if self._closed:
             return
         now = self._now()
         self._expire(now)
-        for _ in range(MAX_ACCEPTS_PER_SERVICE):
-            try:
-                endpoint, _ = self._listener.accept()
-            except BlockingIOError:
-                break
-            endpoint.setblocking(False)
-            if len(self._clients) >= MAX_CLIENTS:
-                endpoint.close()
-            else:
-                self._clients.append(_Client(endpoint))
+        self._accept_clients(now)
         for client in tuple(self._clients):
             if not client.closing:
                 self._receive(client, now)
@@ -486,8 +538,14 @@ class SocketControl:
         if any(b"\n" in client.incoming or self._has_replay(client)
                for client in self._clients):
             return
-        readers = [self._listener] + [client.socket for client in self._clients
-                                      if not client.closing]
+        retry_in = max(0.0, self._accept_after - self._now())
+        # A queued connection keeps the listener readable during EMFILE or
+        # memory pressure. Do not let that readiness spin the idle owner while
+        # admission is backing off; existing clients remain selectable.
+        readers = ([] if retry_in else [self._listener]) + [
+            client.socket for client in self._clients if not client.closing]
+        if retry_in:
+            timeout = min(timeout, retry_in)
         writers = [client.socket for client in self._clients if client.outgoing]
         select.select(readers, writers, [], timeout)
 
