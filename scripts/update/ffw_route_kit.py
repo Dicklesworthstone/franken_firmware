@@ -31,11 +31,15 @@ from ffw_rollout import (
     MAX_MEMBERS, MAX_ROUTE_IMAGES, RolloutError, validate_recovery_policy,
     validate_routes, validate_step_settings_backups,
 )
+from ffw_settings import MAX_SETTINGS_BACKUP_BYTES, SettingsBackup, restore_settings_copy
 
 ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v1"
 STEP_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v2"
 IMAGE_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v3"
+SETTINGS_ROUTE_KIT_SCHEMA = "ffw.u02.recovery-route-kit.v4"
 MAX_ROUTE_KIT_RECORD = 128 * 1024
+MAX_SETTINGS_COPIES = MAX_MEMBERS * (MAX_ROUTE_IMAGES - 1)
+MAX_TOTAL_SETTINGS_BYTES = MAX_SETTINGS_COPIES * MAX_SETTINGS_BACKUP_BYTES
 _STEP_FIELDS = {
     "member", "route_step", "current_manifest_sha256", "target_manifest_sha256",
     "downgrade", "settings_restore_schema",
@@ -176,6 +180,121 @@ def _retained_policies(
     return result
 
 
+def _freeze_settings_copies(
+    routes: list[list[str]], copies: dict[tuple[int, int], SettingsBackup] | None,
+    backups: dict[int, int], step_backups: dict[tuple[int, int], int],
+) -> tuple[dict[tuple[int, int], SettingsBackup] | None, dict[str, bytes]]:
+    """Snapshot bounded settings bytes before any package or output operation."""
+    if copies is None:
+        return None, {}
+    if not isinstance(copies, dict) or not 1 <= len(copies) <= MAX_SETTINGS_COPIES:
+        raise PackageError("invalid_settings_copies")
+    validate_step_settings_backups(
+        len(routes), {}, {identity: 1 for identity in copies},
+        route_lengths=[len(route) for route in routes],
+    )
+    if any(identity[0] in backups or identity in step_backups for identity in copies):
+        raise PackageError("settings_copy_conflict")
+    if backups or step_backups:
+        raise PackageError("settings_copy_coverage")
+    result, encoded = {}, {}
+    total = 0
+    for identity, backup in sorted(copies.items()):
+        if not isinstance(backup, SettingsBackup):
+            raise PackageError("invalid_settings_copies")
+        raw = backup.to_bytes()
+        if not 1 <= len(raw) <= MAX_SETTINGS_BACKUP_BYTES:
+            raise PackageError("settings_copy_limit")
+        total += len(raw)
+        if total > MAX_TOTAL_SETTINGS_BYTES:
+            raise PackageError("settings_copy_limit")
+        frozen = SettingsBackup.from_bytes(raw)
+        if frozen.to_bytes() != raw:
+            raise PackageError("invalid_settings_copies")
+        result[identity] = frozen
+        encoded[hashlib.sha256(raw).hexdigest()] = raw
+    return result, encoded
+
+
+def _settings_bindings(
+    records: Any, routes: list[list[str]], step_backups: dict[tuple[int, int], int],
+) -> dict[tuple[int, int], dict[str, Any]]:
+    if (not isinstance(records, list)
+            or not 1 <= len(records) <= min(MAX_SETTINGS_COPIES, sum(len(route) - 1 for route in routes))):
+        raise PackageError("invalid_kit")
+    result, content = {}, {}
+    total = 0
+    for entry in records:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"member", "route_step", "settings_schema", "backup_sha256", "backup_size"}
+                or type(entry["member"]) is not int or type(entry["route_step"]) is not int
+                or type(entry["settings_schema"]) is not int
+                or not _digest(entry["backup_sha256"])
+                or type(entry["backup_size"]) is not int
+                or not 1 <= entry["backup_size"] <= MAX_SETTINGS_BACKUP_BYTES):
+            raise PackageError("invalid_kit")
+        identity = (entry["member"], entry["route_step"])
+        if identity in result or step_backups.get(identity) != entry["settings_schema"]:
+            raise PackageError("invalid_kit")
+        metadata = (entry["settings_schema"], entry["backup_size"])
+        if content.setdefault(entry["backup_sha256"], metadata) != metadata:
+            raise PackageError("invalid_kit")
+        result[identity] = entry
+        total += entry["backup_size"]
+    if total > MAX_TOTAL_SETTINGS_BYTES or set(result) != set(step_backups):
+        raise PackageError("invalid_kit")
+    return result
+
+
+def _copy_settings(directory: int, encoded: dict[str, bytes], custody: contextlib.ExitStack) -> None:
+    os.mkdir("settings", 0o700, dir_fd=directory)
+    settings = custody.enter_context(_directory("settings", directory))
+    names = {digest + ".json" for digest in encoded}
+    for digest, raw in sorted(encoded.items()):
+        filename = digest + ".json"
+        _write_new(settings, filename, raw)
+        fd, info = custody.enter_context(_regular(
+            filename, MAX_SETTINGS_BACKUP_BYTES, directory=settings, private=True,
+        ))
+        if _read_exact(fd, info.st_size) != raw:
+            raise PackageError("output_integrity")
+    _names(settings, names, names)
+    os.fsync(settings)
+    custody.callback(_check_stable, settings, os.fstat(settings), "settings", directory)
+
+
+def _retained_settings(
+    directory: int, bindings: dict[tuple[int, int], dict[str, Any]],
+    required: set[tuple[int, int]], custody: contextlib.ExitStack,
+) -> dict[tuple[int, int], SettingsBackup]:
+    """Own every uncompleted copy, even if a saved plan did not need it."""
+    settings = custody.enter_context(_directory("settings", directory))
+    before = os.fstat(settings)
+    all_digests = {binding["backup_sha256"] for binding in bindings.values()}
+    needed = {bindings[identity]["backup_sha256"] for identity in required}
+    _names(settings, {digest + ".json" for digest in all_digests}, {digest + ".json" for digest in needed})
+    values = {}
+    for identity in sorted(required):
+        binding = bindings[identity]
+        digest = binding["backup_sha256"]
+        if digest not in values:
+            fd, info = custody.enter_context(_regular(
+                digest + ".json", MAX_SETTINGS_BACKUP_BYTES, directory=settings, private=True,
+            ))
+            raw = _read_exact(fd, info.st_size)
+            if info.st_size != binding["backup_size"] or hashlib.sha256(raw).hexdigest() != digest:
+                raise PackageError("kit_settings_digest_mismatch")
+            try:
+                backup = SettingsBackup.from_bytes(raw)
+                if backup.to_bytes() != raw or backup.settings_schema != binding["settings_schema"]:
+                    raise PackageError("invalid_settings_backup")
+            except PackageError:
+                raise PackageError("invalid_kit_settings") from None
+            values[digest] = backup
+    custody.callback(_check_stable, settings, before, "settings", directory)
+    return {identity: values[bindings[identity]["backup_sha256"]] for identity in required}
+
+
 def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
     """Replay all recorded route indices; no saved step is executable authority."""
     if len(raw) > MAX_ROUTE_KIT_RECORD:
@@ -187,11 +306,14 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
         raise PackageError("invalid_kit")
     schema = record.get("schema")
     fields = {"schema", "prepared_with_trust_sha256", "allow_downgrade", "settings_backups", "plan"}
-    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA):
+    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA, SETTINGS_ROUTE_KIT_SCHEMA):
         fields.add("step_settings_backups")
-    if schema == IMAGE_ROUTE_KIT_SCHEMA:
+    if schema in (IMAGE_ROUTE_KIT_SCHEMA, SETTINGS_ROUTE_KIT_SCHEMA):
         fields.add("initramfs_policies")
-    if (set(record) != fields or schema not in (ROUTE_KIT_SCHEMA, STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA)
+    if schema == SETTINGS_ROUTE_KIT_SCHEMA:
+        fields.add("settings_copies")
+    if (set(record) != fields or schema not in (
+            ROUTE_KIT_SCHEMA, STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA, SETTINGS_ROUTE_KIT_SCHEMA)
             or not _digest(record["prepared_with_trust_sha256"])
             or type(record["allow_downgrade"]) is not bool):
         raise PackageError("invalid_kit")
@@ -220,9 +342,13 @@ def _check_record(raw: bytes, expected: str) -> dict[str, Any]:
     backups = _backups(record["settings_backups"], len(routes))
     step_backups = (_step_backups(record["step_settings_backups"], routes, backups,
                                   allow_empty=schema == IMAGE_ROUTE_KIT_SCHEMA)
-                    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA) else {})
-    if schema == IMAGE_ROUTE_KIT_SCHEMA:
+                    if schema in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA, SETTINGS_ROUTE_KIT_SCHEMA) else {})
+    if schema == IMAGE_ROUTE_KIT_SCHEMA or (schema == SETTINGS_ROUTE_KIT_SCHEMA and record["initramfs_policies"] != []):
         _image_policies(record["initramfs_policies"], routes)
+    if schema == SETTINGS_ROUTE_KIT_SCHEMA:
+        if backups:
+            raise PackageError("invalid_kit")
+        _settings_bindings(record["settings_copies"], routes, step_backups)
     order, steps = plan["recovery_order"], plan["steps"]
     if (not isinstance(order, list) or not isinstance(steps, list)
             or len(order) != sum(len(route) - 1 for route in routes) or len(steps) != len(order)):
@@ -255,6 +381,7 @@ def prepare_route_kit(
     allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
     step_settings_backups: dict[tuple[int, int], int] | None = None,
     initramfs_policies: dict[str, InitramfsPolicy] | None = None,
+    settings_copies: dict[tuple[int, int], SettingsBackup] | None = None,
 ) -> dict[str, Any]:
     """Copy every verified release, once per digest, before publishing a kit."""
     validate_routes(routes)
@@ -264,6 +391,9 @@ def prepare_route_kit(
     validate_step_settings_backups(
         len(routes), backups, step_backups, route_lengths=[len(route) for route in routes],
     )
+    copies, encoded_settings = _freeze_settings_copies(routes, settings_copies, backups, step_backups)
+    if copies is not None:
+        step_backups = {identity: backup.settings_schema for identity, backup in copies.items()}
     policies, encoded = freeze_policies(initramfs_policies)
     try:
         with _external_trust_store(trust_store, Crypto()) as trust, contextlib.ExitStack() as custody:
@@ -275,7 +405,8 @@ def prepare_route_kit(
                 step_settings_backups=step_backups,
             )
             record = {
-                "schema": (IMAGE_ROUTE_KIT_SCHEMA if policies is not None
+                "schema": (SETTINGS_ROUTE_KIT_SCHEMA if copies is not None
+                           else IMAGE_ROUTE_KIT_SCHEMA if policies is not None
                            else STEP_ROUTE_KIT_SCHEMA if step_backups else ROUTE_KIT_SCHEMA),
                 "prepared_with_trust_sha256": digest,
                 "allow_downgrade": allow_downgrade,
@@ -287,6 +418,14 @@ def prepare_route_kit(
                 record["step_settings_backups"] = [
                     {"member": member, "route_step": step, "schema": step_backups[(member, step)]}
                     for member, step in sorted(step_backups)
+                ]
+            if copies is not None:
+                record.setdefault("initramfs_policies", [])
+                record["settings_copies"] = [
+                    {"member": member, "route_step": step, "settings_schema": backup.settings_schema,
+                     "backup_sha256": hashlib.sha256(backup.to_bytes()).hexdigest(),
+                     "backup_size": len(backup.to_bytes())}
+                    for (member, step), backup in sorted(copies.items())
                 ]
             data = _json_bytes(record)
             pin = hashlib.sha256(data).hexdigest()
@@ -313,6 +452,8 @@ def prepare_route_kit(
             directory = custody.enter_context(_directory(destination.name, parent))
             if policies is not None:
                 _copy_policies(directory, encoded, custody)
+            if copies is not None:
+                _copy_settings(directory, encoded_settings, custody)
             os.mkdir("packages", 0o700, dir_fd=directory)
             packages = custody.enter_context(_directory("packages", directory))
             for manifest in sorted(unique):
@@ -336,7 +477,8 @@ def prepare_route_kit(
             )
             if _read_exact(record_fd, record_info.st_size) != data:
                 raise PackageError("output_integrity")
-            entries = {"kit.json", "packages"} | ({"policies"} if policies is not None else set())
+            entries = ({"kit.json", "packages"} | ({"policies"} if policies is not None else set())
+                       | ({"settings"} if copies is not None else set()))
             _names(directory, entries, entries)
             custody.callback(_check_stable, directory, os.fstat(directory), destination.name, parent)
             os.fsync(directory)
@@ -370,6 +512,61 @@ def open_route_kit(
     step_settings_backups: dict[tuple[int, int], int] | None = None,
 ) -> dict[str, Any]:
     """Select the next copied release only after admitting the complete suffix."""
+    return _open_route_kit(
+        directory, trust_store, expected, states, allow_downgrade=allow_downgrade,
+        settings_backups=settings_backups, step_settings_backups=step_settings_backups,
+    )
+
+
+def restore_route_settings(
+    directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
+    member: int, current_journal: str, output: str, expected_journal_sha256: str,
+    allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
+) -> dict[str, Any]:
+    """Prepare a separate journal for only the freshly selected next member.
+
+    The caller independently identifies and pins that member's stopped journal.
+    All remaining releases and settings copies are admitted before an output is
+    created. The original journal, route kit and runtime remain untouched.
+    """
+    _observed(states)
+    if type(member) is not int or not 1 <= member <= len(states) or not _digest(expected_journal_sha256):
+        raise PackageError("invalid_kit_policy")
+    return _open_route_kit(
+        directory, trust_store, expected, states, allow_downgrade=allow_downgrade,
+        settings_backups=settings_backups, step_settings_backups=step_settings_backups,
+        restore=(member, current_journal, output, expected_journal_sha256),
+    )
+
+
+def _outside_kit(parent: int, kit_dir: int) -> None:
+    """Do not create output even in a completed package the opener can retire."""
+    forbidden = _identity(os.fstat(kit_dir))
+    current = os.dup(parent)
+    try:
+        for _ in range(256):
+            identity = _identity(os.fstat(current))
+            if identity == forbidden:
+                raise PackageError("output_inside_kit")
+            ancestor = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                               dir_fd=current)
+            if _identity(os.fstat(ancestor)) == identity:
+                os.close(ancestor)
+                return
+            os.close(current)
+            current = ancestor
+        raise PackageError("invalid_output")
+    finally:
+        os.close(current)
+
+
+def _open_route_kit(
+    directory: str, trust_store: str, expected: str, states: list[dict[str, Any]], *,
+    allow_downgrade: bool = False, settings_backups: dict[int, int] | None = None,
+    step_settings_backups: dict[tuple[int, int], int] | None = None,
+    restore: tuple[int, str, str, str] | None = None,
+) -> dict[str, Any]:
     _observed(states)
     if not _digest(expected):
         raise PackageError("invalid_kit_policy")
@@ -386,8 +583,11 @@ def open_route_kit(
             contextlib.ExitStack() as custody,
         ):
             record = _check_record(_read_exact(fd, info.st_size), expected)
-            image_checked = record["schema"] == IMAGE_ROUTE_KIT_SCHEMA
-            entries = {"kit.json", "packages"} | ({"policies"} if image_checked else set())
+            copies_checked = record["schema"] == SETTINGS_ROUTE_KIT_SCHEMA
+            image_checked = (record["schema"] == IMAGE_ROUTE_KIT_SCHEMA
+                             or copies_checked and bool(record["initramfs_policies"]))
+            entries = ({"kit.json", "packages"} | ({"policies"} if image_checked else set())
+                       | ({"settings"} if copies_checked else set()))
             _names(kit_dir, entries, entries)
             bindings = record["plan"]["members"]
             if len(states) != len(bindings):
@@ -400,7 +600,8 @@ def open_route_kit(
             declared = _backups(record["settings_backups"], len(bindings))
             declared_steps = (_step_backups(record["step_settings_backups"], original_routes, declared,
                                            allow_empty=image_checked)
-                              if record["schema"] in (STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA) else {})
+                              if record["schema"] in (
+                                  STEP_ROUTE_KIT_SCHEMA, IMAGE_ROUTE_KIT_SCHEMA, SETTINGS_ROUTE_KIT_SCHEMA) else {})
             if (any(declared.get(member) != schema for member, schema in backups.items())
                     or any(declared_steps.get(identity) != schema
                            for identity, schema in step_backups.items())):
@@ -420,6 +621,15 @@ def open_route_kit(
             if image_checked:
                 policy_bindings = _image_policies(record["initramfs_policies"], original_routes)
                 policies = _retained_policies(kit_dir, policy_bindings, required, custody)
+            copy_bindings, copies = {}, {}
+            if copies_checked:
+                copy_bindings = _settings_bindings(record["settings_copies"], original_routes, declared_steps)
+                required_copies = {
+                    identity for identity in copy_bindings
+                    if identity[1] > states[identity[0] - 1]["route_position"]
+                }
+                copies = _retained_settings(kit_dir, copy_bindings, required_copies, custody)
+            if image_checked or copies_checked:
                 custody.callback(_check_stable, packages_dir, os.fstat(packages_dir), "packages", kit_dir)
                 custody.callback(_check_stable, kit_dir, os.fstat(kit_dir), directory)
             for manifest in sorted(required):
@@ -458,10 +668,21 @@ def open_route_kit(
             steps = []
             for step in plan["steps"]:
                 member = step["member"]
-                steps.append({
+                selected = {
                     **step, "route_step": states[member - 1]["route_position"] + step["route_step"],
                     "bundle": "packages/" + step["target_manifest_sha256"],
-                })
+                }
+                if copies_checked and step["settings_restore_schema"] is not None:
+                    identity = (member, selected["route_step"])
+                    binding = copy_bindings.get(identity)
+                    if binding is None or copies[identity].settings_schema != step["settings_restore_schema"]:
+                        raise PackageError("settings_copy_coverage")
+                    selected["settings_backup"] = {
+                        "settings_schema": binding["settings_schema"],
+                        "backup_sha256": binding["backup_sha256"], "backup_size": binding["backup_size"],
+                        "file": "settings/" + binding["backup_sha256"] + ".json",
+                    }
+                steps.append(selected)
             next_step = None
             if steps:
                 first = plan["steps"][0]
@@ -473,7 +694,7 @@ def open_route_kit(
                 if image_checked:
                     next_step.update(initramfs=target["initramfs"],
                                      policy_sha256=target["initramfs_policy"]["policy_sha256"])
-            return {
+            result = {
                 "schema": "ffw.u02.recovery-route-selection.v1",
                 "status": "selected" if steps else "complete", "kit_sha256": expected,
                 "trust_store_sha256": digest,
@@ -482,6 +703,25 @@ def open_route_kit(
                 "next_step": next_step, "device_admission": "not_evaluated",
                 **_initramfs_bindings(verified),
             }
+            if restore is not None:
+                if not copies_checked:
+                    raise PackageError("settings_copy_required")
+                if next_step is None or next_step["settings_restore_schema"] is None:
+                    raise PackageError("settings_restore_not_required")
+                member, current_journal, output, expected_journal_sha256 = restore
+                if member != next_step["member"]:
+                    raise PackageError("settings_restore_member_mismatch")
+                destination = Path(os.path.abspath(output))
+                with _directory(destination.parent) as parent:
+                    _outside_kit(parent, kit_dir)
+                    restored = restore_settings_copy(
+                        current_journal, output, copies[(member, next_step["route_step"])],
+                        expected_journal_sha256=expected_journal_sha256,
+                        _output_directory=parent,
+                    )
+                result.update(schema="ffw.u02.recovery-route-settings.v1", status="prepared",
+                              settings_restore=restored)
+            return result
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
 

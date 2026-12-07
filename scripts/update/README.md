@@ -190,7 +190,8 @@ Checked planning receipts add `initramfs_policies`, with each exact manifest,
 policy SHA-256 and encoded byte count; existing plan schemas and ordering rules
 remain the same.
 
-Checked route kits use `ffw.u02.recovery-route-kit.v3`. They retain deterministic
+Checked route kits use `ffw.u02.recovery-route-kit.v3`, or v4 when retaining
+[actual settings copies](#retain-and-restore-settings-for-a-recovery-route). They retain deterministic
 sanitized policies under `policies/<manifest-sha256>.json`; `kit.json` binds their
 digests and lengths under the independently saved `kit_sha256`. A policy stores
 only its schema, expected PID-1 hash, and extra file paths, modes and hashes.
@@ -488,9 +489,10 @@ request against its floor.
 Downgrade consent and any required backup declarations must be supplied again.
 Fresh backup declarations must match the schemas and policy form pinned during preparation.
 If an actual stored schema is already readable, reopening does not request an
-unnecessary restore. Settings copies and calibration are not archived by this
-command: their contents, durability and revocation history still require
-independent U01 custody checks before restoration.
+unnecessary restore. These schema-only declarations do not archive settings
+contents. Use [retained settings copies](#retain-and-restore-settings-for-a-recovery-route)
+when the kit must supply the actual restore bytes. Calibration and credential
+state always come from the independently pinned current journal.
 
 For a route whose settings schemas change from 5 to 3 to 2 and whose targets
 can read only their respective schemas, pin separate preserved copies:
@@ -546,6 +548,121 @@ continuation is returned for an incomplete group observation, an incompatible
 current group, a rejected future step or a route whose remaining steps cannot
 all be scheduled. Selection changes no device, kit progress or settings and
 retains `device_admission: "not_evaluated"`.
+
+## Export and restore actual U01 settings
+
+Export a settings-only backup from a quiescent standard U01 file journal:
+
+```bash
+scripts/update/ffw-package export-settings-backup \
+  --journal .local-real/schema3.journal --journal-sha256 "$SCHEMA3_JOURNAL_SHA256" \
+  --settings-schema 3 --output .local-real/schema3-settings.json
+```
+
+The input must be a private, ordinary, unlocked `FFWJFILE` v1 file using the
+native standard geometry: a 32-byte file header and two 8,192-byte segments.
+The tool validates the envelope, checksums, active segment, committed records
+and all five namespaces before exporting namespace 1. Dirty tails, incomplete
+records, ambiguous active segments, unsupported geometry and inconsistent
+state require the existing journal recovery owner; this command refuses them.
+The caller supplies the independently known **application settings schema**;
+the generic journal format does not encode it.
+
+Save the returned `backup_sha256` independently. The canonical
+`ffw.u01.settings-backup.v1` file binds the source journal digest, application
+schema and exact settings keys and values. It contains no credential,
+calibration, opaque-record or monotonic-mark namespace. Settings themselves
+may be private, so the output is mode `0600`, and existing paths are refused.
+Each backup is at most 4 KiB. Receipts contain counts and digests, not settings
+contents or input paths.
+
+To apply a saved copy to a separate current journal:
+
+```bash
+scripts/update/ffw-package restore-settings-backup \
+  --journal .local-real/current.journal --journal-sha256 "$CURRENT_JOURNAL_SHA256" \
+  --backup .local-real/schema3-settings.json --backup-sha256 "$SCHEMA3_BACKUP_SHA256" \
+  --output .local-real/restored-schema3.journal
+```
+
+Both independent digests are mandatory. The source journal is held under an
+exclusive nonblocking lock throughout validation and output publication. The
+new native-format journal contains the saved settings and the **current**
+credentials, credential versions and revocation tombstones, calibration,
+opaque records and monotonic marks. A changed state advances the native
+generation and sequence through a compacted snapshot and retires the previous
+segment; an identical settings state is copied byte-for-byte. Exhausted
+counters are refused. Original journals and backups are never overwritten.
+
+The new `0600` file is read back and both it and its parent directory are
+synced before success. The `ffw.u01.settings-result.v1` receipt includes the
+output digest, generation, sequence and `changed` flag. A failed output may
+remain for inspection; retries must use a new destination. This command
+prepares a file for the existing journal/update owner. It does not select or
+activate a release, replace a live journal, or claim device admission.
+
+## Retain and restore settings for a recovery route
+
+A v4 route kit retains the actual copies required for each original
+transition. For a route that needs settings schemas 5 → 3 → 2, export the
+preserved schema-3 and schema-2 journals as above, then prepare:
+
+```bash
+scripts/update/ffw-package prepare-route-kit \
+  --route build/current-schema5 build/bridge-schema3 build/recovery-schema2 \
+  --trust-store .local-real/release-trust.json --output-dir build/copied-settings-kit \
+  --allow-downgrade \
+  --settings-copy 1 1 .local-real/schema3-settings.json "$SCHEMA3_BACKUP_SHA256" \
+  --settings-copy 1 2 .local-real/schema2-settings.json "$SCHEMA2_BACKUP_SHA256"
+```
+
+`--settings-copy MEMBER ROUTE_STEP FILE SHA256` binds each independently pinned
+copy to a one-based member and its original transition index. Preparation
+derives the schema declaration from the copy itself. Copied mode requires
+complete coverage of needed restores and cannot mix in schema-only backup
+declarations. All packages, copies and the complete route must pass admission
+before the kit is created.
+
+The `ffw.u02.recovery-route-kit.v4` record binds copied files at
+`settings/<backup-sha256>.json` under the returned external `kit_sha256` pin.
+Identical copies share storage. There are at most 128 bindings, each at most
+4 KiB, with a 512 KiB aggregate bound. Original packages, journals and backup
+paths can then be offline. Adding `--initramfs-policy` retains the same complete
+image coverage and checks described above; omitting it keeps opaque signed
+package verification. Existing v1/v2/v3 kit consumers remain supported.
+
+To prepare settings for the next admitted transition, supply all observed
+member states, fresh recovery consent, the selected journal's member and its
+independent current digest:
+
+```bash
+scripts/update/ffw-package restore-route-settings \
+  --kit build/copied-settings-kit --kit-sha256 "$SAVED_KIT_SHA256" \
+  --trust-store .local-real/release-trust.json \
+  --member-state 0 "$CURRENT_MANIFEST_SHA256" "$PERSISTED_FLOOR" 5 \
+  --allow-downgrade --settings-backup-step 1 1 3 --settings-backup-step 1 2 2 \
+  --member 1 --journal .local-real/current.journal \
+  --journal-sha256 "$CURRENT_JOURNAL_SHA256" \
+  --output .local-real/next-step.journal
+```
+
+The command rechecks current trust, security floors, every remaining package
+and settings copy, and a complete compatible continuation before writing.
+`--member` must match the next selected member; restoration requires a retained
+copy and an actual settings mismatch at that step. The destination must be
+outside the kit. All retained inputs stay in custody through creation of the
+separate journal, whose non-settings state comes from the supplied current
+journal exactly as in standalone restoration.
+
+The `ffw.u02.recovery-route-settings.v1` receipt has `status: "prepared"`, the
+ordinary route selection, and `settings_restore` with the new journal digest.
+`next_step.settings_backup` identifies the exact retained copy. The receipt
+does not advance a route position or confirm installation. After the update
+owner independently confirms the bridge, supply position 1 and its actual
+manifest, settings schema and current journal. The next copy remains bound
+to original step 2. Completed-only copies may be retired; a copy needed again
+later remains mandatory. Ordinary `open-route-kit` also checks v4 copies and
+returns their bindings without creating a journal.
 
 ## Plan a rolling group update
 

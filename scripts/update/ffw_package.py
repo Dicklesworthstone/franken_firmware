@@ -791,9 +791,33 @@ class _Parser(argparse.ArgumentParser):
         raise PackageError("invalid_arguments")
 
 
+def _settings_copy_options(options: list[list[str]] | None):
+    """Validate a bounded complete declaration list before reading any copy."""
+    if options is None:
+        return None
+    if not 1 <= len(options) <= MAX_MEMBERS * (MAX_ROUTE_IMAGES - 1):
+        raise PackageError("invalid_settings_copies")
+    selected = {}
+    for member, step, path, expected in options:
+        try:
+            identity = int(member), int(step)
+        except ValueError:
+            raise PackageError("invalid_settings_copies") from None
+        if (not 1 <= identity[0] <= MAX_MEMBERS or not 1 <= identity[1] < MAX_ROUTE_IMAGES
+                or len(expected) != 64 or any(character not in "0123456789abcdef" for character in expected)):
+            raise PackageError("invalid_settings_copies")
+        if identity in selected:
+            raise PackageError("duplicate_settings_copy")
+        selected[identity] = path, expected
+    from ffw_settings import load_settings_backup
+
+    return {identity: load_settings_backup(path, expected_backup_sha256=expected)
+            for identity, (path, expected) in selected.items()}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(
-        description="Create, verify or plan offline U02 signed userspace packages.",
+        description="Create, verify or plan offline U02 packages and prepare settings recovery.",
         allow_abbrev=False,
     )
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -832,14 +856,33 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("output-dir", "trust-store"):
         route_prepare.add_argument("--" + name, required=True)
     route_prepare.add_argument("--route", required=True, action="append", nargs="+", metavar="PACKAGE")
-    route_open = commands.add_parser("open-route-kit", allow_abbrev=False)
-    for name in ("kit", "kit-sha256", "trust-store"):
-        route_open.add_argument("--" + name, required=True)
-    route_open.add_argument(
-        "--member-state", required=True, action="append", nargs=4,
-        metavar=("POSITION", "INSTALLED_MANIFEST", "SECURITY_FLOOR", "SETTINGS_SCHEMA"),
-        help="Observed state in member order; position is the number of completed route transitions.",
+    route_prepare.add_argument(
+        "--settings-copy", action="append", nargs=4,
+        metavar=("MEMBER", "ROUTE_STEP", "FILE", "SHA256"),
+        help="Retain an independently pinned settings backup for one original route transition.",
     )
+    route_open = commands.add_parser("open-route-kit", allow_abbrev=False)
+    route_restore = commands.add_parser("restore-route-settings", allow_abbrev=False)
+    for command in (route_open, route_restore):
+        for name in ("kit", "kit-sha256", "trust-store"):
+            command.add_argument("--" + name, required=True)
+        command.add_argument(
+            "--member-state", required=True, action="append", nargs=4,
+            metavar=("POSITION", "INSTALLED_MANIFEST", "SECURITY_FLOOR", "SETTINGS_SCHEMA"),
+            help="Observed state in member order; position is the number of completed route transitions.",
+        )
+    route_restore.add_argument("--member", required=True, type=int,
+                              help="The owner of the current journal; must be the next selected member.")
+    settings_export = commands.add_parser("export-settings-backup", allow_abbrev=False)
+    settings_export.add_argument("--settings-schema", required=True, type=int,
+                                 help="Independently known application schema of the journal's settings.")
+    settings_restore = commands.add_parser("restore-settings-backup", allow_abbrev=False)
+    settings_restore.add_argument("--backup", required=True)
+    settings_restore.add_argument("--backup-sha256", required=True)
+    for command in (settings_export, settings_restore, route_restore):
+        command.add_argument("--journal", required=True, help="Quiescent standard U01 journal file.")
+        command.add_argument("--journal-sha256", required=True, help="Independently retained exact journal digest.")
+        command.add_argument("--output", required=True, help="New private output file; existing files are refused.")
     rollout = commands.add_parser("plan-rollout", allow_abbrev=False)
     rollout.add_argument("--trust-store", required=True)
     rollout.add_argument(
@@ -863,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
         "--route", action="append", nargs="+", metavar="PACKAGE",
         help="One member's current package followed by up to four recovery releases; one package holds it.",
     )
-    for command in (recovery, route_prepare, route_open):
+    for command in (recovery, route_prepare, route_open, route_restore):
         command.add_argument(
             "--allow-downgrade", action="store_true",
             help="Allow lower release versions without lowering any security version.",
@@ -889,7 +932,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     try:
         args = parser.parse_args(argv)
-        if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit"):
+        if args.command in ("export-settings-backup", "restore-settings-backup"):
+            from ffw_settings import export_settings_backup, restore_settings_backup
+
+            if args.command == "export-settings-backup":
+                result = export_settings_backup(
+                    args.journal, args.output, settings_schema=args.settings_schema,
+                    expected_journal_sha256=args.journal_sha256,
+                )
+            else:
+                result = restore_settings_backup(
+                    args.journal, args.backup, args.output,
+                    expected_journal_sha256=args.journal_sha256,
+                    expected_backup_sha256=args.backup_sha256,
+                )
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
+        if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit", "restore-route-settings"):
             if args.command == "plan-recovery" and args.member is not None and args.settings_backup_step:
                 raise PackageError("invalid_arguments")
             backups = {}
@@ -918,11 +977,12 @@ def main(argv: list[str] | None = None) -> int:
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
                 step_settings_backups=step_backups,
                 initramfs_policies=image_policies,
+                settings_copies=_settings_copy_options(args.settings_copy),
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
-        if args.command == "open-route-kit":
-            from ffw_route_kit import open_route_kit
+        if args.command in ("open-route-kit", "restore-route-settings"):
+            from ffw_route_kit import open_route_kit, restore_route_settings
 
             if len(args.member_state) > MAX_MEMBERS:
                 raise PackageError("invalid_kit_policy")
@@ -934,10 +994,15 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             except ValueError:
                 raise PackageError("invalid_kit_policy") from None
-            result = open_route_kit(
+            select = restore_route_settings if args.command == "restore-route-settings" else open_route_kit
+            restore_options = ({"member": args.member, "current_journal": args.journal,
+                                "output": args.output, "expected_journal_sha256": args.journal_sha256}
+                               if args.command == "restore-route-settings" else {})
+            result = select(
                 args.kit, args.trust_store, args.kit_sha256, states,
                 allow_downgrade=args.allow_downgrade, settings_backups=backups,
                 step_settings_backups=step_backups,
+                **restore_options,
             )
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
