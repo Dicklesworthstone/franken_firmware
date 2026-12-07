@@ -133,7 +133,7 @@ the queue after the original file moves or changes.
 
 ## Navigate whole programs
 
-Whole files admitted with `--program` or `import_program` retain their logical
+Whole files admitted with `--program`, `import_program` or `replace_program` retain their logical
 program boundary even when they occupy several ten-second receiver runs.
 Ordinary startup excerpts, playlist entries, and `import` excerpts each begin
 as a separate program. Segment-level commands such as `next`, `previous`,
@@ -261,7 +261,8 @@ the 32-source inventory and retained-byte limits still apply.
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |
-| `cancel_import` with `import_seq` | Cancel one pending excerpt, program or RTP import; complete only after producer cleanup, preserving current playback. |
+| `replace_program` with `path` and optional `decode`, `play` | Prepare a complete local program while current audio continues; confirm old receiver STOP before replacing the whole queue. Default to paused; `play: true` waits for the new START. |
+| `cancel_import` with `import_seq` | Cancel one pending excerpt, program, replacement or RTP import; complete only after producer cleanup, preserving current playback. |
 | `move` with `entry` and optional `before` | Move an entry before another entry ID, or to the end when `before` is omitted. Keep the current audio and cursor. |
 | `remove` with `entry` | Remove an entry. Removing the current entry first confirms STOP, then selects its successor or, at the tail, its predecessor at frame zero. Removing the final entry leaves a paused empty queue. |
 | `clear_queue` | Confirm any current receiver STOP, remove every queued entry together and keep the owner paused and available. Retain admitted source snapshots and room/mix settings. |
@@ -303,8 +304,9 @@ Halting from an interior segment changes the selected entry and queue revision;
 inspect the current revision before issuing a fenced queue edit.
 
 Queue order, admitted sources, room selection, applied mix settings and failure
-history remain available. A pending source import continues and may finish while
-the owner is paused. Status, program navigation and queue edits remain usable.
+history remain available. A pending append import continues and may finish while
+the owner is paused. A pending replacement is superseded by the later halt.
+Status, program navigation and queue edits remain usable.
 An identical retained `halt` retry only replays its receipt, including after a
 later playback attempt has started.
 
@@ -342,10 +344,69 @@ capacity only. The first subsequent enqueue or import selects frame zero and
 remains paused until an explicit play request.
 
 Room selection, mix and failure history remain available. An independently
-pending import continues across a clear and can later populate the empty queue,
-paused. Use `cancel_import` to withdraw that separate operation. An orderly
+pending append import continues across a clear and can later populate the empty queue,
+paused. Use `cancel_import` to withdraw that separate operation. A replacement
+still preparing is superseded by the later clear. An orderly
 checkpoint can preserve either a never-populated owner or a cleared queue with
 retained media; both restore paused without starting receivers.
+
+## Prepare and replace the whole queue
+
+Use one `replace_program` request to choose a new complete local program while
+keeping the current program usable throughout preparation:
+
+```json
+{"seq":23,"command":"replace_program","path":"/absolute/path/next-song.flac","decode":true,"play":true}
+```
+
+`path` follows the existing local import rules. `decode` and `play` are strict
+booleans, both defaulting to `false`. There are no excerpt ranges or insertion
+positions. The same worker prepares and verifies the complete file through EOF;
+its bounded segments must all fit the remaining source inventory. Replacing a
+full 32-entry queue is allowed when enough source capacity remains, because the
+new entries replace the old queue together.
+
+An `accepted` receipt reserves the single preparation slot. Current audio,
+selection and queue remain available during decoding. Invalid input, decoder
+failure, insufficient capacity and cancelled preparation leave that queue
+intact. Once every segment is validated, the owner reports
+`source_import.state: "switching"` to attached readers and waits for every old
+receiver's STOP acknowledgement. New mutations wait behind this handoff. An
+unconfirmed STOP rejects the replacement and fails the owner with the old queue
+still intact; it cannot start the new program or save a clean checkpoint.
+
+After confirmed STOP, all new sources and queue entries become visible in one
+transaction. The queue consumes one revision, uses fresh entry IDs, and selects
+the new first sample. With the default `play: false`, completion reports paused
+frame zero. With `play: true`, the command remains pending until the replacement's
+actual receiver START is observed. A later pause, halt or stop can interrupt that
+START; its completion then explicitly reports `outcome: "interrupted"` and
+confirmed STOP instead of claiming playing state. If new receiver startup fails,
+the committed new program remains available under the ordinary recoverable
+playback-failure rules.
+
+The completion reports `effect: "program_replaced"`, `stop_confirmed: true`,
+`imported_program`, `source_program`, all `imported_tracks` and `imported_entries`,
+and exact `imported_sources` and `imported_frames`. Result reconciliation retains
+these identities. An identical retained retry replays its receipt and cannot
+replace media selected later.
+
+A later accepted pause, halt, play/resume, seek, selection, queue-changing edit,
+clear, or changed room selection supersedes a replacement still preparing. The
+original request receives `source_replacement_superseded`; the slot remains
+busy until worker retirement, and a racing successful result is discarded.
+Read-only queries, mix updates and rejected commands do not supersede it. An
+already accepted explicit `cancel_import` retains its own cancellation receipts.
+Once a prepared candidate owns the STOP handoff, later queued commands execute
+after that publication rather than overwriting it.
+
+Replacement retains old source files and their original program groups, so
+`sources` and `enqueue_program` can reuse them. Room and mix settings survive.
+It does not refund lifetime storage charges or bypass the 32-source inventory
+limit. An orderly checkpoint preserves both the replacement queue and retained
+sources; restoration starts paused. See the
+[attached client command](PLAYBACK_SERVICE.md#replace-the-program-after-preparation)
+for CLI and Python usage.
 
 ## Discover and reuse retained sources
 
@@ -547,7 +608,7 @@ STOP and import-rejection receipts.
 ### Cancel an unfinished import
 
 Use the original import's sequence to cancel its preparation without stopping
-the owner or current audio. This works for `import`, `import_program` and
+the owner or current audio. This works for `import`, `import_program`, `replace_program` and
 `import_rtp`. For example, to cancel import 8:
 
 ```json

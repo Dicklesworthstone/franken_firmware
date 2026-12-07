@@ -780,6 +780,27 @@ class SessionClient:
             payload["after"] = after
         return self.command(payload, seq=seq, wait=wait)
 
+    def replace_program(self, path, *, decode=False, play=False, seq=None, wait=True):
+        """Prepare a complete local program before replacing the owner's queue.
+
+        Default completion observes the previous receivers stopped and the new
+        program selected while paused. With play=True, completion waits for
+        the replacement's observed receiver START. Reconcile an unknown outcome
+        against this exact session and sequence before retrying the command.
+        """
+        try:
+            path = os.fspath(path)
+            if not isinstance(path, str) or not path or "\x00" in path or "://" in path:
+                raise ValueError("invalid path")
+            path = os.path.abspath(path)
+            if (len(path.encode("utf-8")) > 1024 or type(decode) is not bool
+                    or type(play) is not bool):
+                raise ValueError("invalid program replacement")
+        except (OSError, TypeError, ValueError, UnicodeError):
+            raise ClientError("invalid_program_replacement", session=self.session) from None
+        return self.command({"command": "replace_program", "path": path,
+                             "decode": decode, "play": play}, seq=seq, wait=wait)
+
     def import_rtp(self, path, *, rate, payload_type, after=None, seq=None, wait=True):
         """Admit a complete offline stereo L16 capture into the existing owner.
 
@@ -955,6 +976,12 @@ def main(argv=None):
     program.add_argument("--after", type=int, help="insert the complete program after this stable queue entry")
     program.add_argument("--seq", type=int, help="retry the exact request in the expected session")
     program.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
+    replacement = commands.add_parser("replace-program", help="prepare a whole local program and replace the queue")
+    replacement.add_argument("path")
+    replacement.add_argument("--decode", action="store_true", help="decode once through verified EOF with the owner's FFmpeg")
+    replacement.add_argument("--play", action="store_true", help="start the prepared replacement after the previous audio stops")
+    replacement.add_argument("--seq", type=int, help="retry the exact request in the expected session")
+    replacement.add_argument("--no-wait", action="store_true", help="return admission only; preparation and replacement continue")
     for name in ("next-program", "previous-program", "select-program", "seek-program",
                  "enqueue-program", "move-program", "remove-program"):
         navigation = commands.add_parser(name, help="control complete programs in the existing queue")
@@ -1039,6 +1066,11 @@ def main(argv=None):
             elif args.operation == "import-program":
                 output = client.import_program(args.path, decode=args.decode, after=args.after,
                                                seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation == "replace-program":
+                output = client.replace_program(args.path, decode=args.decode, play=args.play,
+                                                seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
             elif args.operation in {"next-program", "previous-program", "select-program", "seek-program",

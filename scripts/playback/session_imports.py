@@ -74,12 +74,14 @@ def validate_import(command):
     Ranges refer to canonical 48 kHz stereo frames when decode is selected.
     """
     if (type(command) is not dict or type(command.get("command")) is not str
-            or command["command"] not in {"import", "import_program", "import_rtp"}):
+            or command["command"] not in {"import", "import_program", "replace_program", "import_rtp"}):
         raise SourceImportError("invalid_import_command")
-    program = command["command"] == "import_program"
+    replacing = command["command"] == "replace_program"
+    program = replacing or command["command"] == "import_program"
     rtp = command["command"] == "import_rtp"
     required = {"command", "seq", "path"} | ({"rate", "payload_type"} if rtp else set() if program else {"frames"})
-    optional = {"after"} if rtp else {"decode", "after"} | (set() if program else {"start_frame"})
+    optional = ({"decode", "play"} if replacing else {"after"} if rtp
+                else {"decode", "after"} | (set() if program else {"start_frame"}))
     if (not required <= command.keys() or command.keys() - required - optional
             or type(command["seq"]) is not int or not 1 <= command["seq"] <= MAX_SEQUENCE):
         raise SourceImportError("invalid_import_command")
@@ -98,6 +100,9 @@ def validate_import(command):
     decode = command.get("decode", False)
     if type(decode) is not bool:
         raise SourceImportError("invalid_import_decode")
+    play = command.get("play", False)
+    if replacing and type(play) is not bool:
+        raise SourceImportError("invalid_import_play")
     if ("after" in command and (type(command["after"]) is not int
                                 or not 1 <= command["after"] <= MAX_ENTRY_ID)):
         raise SourceImportError("invalid_import_entry")
@@ -108,7 +113,8 @@ def validate_import(command):
                 or not (96 <= payload_type <= 127 or rate == 44_100 and payload_type == 10)):
             raise SourceImportError("invalid_rtp_profile")
         return dict(command)
-    return {**command, "decode": decode, **({} if program else {"start_frame": start})}
+    return {**command, "decode": decode, **({"play": play} if replacing else {}),
+            **({} if program else {"start_frame": start})}
 
 
 class LocalSourceImporter:
@@ -292,7 +298,8 @@ class LocalSourceImporter:
         pathname replacement cannot bypass the lifetime byte budget.
         """
         normalized = validate_import(command)
-        if normalized["command"] == "import_program":
+        program = normalized["command"] in {"import_program", "replace_program"}
+        if program:
             max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
             if type(max_tracks) is not int or not 1 <= max_tracks <= session_sources.MAX_TRACKS:
                 raise SourceImportError("invalid_program_limits")
@@ -306,7 +313,7 @@ class LocalSourceImporter:
             raise SourceImportError("source_import_busy")
         self._preparing = True
         try:
-            if normalized["command"] == "import_program":
+            if program:
                 return self._prepare_program(normalized, profiles, max_tracks, checkpoint)
             if normalized["command"] == "import_rtp":
                 return self._prepare_rtp(normalized, profiles, checkpoint)

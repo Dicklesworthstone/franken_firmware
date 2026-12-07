@@ -166,7 +166,8 @@ The Python method is `client.halt(seq=None, wait=True)`. Its completed receipt
 reports `effect: "playback_halted"`, confirmed receiver STOP, a paused state and
 program frame zero. Resume starts a fresh receiver attempt from the current
 occurrence's first segment. The queue, frozen media, selected rooms, applied mix
-and any pending import remain in the running owner. A halt never requests a
+and any pending append import remain in the running owner. A slow replacement
+is superseded by this later halt. A halt never requests a
 terminal checkpoint or releases the service instance.
 
 The CLI accepts `--no-wait` and fenced `--seq` with the same lease and result
@@ -197,8 +198,9 @@ receipt cannot remove entries admitted later.
 Removing the final entry or program also leaves the same empty state. Admitted
 sources, room selection, mix settings and failure history stay available.
 Enqueueing a retained source or importing new media selects its first entry
-paused. An independent pending import continues across a clear; cancel it
-explicitly when its publication is no longer wanted. Empty queues, including
+paused. An independent pending append import continues across a clear; cancel it
+explicitly when its publication is no longer wanted. A pending replacement is
+superseded by the clear. Empty queues, including
 their retained sources and entry-ID history, survive orderly checkpoint/restore.
 See the [queue clearing contract](PLAYBACK_SESSION.md#clear-the-queue-and-choose-again).
 
@@ -331,6 +333,44 @@ queue entry. This is offline synthetic capture replay through the host path.
 See [RTP admission and provenance](PLAYBACK_SESSION.md#import-an-offline-rtp-capture)
 for format limits, conversion, storage budgets and checkpoint behavior.
 
+### Replace the program after preparation
+
+Use `replace-program` to prepare a complete new local file and replace the whole
+queue in the same running owner:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  --timeout 60 replace-program next-song.flac --decode --play
+```
+
+The Python method is `client.replace_program(path, decode=False, play=False,
+seq=None, wait=True)`. Omit `--play` to select the prepared program at frame zero
+and remain paused. With `--play`, normal completion waits for the new receivers'
+observed START. A later interrupt can instead produce a completed receipt with
+`outcome: "interrupted"` and confirmed STOP. Check the terminal state and outcome.
+
+Preparation leaves current audio and the old queue usable. The complete candidate
+must pass validation before the owner asks old receivers to STOP; only confirmed
+STOP permits the atomic replacement. Decoder errors, cancellation or exhausted
+source capacity preserve the old queue. A full queue can be replaced when the
+new program fits the remaining retained-source capacity. Room and mix settings
+remain in the owner, and old admitted programs remain available through `sources`.
+
+`--no-wait` returns transport admission; retain the instance and sequence for
+reconciliation. An exact fenced `--seq` retry never repeats a completed switch.
+A later accepted pause, halt, selection, seek, queue change or changed room
+selection supersedes a replacement still preparing, so an old request cannot
+restart audio after a newer playback choice. Explicit `cancel-import` also
+supports replacements. During the final STOP handoff, later mutations wait;
+attached status readers can observe `source_import.state: "switching"`.
+
+The normal terminal receipt reports `effect: "program_replaced"`, confirmed
+STOP, new entry/source IDs and the exact imported frame total. A deadline or
+lost connection after a possible write still means `outcome_unknown`; reconcile
+that exact request before retrying. See the
+[replacement transaction](PLAYBACK_SESSION.md#prepare-and-replace-the-whole-queue)
+for supersession, failure and checkpoint details.
+
 ### Cancel a pending source import
 
 Keep the `session` and `seq` from the original import's admission receipt. To
@@ -341,7 +381,8 @@ python3 scripts/playback/session_client.py --socket build/attachable-session-001
   --session INSTANCE_FROM_IMPORT_RECEIPT --timeout 60 cancel-import 8
 ```
 
-The CLI requires `--session` because an import sequence only identifies work in
+Cancellation also applies to a pending `replace-program`. The CLI requires
+`--session` because an import sequence only identifies work in
 that owner instance. This applies to the raw JSON `cancel_import` command too.
 The Python method is `client.cancel_import(import_seq, seq=None, wait=True)`.
 It requires `expected_session` or a previous connection through the same client;

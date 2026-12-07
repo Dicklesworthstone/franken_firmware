@@ -537,11 +537,13 @@ class PlaybackQueue:
         The owner has already frozen each finite segment before publication.
         This model never inserts a partial program or consumes one revision per
         segment. An empty queue selects the first new entry; an existing current
-        entry stays selected. Omitted after appends the batch.
+        entry stays selected on append. Replacement selects the new first entry,
+        retains old source identities and leaves the old queue intact until commit.
         """
         if (type(command) is not dict or type(command.get("command")) is not str
-                or command["command"] != "import_program"
-                or command.keys() - {"command", "seq", "after"}
+                or command["command"] not in {"import_program", "replace_program"}
+                or command.keys() - ({"command", "seq"} if command["command"] == "replace_program"
+                                     else {"command", "seq", "after"})
                 or "seq" in command and (type(command["seq"]) is not int
                                          or not 1 <= command["seq"] <= MAX_SEQUENCE)):
             raise QueueError("invalid_queue_command")
@@ -549,9 +551,10 @@ class PlaybackQueue:
             raise QueueError("invalid_import_count")
         if self._track_count + count > MAX_TRACKS:
             raise QueueError("queue_source_limit")
+        replacing = command["command"] == "replace_program"
         index = (self._find(command["after"]) + 1
                  if "after" in command else len(self._entries))
-        if len(self._entries) + count > MAX_ENTRIES:
+        if count + (0 if replacing else len(self._entries)) > MAX_ENTRIES:
             raise QueueError("queue_full")
         if self._next_id + count - 1 > MAX_ENTRY_ID:
             raise QueueError("queue_entry_id_limit")
@@ -560,9 +563,10 @@ class PlaybackQueue:
         tracks = tuple(range(self._track_count, self._track_count + count))
         identities = tuple(range(self._next_id, self._next_id + count))
         added = tuple(QueueEntry(entry, track) for entry, track in zip(identities, tracks))
-        entries = self._entries[:index] + added + self._entries[index:]
-        current = identities[0] if self._current_id is None else self._current_id
-        track = tracks[0] if self._current_id is None else self.current_track
+        entries = added if replacing else self._entries[:index] + added + self._entries[index:]
+        select_first = replacing or self._current_id is None
+        current = identities[0] if select_first else self._current_id
+        track = tracks[0] if select_first else self.current_track
         return QueueImportsPlan(
             self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
             self._entries, self._next_id, self._revision, self._current_id, current,

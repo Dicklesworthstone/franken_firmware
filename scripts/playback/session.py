@@ -67,6 +67,7 @@ COMMAND_FIELDS = {
     "group": {"group_id", "rooms"},
     "import": {"path", "frames", "start_frame", "decode", "after"},
     "import_program": {"path", "decode", "after"},
+    "replace_program": {"path", "decode", "play"},
     "programs": {"offset", "queue_revision"},
     "sources": {"offset", "source_revision"},
     "next_program": {"queue_revision"}, "previous_program": {"queue_revision"},
@@ -429,6 +430,7 @@ class Session:
         self.pending_group = None
         self.pending_import = None
         self.pending_import_cancel = None
+        self.pending_replacement = None
         self.start_details = {}
         self.want_play = self.done = False
         self.exit_code = 0
@@ -638,6 +640,8 @@ class Session:
         if pending and self.pending_import_cancel is not None:
             return {"seq": self.pending_import["seq"], "state": "cancelling",
                     "cancel_seq": self.pending_import_cancel["seq"]}
+        if pending and self.pending_replacement is not None:
+            return {"seq": self.pending_import["seq"], "state": "switching"}
         return {"seq": self.pending_import["seq"], "state": "preparing" if pending else "discarding"}
 
     def _response(self, record, *, remember=True):
@@ -719,7 +723,11 @@ class Session:
                 self.reject({"seq": sequence}, reason, stop_confirmed=stop_confirmed)
 
     def poll(self, *, active=False):
-        self.service_import()
+        if self.service_import() or self.pending_replacement is not None:
+            # A prepared replacement owns this checkpoint through old STOP.
+            # Do not read another command that could overwrite its transition
+            # or its newly scheduled START before the attempt observes it.
+            return
         try:
             command = self.commands.read()
         except SessionError as error:
@@ -760,7 +768,7 @@ class Session:
         if kind == "result" and requested is None:
             self.reject(command, "result_unavailable")
             return
-        if kind in {"import", "import_program", "import_rtp"}:
+        if kind in {"import", "import_program", "import_rtp", "replace_program"}:
             self.import_source(command, active=active)
             return
         if kind == "cancel_import":
@@ -844,6 +852,11 @@ class Session:
             self.reject(command, "start_pending")
             return
         self._response({"event": "accepted", "seq": command["seq"], "command": kind})
+        if (kind in {"play", "resume", "pause", "halt", "seek", "seek_queue", "select", "next", "previous",
+                     "clear_queue"} | PROGRAM_COMMANDS
+                or queue_plan is not None and queue_plan.changed
+                or group_selection is not None and not self.groups.is_current(group_selection)):
+            self.supersede_replacement()
         if kind == "status":
             settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
             if self.groups is not None:
@@ -906,7 +919,7 @@ class Session:
             # The capture's complete duration becomes known in the worker.
             # Admit a slot now, then recheck the observed horizon at publication.
             queue_command["command"] = "import"
-        if command["command"] == "import_program":
+        if command["command"] in {"import_program", "replace_program"}:
             # Before preparation, admit one slot and the insertion target. The
             # worker receives the remaining capacity; all actual horizons and
             # the possibly changed owner state are checked again at publication.
@@ -992,6 +1005,24 @@ class Session:
 
     def publish_program(self, command, prepared):
         """Install every prepared segment in one owner-thread transaction."""
+        queue_plan, group_plan, tracks, programs = self.program_publication(command, prepared)
+        # Preparation/validation cannot expose a prefix. These commits perform
+        # no callbacks or file I/O, so observers see one complete append with
+        # the existing playback entry, cursor and room intent unchanged.
+        was_empty = not self.queue.entries
+        if group_plan is not None:
+            self.groups.commit_sources(group_plan)
+        self.queue.commit_imports(queue_plan)
+        self.tracks, self.programs = tracks, programs
+        if was_empty:
+            self.frame, self.state, self.want_play = 0, "paused", False
+        self.complete(command, effect="program_imported", imported_sources=len(prepared.tracks),
+                      imported_program=queue_plan.imported_entries[0],
+                      source_program=queue_plan.imported_tracks[0] + 1,
+                      imported_frames=sum(source.frames for source in prepared.tracks), **queue_plan.details)
+
+    def program_publication(self, command, prepared):
+        """Validate a complete candidate without changing the usable program."""
         if (type(prepared) is not PreparedProgram or type(prepared.tracks) is not tuple
                 or not 1 <= len(prepared.tracks) <= MAX_TRACKS):
             raise SourceImportError("invalid_prepared_import")
@@ -1000,6 +1031,7 @@ class Session:
             if (type(source) is not PreparedImport or not isinstance(source.path, Path)
                     or not source.path.is_absolute() or source.path in paths
                     or type(source.start_frame) is not int or source.start_frame != 0
+                    or source.rtp is not None
                     or type(source.frames) is not int or not 1 <= source.frames <= SEGMENT_FRAMES
                     or index < len(prepared.tracks) - 1 and source.frames != SEGMENT_FRAMES
                     or any(type(digest) is not str or len(digest) != 64
@@ -1019,21 +1051,44 @@ class Session:
                                        source.source_sha256, source.pcm_sha256)
                                   for source in prepared.tracks))
         programs = self.programs.append(horizons, whole_program=True)
-        # Preparation/validation above cannot expose a prefix. These commits
-        # perform no callbacks or file I/O, so observers see one complete import
-        # with the existing playback entry, cursor and room intent unchanged.
-        was_empty = not self.queue.entries
+        return queue_plan, group_plan, tracks, programs
+
+    def stage_replacement(self, command, prepared):
+        """Keep the old queue until every old receiver has confirmed STOP."""
+        publication = self.program_publication(command, prepared)
+        self.pending_import = command
+        self.pending_replacement = publication
+        if self.state in {"starting", "playing"} or self.want_play and self.start_command is not None:
+            self.transition = command
+        else:
+            self.apply_replacement(command)
+        return True
+
+    def apply_replacement(self, command):
+        if (self.pending_import is None or self.pending_import["seq"] != command["seq"]
+                or self.pending_replacement is None):
+            raise SessionError("missing_replacement_transition")
+        queue_plan, group_plan, tracks, programs = self.pending_replacement
+        # This pure owner-thread publication is reached only while quiescent
+        # or after STOP evidence. Retained source identities and charges remain.
         if group_plan is not None:
             self.groups.commit_sources(group_plan)
         self.queue.commit_imports(queue_plan)
-        self.tracks = tracks
-        self.programs = programs
-        if was_empty:
-            self.frame, self.state, self.want_play = 0, "paused", False
-        self.complete(command, effect="program_imported", imported_sources=len(horizons),
-                      imported_program=queue_plan.imported_entries[0],
-                      source_program=queue_plan.imported_tracks[0] + 1,
-                      imported_frames=sum(horizons), **queue_plan.details)
+        imported = tracks[len(self.tracks):]
+        self.tracks, self.programs = tracks, programs
+        self.pending_import = self.pending_import_cancel = self.pending_replacement = None
+        self.frame, self.state, self.want_play = 0, "paused", False
+        details = {"effect": "program_replaced", "stop_confirmed": True,
+                   "imported_sources": len(imported), "imported_frames": sum(track.frames for track in imported),
+                   "imported_program": queue_plan.imported_entries[0],
+                   "source_program": queue_plan.imported_tracks[0] + 1, **queue_plan.details}
+        if command["play"]:
+            self.want_play, self.start_command = True, command
+            # Harmless queue edits can run before START is observed. As with
+            # other handoffs, report the revision at that actual observation.
+            self.start_details = {key: value for key, value in details.items() if key != "queue_revision"}
+        else:
+            self.complete(command, **details)
 
     def import_source(self, command, *, active):
         try:
@@ -1047,8 +1102,9 @@ class Session:
                 raise SourceImportError("source_import_requires_pause")
             self.source_plans(normalized)
             limits = ({"max_tracks": min(MAX_TRACKS - len(self.tracks),
-                                         MAX_ENTRIES - len(self.queue.entries))}
-                      if normalized["command"] == "import_program" else {})
+                                         MAX_ENTRIES if normalized["command"] == "replace_program"
+                                         else MAX_ENTRIES - len(self.queue.entries))}
+                      if normalized["command"] in {"import_program", "replace_program"} else {})
             if asynchronous:
                 self.importer.submit(normalized, self.source_profiles(), **limits)
                 self.pending_import = normalized
@@ -1060,7 +1116,10 @@ class Session:
                     self.events.service()
                 prepared = self.importer.prepare(normalized, self.source_profiles(), checkpoint=checkpoint,
                                                  **limits)
-                self.publish_source(normalized, prepared)
+                if normalized["command"] == "replace_program":
+                    self.stage_replacement(normalized, prepared)
+                else:
+                    self.publish_source(normalized, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
             if getattr(error, "cleanup_failed", False):
                 self.importer = None
@@ -1068,6 +1127,34 @@ class Session:
                 self.reject(command, "source_import_cleanup_failed")
                 return
             self.reject(command, error.code)
+
+    def supersede_replacement(self):
+        """A later accepted playback choice fences an unpublished replacement.
+
+        Cancellation saves work when available; the terminal receipt is the
+        publication fence even if a result is already buffered or cancellation
+        is backpressured. Keep the slot until the worker proves job retirement.
+        """
+        command = self.pending_import
+        if (command is None or command["command"] != "replace_program"
+                or self.pending_import_cancel is not None or self.pending_replacement is not None):
+            return
+        saved = self.results.get(command["seq"])
+        if saved is None or saved["terminal"]:
+            return
+        reason = "source_replacement_superseded"
+        cancel = getattr(self.importer, "cancel", None)
+        if callable(cancel):
+            try:
+                if type(cancel(command["seq"])) is not bool:
+                    raise SourceImportError("invalid_import_result")
+            except SourceImportError as error:
+                if getattr(error, "cleanup_failed", False) or error.code == "invalid_import_result":
+                    reason = ("source_import_cleanup_failed" if getattr(error, "cleanup_failed", False)
+                              else error.code)
+                    self.importer = self.pending_import = None
+                    self.exit_code = 1
+        self.reject(command, reason)
 
     def cancel_import(self, command):
         """Fence one unpublished source without stopping the current audio.
@@ -1136,6 +1223,13 @@ class Session:
         A terminally rejected command can never publish a late worker result.
         """
         command = self.pending_import
+        if self.pending_replacement is not None:
+            saved = None if command is None else self.results.get(command["seq"])
+            if self.done or saved is None or saved["terminal"]:
+                # This worker result was already consumed. Recovery can reject
+                # its handoff; never wait for a second, nonexistent job result.
+                self.pending_import = self.pending_import_cancel = self.pending_replacement = None
+            return
         if (command is None or self.importer is None or self.transition is not None
                 or self.pending_queue is not None or self.pending_group is not None):
             return
@@ -1157,16 +1251,20 @@ class Session:
             if self.done or saved is None or saved["terminal"]:
                 return
             if cancellation is not None:
-                expected = PreparedProgram if command["command"] == "import_program" else PreparedImport
+                expected = (PreparedProgram if command["command"] in {"import_program", "replace_program"}
+                            else PreparedImport)
                 if type(prepared) is not expected:
                     raise SourceImportError("invalid_import_result")
                 self.reject(command, "source_import_cancelled", cancel_seq=cancellation["seq"])
                 self._settle_import_cancel(cancellation)
                 return
+            if command["command"] == "replace_program":
+                return self.stage_replacement(command, prepared)
             self.publish_source(command, prepared)
         except (SourceImportError, QueueError, SessionGroupError) as error:
             self.pending_import = None
             self.pending_import_cancel = None
+            self.pending_replacement = None
             if (getattr(error, "cleanup_failed", False)
                     or error.code in {"invalid_import_result", "invalid_prepared_import"}):
                 self.importer = None
@@ -1200,6 +1298,9 @@ class Session:
         details = {}
         if kind in {"stop", "eof"}:
             self.finish(command, stop_confirmed=True)
+            return
+        if kind == "replace_program":
+            self.apply_replacement(command)
             return
         if kind == "halt":
             # Cancellation reaches here only after every old receiver has

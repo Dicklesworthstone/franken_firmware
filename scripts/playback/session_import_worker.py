@@ -180,7 +180,7 @@ class SourceImportWorker:
             raise SourceImportError("source_import_protocol_failed")
         if attempt == self._attempts:
             valid = source == self._source_bytes and canonical == self._canonical_bytes
-        elif command["command"] == "import_program":
+        elif command["command"] in {"import_program", "replace_program"}:
             # Every reservation is one complete segment's WAV allocation.
             # A partial final segment is charged only after decoder EOF/exit.
             cost = canonical - self._canonical_bytes
@@ -305,7 +305,8 @@ class SourceImportWorker:
                                           value["start_frame"], value["frames"],
                                           value["source_sha256"], value["pcm_sha256"], metadata)
                 self._result = ImportResult(command["seq"], prepared=prepared)
-            elif command["command"] == "import_program" and set(record) == common | {"prepared_program"}:
+            elif (command["command"] in {"import_program", "replace_program"}
+                  and set(record) == common | {"prepared_program"}):
                 value = record["prepared_program"]
                 if (attempt != self._attempts + 1 or type(value) is not dict
                         or set(value) != {"tracks_b64"} or type(value["tracks_b64"]) is not str
@@ -388,7 +389,7 @@ class SourceImportWorker:
     def submit(self, command, profiles, *, max_tracks=None):
         """Send one complete PIPE_BUF-bounded request without waiting or retrying."""
         normalized = validate_import(command)
-        program = normalized["command"] == "import_program"
+        program = normalized["command"] in {"import_program", "replace_program"}
         unknown_horizon = program or normalized["command"] == "import_rtp"
         if program:
             max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
@@ -620,10 +621,10 @@ def _emit(record):
 
 
 def _worker_command(record):
-    program = record.get("op") == "import_program"
+    program = record.get("op") in ("import_program", "replace_program")
     fields = {"op", "command", "profiles"} | ({"max_tracks"} if program else set())
     if (set(record) != fields or type(record["op"]) is not str
-            or record["op"] not in {"import", "import_program", "import_rtp"}
+            or record["op"] not in {"import", "import_program", "replace_program", "import_rtp"}
             or type(record["command"]) is not dict or type(record["profiles"]) is not list
             or not 1 <= len(record["profiles"]) <= 8
             or program and not _integer(record["max_tracks"], 1, session_sources.MAX_TRACKS)):
