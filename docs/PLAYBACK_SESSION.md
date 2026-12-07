@@ -98,6 +98,75 @@ advertising readiness. Direct PCM WAV input and retained canonical files
 each have a 64 MiB ceiling. Once ready, the owner can play, edit, checkpoint and restore
 the queue after the original file moves or changes.
 
+## Navigate whole programs
+
+Whole files admitted with `--program` or `import_program` retain their logical
+program boundary even when they occupy several ten-second receiver runs.
+Ordinary startup excerpts, playlist entries, and `import` excerpts each begin
+as a separate program. Segment-level commands such as `next`, `previous`,
+`select`, and `seek` retain their existing behavior.
+
+Inspect the logical queue with:
+
+```json
+{"seq":10,"command":"programs"}
+```
+
+The completed receipt's `programs` object contains `queue_revision`,
+`current_program`, `offset`, `next_offset`, and up to four program rows.
+Each row contains the occurrence's `program` ID, its original
+`source_program` ID, the actual `entries` and `tracks`, its total `frames`,
+and its `queue_start_frame` and `queue_end_frame`. Follow a non-null
+`next_offset` with a new command and the first page's `queue_revision`.
+Offsets after zero require that revision; omitting it returns
+`program_revision_required`. A changed queue rejects the stale revision instead
+of combining incompatible pages.
+
+Use an occurrence's returned `program` ID for the following controls. For
+example, if inspection returns program 4 at queue revision 7, this seeks to
+15 seconds within that occurrence:
+
+```json
+{"seq":11,"command":"seek_program","program":4,"frame":720000,"queue_revision":7}
+```
+
+| Command | Effect |
+| --- | --- |
+| `next_program` / `previous_program` | Select the adjacent logical occurrence at its first frame, including when the current position is in an interior segment. |
+| `select_program` with `program` | Select that occurrence's first segment and rewind to frame zero, including when it is already selected. |
+| `seek_program` with `program` and `frame` | Seek relative to the entire occurrence using canonical 48 kHz stereo frames. |
+
+All four commands accept an optional `queue_revision`. Supplying the revision
+from inspection prevents an intervening queue edit or automatic advancement
+from changing the meaning of the request. While playing, the owner confirms
+every old receiver's STOP before starting the selected range with fresh
+transport identity and a shared anchor. While paused, it changes selection
+without starting output. An unconfirmed stop prevents a successor. A seek to an
+interior segment boundary selects the next segment at frame zero. A seek to the
+exact program end selects the final segment's one-past-end position without
+automatically starting the following program.
+
+Status and command receipts report `program`, `program_frames`, and
+`program_frame` alongside the existing segment and queue positions.
+`program_frame` is unknown while playing or when receiver evidence cannot
+establish the cursor; it is never extrapolated from elapsed time.
+
+An occurrence consists only of adjacent, successive segments from one source
+program. Repeating, removing or reordering queue entries can split or combine
+those runs. The occurrence ID is its first present queue entry ID, so removing
+that first entry changes the occurrence's ID. The separate `source_program`
+ID identifies the admitted source grouping; it is not a navigation target.
+No operation fills a removed segment back in or silently merges a repeated
+segment with the original program.
+
+Whole-program import completion also reports `imported_program` and
+`source_program`. Orderly checkpoints preserve these source groupings and
+the queue's stable entry IDs. Older checkpoints without grouping metadata
+restore each saved source as its own program. This navigation layer preserves
+the existing finite receiver runs, rebuffer intervals, 32-source and 32-entry
+limits, and retained-byte budgets.
+
+
 ## Command behavior
 
 | Command | Effect |
@@ -108,6 +177,7 @@ the queue after the original file moves or changes.
 | `seek_queue` with `frame` and optional `queue_revision` | Seek in the complete current queue at 48,000 frames per second. Repeated entries count separately. A revision mismatch rejects a stale view. Active output must confirm STOP before a successor starts. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
 | `queue` | Inspect the current entry, queue order, revision and number of admitted sources. |
+| `programs` with optional `offset` and `queue_revision` | Inspect up to four logical program occurrences; pages after offset zero require the first page's revision. |
 | `enqueue` with `track` and optional `after` | Insert another use of an admitted source after a stable entry ID, or append when `after` is omitted. |
 | `import` with `path`, `frames` and optional `start_frame`, `decode`, `after` | Prepare a new local excerpt in the background and insert it into the queue without interrupting the current source or changing its selection or cursor. |
 | `import_program` with `path` and optional `decode`, `after` | Prepare an entire local music file in the background and insert all of its bounded segments together, preserving the current playback entry. |

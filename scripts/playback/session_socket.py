@@ -20,6 +20,8 @@ import socket
 import stat
 import time
 
+from session_queue import QueueError
+
 
 SCHEMA = "ffw.session-control.v1"
 SESSION_SCHEMA = "ffw.playback-session.v1"
@@ -42,6 +44,7 @@ _FIELDS = {
     "hello": {"op", "id"},
     "state": {"op", "id", "session"},
     "catalog": {"op", "id", "session", "offset"},
+    "programs": {"op", "id", "session", "offset", "queue_revision"},
     "claim": {"op", "id", "session"},
     "heartbeat": {"op", "id", "session", "lease"},
     "release": {"op", "id", "session", "lease"},
@@ -117,10 +120,11 @@ class _Client:
 class SocketControl:
     """Commands + Events adapter; all methods run on the Session owner thread."""
 
-    def __init__(self, path, *, snapshot, result, catalog=None, lease_seconds=10,
+    def __init__(self, path, *, snapshot, result, catalog=None, programs=None, lease_seconds=10,
                  clock=time.monotonic, incarnation=None):
         if (not callable(snapshot) or not callable(result) or not callable(clock)
                 or catalog is not None and not callable(catalog)
+                or programs is not None and not callable(programs)
                 or type(lease_seconds) not in (int, float)
                 or not 1 <= lease_seconds <= 60 or not math.isfinite(lease_seconds)):
             raise SocketControlError("invalid_control_configuration")
@@ -132,6 +136,7 @@ class SocketControl:
         self.incarnation = incarnation
         self._snapshot, self._result, self._clock = snapshot, result, clock
         self._catalog = catalog
+        self._programs = programs
         self.lease_seconds = float(lease_seconds)
         self._last_time = float("-inf")
         self._clients = []
@@ -266,6 +271,21 @@ class SocketControl:
                 self._error(client, request_id, "group_catalog_required")
             else:
                 self._reply(client, request_id, "catalog", **self._catalog(offset))
+        elif operation == "programs":
+            offset, revision = request["offset"], request["queue_revision"]
+            if type(offset) is not int or not 0 <= offset < 32 or offset % 4:
+                self._error(client, request_id, "invalid_program_offset")
+            elif revision is not None and not _integer(revision, zero=True):
+                self._error(client, request_id, "invalid_queue_revision")
+            elif self._programs is None:
+                self._error(client, request_id, "program_catalog_required")
+            else:
+                try:
+                    page = self._programs(offset, revision)
+                except QueueError as error:
+                    self._error(client, request_id, error.code)
+                else:
+                    self._reply(client, request_id, "programs", **page)
         elif operation == "claim":
             if self._holder is not None and self._holder is not client:
                 self._error(client, request_id, "writer_busy")

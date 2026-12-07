@@ -34,6 +34,7 @@ from session_sources import SessionSourceError, prepare_tracks
 from session_program import SEGMENT_FRAMES, prepare_program
 from session_mix import SessionMix, SessionMixError
 from session_queue import MAX_ENTRIES, PlaybackQueue, QueueError
+from session_programs import ProgramCatalog, ProgramError
 from session_groups import SessionGroups, SessionGroupError
 from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram,
                              SourceImportError, validate_import)
@@ -51,6 +52,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 EOF = object()
 QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
+PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
 COMMAND_FIELDS = {
     "play": set(), "resume": set(), "pause": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
@@ -61,6 +63,10 @@ COMMAND_FIELDS = {
     "group": {"group_id", "rooms"},
     "import": {"path", "frames", "start_frame", "decode", "after"},
     "import_program": {"path", "decode", "after"},
+    "programs": {"offset", "queue_revision"},
+    "next_program": {"queue_revision"}, "previous_program": {"queue_revision"},
+    "select_program": {"program", "queue_revision"},
+    "seek_program": {"program", "frame", "queue_revision"},
 }
 
 
@@ -205,6 +211,8 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
             admitted.append(Track(path, track.start_frame, clip.frames,
                                   hashlib.sha256(data).hexdigest(), clip.sha256))
     options = {"members": members, "profiles": profiles, "group_id": group_id, "_snapshots": []}
+    if program is not None:
+        options["_programs"] = [list(range(len(admitted)))]
     # Runtime admission shares the startup snapshot ceilings. Count only owned
     # files while stopped; no original path is consulted by an active owner.
     options["_import_options"] = {
@@ -384,6 +392,8 @@ class Session:
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
         self.queue = PlaybackQueue(len(self.tracks))
+        self.programs = ProgramCatalog(tuple(track.frames for track in self.tracks),
+                                       self.options.pop("_programs", None))
         self.groups = self.options.pop("_groups", None)
         self.snapshots = tuple(self.options.pop("_snapshots", ()))
         live_mix = self.options.pop("_live_mix", None)
@@ -412,6 +422,9 @@ class Session:
         self.previous_exit_code = None
         if restored is not None:
             self.queue = PlaybackQueue.restore_state(restored["queue"], track_count=len(self.tracks))
+            groups = restored.get("programs", [[index] for index in range(len(self.tracks))])
+            self.programs = ProgramCatalog.restore_state(
+                groups, frames=tuple(track.frames for track in self.tracks))
             self.mixer = None if restored["mix"] is None else SessionMix.restore_state(restored["mix"])
             self.frame = restored["frame"]
             history = restored["history"]
@@ -448,8 +461,52 @@ class Session:
             return entry, end - start
         raise QueueError("invalid_seek_frame")
 
+    def check_queue_revision(self, revision):
+        if type(revision) is not int or revision != self.queue.revision:
+            raise QueueError("queue_revision_mismatch")
+
+    def program_page(self, offset=0, queue_revision=None):
+        """Read a bounded logical queue page without taking playback authority.
+
+        Subsequent pages name the first page's revision. A concurrent queue
+        edit or natural advance then fails explicitly instead of combining
+        programs from different queue states. No media file is opened here.
+        """
+        if type(offset) is not int or not 0 <= offset < MAX_ENTRIES or offset % 4:
+            raise QueueError("invalid_program_offset")
+        if offset and queue_revision is None:
+            raise QueueError("program_revision_required")
+        if queue_revision is not None:
+            self.check_queue_revision(queue_revision)
+        view = self.programs.metadata(self.queue)
+        rows = view["programs"]
+        return {"queue_revision": view["queue_revision"], "current_program": view["current_program"],
+                "offset": offset, "next_offset": offset + 4 if offset + 4 < len(rows) else None,
+                "programs": rows[offset:offset + 4]}
+
+    def program_edit(self, command):
+        """Resolve a whole-program control to the existing STOP-fenced queue path."""
+        if "queue_revision" in command:
+            self.check_queue_revision(command["queue_revision"])
+        kind = command["command"]
+        if kind in {"next_program", "previous_program"}:
+            entry = self.programs.neighbor(self.queue, kind.removesuffix("_program"))
+            offset = 0
+        elif kind == "select_program":
+            entry = self.programs.select(self.queue, command.get("program"))
+            offset = 0
+        else:
+            entry, offset = self.programs.locate(self.queue, command.get("program"), command["frame"])
+        return {"command": "select", "entry": entry}, {**command, "_entry_frame": offset}
+
     def position(self):
         frame = None if self.state in {"playing", "failed"} else self.frame
+        program = self.programs.current(self.queue)
+        before = 0
+        for entry, track in zip(program["entries"], program["tracks"]):
+            if entry == self.queue.current_id:
+                break
+            before += self.tracks[track].frames
         queue_frame = None
         for entry, start, end in self.queue_ranges():
             if entry == self.queue.current_id and frame is not None:
@@ -459,6 +516,8 @@ class Session:
                 "entry": self.queue.current_id, "queue_index": self.queue.current_index,
                 "queue_revision": self.queue.revision,
                 "frame": frame, "queue_frame": queue_frame, "queue_frames": end,
+                "program": program["program"], "program_frames": program["frames"],
+                "program_frame": None if frame is None else before + frame,
                 "resume_available": self.state in {"paused", "ended"} and self.frame is not None}
 
     def snapshot(self):
@@ -546,6 +605,8 @@ class Session:
                   "queue_revision", "affected_entry", "target_entry", "target_track", "queue_changed",
                   "group_id", "imported_track", "imported_frames", "track_count",
                   "imported_tracks", "imported_entries", "imported_sources"}
+        fields.update({"program", "program_frame", "program_frames", "target_program_frame",
+                       "imported_program", "source_program"})
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -582,7 +643,7 @@ class Session:
                 or not isinstance(command.get("command"), str)
                 or command["command"] not in COMMAND_FIELDS
                 or set(command) - {"seq", "command"} - COMMAND_FIELDS[command["command"]]
-                or (("frame" in command) != (command["command"] in {"seek", "seek_queue"}))
+                or (("frame" in command) != (command["command"] in {"seek", "seek_queue", "seek_program"}))
                 or (("result_seq" in command) != (command["command"] == "result"))):
             self.reject(command, "invalid_command", remember=False)
             return
@@ -634,22 +695,34 @@ class Session:
             self.reject(command, "already_playing" if active else "resume_position_unknown")
             return
         queue_plan = None
-        if kind in QUEUE_COMMANDS or kind in {"next", "previous", "seek_queue"}:
+        program_page = None
+        if kind == "programs":
+            try:
+                if "queue_revision" in command:
+                    self.check_queue_revision(command["queue_revision"])
+                program_page = self.program_page(command.get("offset", 0), command.get("queue_revision"))
+            except QueueError as error:
+                self.reject(command, error.code)
+                return
+        if kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in {"next", "previous", "seek_queue"}:
             try:
                 edit = command
-                if kind == "seek_queue":
+                if kind in PROGRAM_COMMANDS:
+                    edit, command = self.program_edit(command)
+                elif kind == "seek_queue":
                     entry, offset = self.locate_queue_frame(command)
                     edit = {"command": "select", "entry": entry}
                     command = {**command, "_entry_frame": offset}
                 elif kind in {"next", "previous"}:
                     edit = {"command": "select", "entry": self.queue.neighbor(kind)}
                 queue_plan = self.queue.prepare(edit)
-            except QueueError as error:
+            except (QueueError, ProgramError) as error:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
-                and kind not in {"status", "queue", "result", "stop", "pause", "mix"}
-                and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue")
+                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "mix"}
+                and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue"
+                     or kind in PROGRAM_COMMANDS)
                 and (group_selection is None
                      or not self.groups.is_current(group_selection))):
             self.reject(command, "start_pending")
@@ -663,6 +736,8 @@ class Session:
                           last_failure=self.last_failure, source_import=self.import_status(), **settings)
         elif kind == "queue":
             self.complete(command, queue=self.queue.metadata(), sources=len(self.tracks))
+        elif kind == "programs":
+            self.complete(command, programs=program_page)
         elif kind == "result":
             self.complete(command, result=requested)
         elif kind == "mix":
@@ -684,7 +759,7 @@ class Session:
                 else:
                     self.apply(command, was_playing=False)
         elif queue_plan is not None:
-            if not queue_plan.changes_current and kind != "seek_queue":
+            if not queue_plan.changes_current and kind != "seek_queue" and kind not in PROGRAM_COMMANDS:
                 self.queue.commit(queue_plan)
                 self.complete(command, **queue_plan.details)
             else:
@@ -757,12 +832,14 @@ class Session:
         queue_plan, group_plan = self.source_plans(command)
         tracks = (*self.tracks, Track(prepared.path, prepared.start_frame, prepared.frames,
                                       prepared.source_sha256, prepared.pcm_sha256))
+        programs = self.programs.append((prepared.frames,), whole_program=False)
         # These are pure owner-thread commits, with no callback or I/O between
         # validation and publication. The current entry/cursor/mix are retained.
         if group_plan is not None:
             self.groups.commit_source(group_plan)
         self.queue.commit_import(queue_plan)
         self.tracks = tracks
+        self.programs = programs
         self.complete(command, effect="source_imported", imported_frames=prepared.frames,
                       **queue_plan.details)
 
@@ -794,6 +871,7 @@ class Session:
         tracks = (*self.tracks, *(Track(source.path, source.start_frame, source.frames,
                                        source.source_sha256, source.pcm_sha256)
                                   for source in prepared.tracks))
+        programs = self.programs.append(horizons, whole_program=True)
         # Preparation/validation above cannot expose a prefix. These commits
         # perform no callbacks or file I/O, so observers see one complete import
         # with the existing playback entry, cursor and room intent unchanged.
@@ -801,7 +879,10 @@ class Session:
             self.groups.commit_sources(group_plan)
         self.queue.commit_imports(queue_plan)
         self.tracks = tracks
+        self.programs = programs
         self.complete(command, effect="program_imported", imported_sources=len(horizons),
+                      imported_program=queue_plan.imported_entries[0],
+                      source_program=queue_plan.imported_tracks[0] + 1,
                       imported_frames=sum(horizons), **queue_plan.details)
 
     def import_source(self, command, *, active):
@@ -915,7 +996,7 @@ class Session:
                 self.state, self.want_play = "paused", False
                 self.complete(command, outcome="position_unknown", **details)
                 return
-        elif kind in QUEUE_COMMANDS or kind in {"next", "previous", "seek_queue"}:
+        elif kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in {"next", "previous", "seek_queue"}:
             plan, self.pending_queue = self.pending_queue, None
             if plan is None:
                 raise SessionError("missing_queue_transition")
@@ -924,9 +1005,11 @@ class Session:
             # harmless edits may be admitted while that observation is pending.
             details = {key: value for key, value in plan.details.items()
                        if key != "queue_revision"}
-            self.frame = command["_entry_frame"] if kind == "seek_queue" else 0
+            self.frame = command["_entry_frame"] if kind == "seek_queue" or kind in PROGRAM_COMMANDS else 0
             if kind == "seek_queue":
                 details.update(target_frame=self.frame, target_queue_frame=command["frame"])
+            elif kind == "seek_program":
+                details.update(target_frame=self.frame, target_program_frame=command["frame"])
         if kind == "pause":
             self.state, self.want_play = "paused", False
             self.complete(command, stop_confirmed=True)
@@ -961,6 +1044,7 @@ class Session:
                              "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
                             for track in self.tracks],
                  "queue": self.queue.export_state(),
+                 "programs": self.programs.export_state(),
                  "mix": None if self.mixer is None else self.mixer.export_state(),
                  "selection": selection, "storage": storage,
                  "history": {"failure_count": self.failure_count, "last_failure": self.last_failure,

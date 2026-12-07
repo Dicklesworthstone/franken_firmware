@@ -195,6 +195,51 @@ instance fence, `--no-wait`, result reconciliation, and source/queue capacity
 rules apply. Each segment remains a finite receiver run with rebuffering;
 see [whole-program admission](PLAYBACK_SESSION.md#import-an-entire-program-while-the-owner-keeps-running).
 
+## Navigate complete programs through attached clients
+
+The client can inspect the owner's logical programs without taking the writer
+lease or consuming a playback sequence:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock programs
+```
+
+The Python API is `client.programs()`. It returns `queue_revision`,
+`current_program`, and the complete bounded list of program rows. A program
+row lists its occurrence ID (`program`), original source grouping
+(`source_program`), actual queue entries and source indexes, total frames,
+and its range within the queue. The client reads pages under one revision and
+fails if playback advancement or a queue edit invalidates that view.
+
+Use a returned occurrence ID and revision with the ordinary command API. For
+example, program 4 at revision 7 can seek to its fifteenth second:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  command '{"command":"seek_program","program":4,"frame":720000,"queue_revision":7}'
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  command '{"command":"next_program"}'
+```
+
+`previous_program` selects the previous occurrence; `select_program` with
+a `program` field rewinds that occurrence to its first sample. These commands
+preserve paused or playing intent and use the same observed STOP boundary as
+existing seek and queue selection. Their instance fencing, duplicate-result
+replay, unknown-outcome handling and reconciliation are unchanged.
+
+The wire operation `programs` accepts `offset` (0, 4, 8, and so on, below 32)
+and `queue_revision`. Its `programs` response supplies up to four rows and a
+`next_offset`. The revision is optional for offset zero and required for every
+later page; use the first response's revision. The client handles this
+automatically. This operation remains available while another connection holds
+the writer lease.
+
+See [whole-program navigation](PLAYBACK_SESSION.md#navigate-whole-programs)
+for queue-edit semantics, frame positions, checkpoint compatibility and the
+finite-run limits. Logical program navigation does not remove the rebuffer
+interval between receiver runs.
+
+
 ## The control protocol
 
 Each request is one UTF-8 JSON object followed by a newline. Requests carry a
@@ -223,6 +268,7 @@ retries of an existing sequence remain possible.
 | Operation | Additional request fields | Response and effect |
 | --- | --- | --- |
 | `state` | none | `state` contains a read-only owner snapshot, plus a paired event cursor and next sequence. It includes queue, selected group, mix, failure diagnostics and observed position. |
+| `programs` | `offset`, plus `queue_revision` after offset zero | Return a page of up to four logical program occurrences without taking a writer lease or playback sequence. |
 | `claim` | none | `claimed` grants the connection a writer `lease` and reports `lease_seconds`, `next_seq` and current cursor; an existing writer produces `writer_busy`. |
 | `heartbeat` | `lease` | `renewed` extends the current connection's writer lease. |
 | `release` | `lease` | `released` relinquishes that connection's writer authority. |

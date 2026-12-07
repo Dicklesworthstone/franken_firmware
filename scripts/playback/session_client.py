@@ -42,7 +42,7 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}\Z")
 _REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
             "heartbeat": "renewed", "release": "released", "command": "queued",
-            "result": "result", "subscribe": "subscribed", "catalog": "catalog"}
+            "result": "result", "subscribe": "subscribed", "catalog": "catalog", "programs": "programs"}
 _EVENTS = {"ready", "accepted", "completed", "rejected", "started",
            "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
 
@@ -520,6 +520,89 @@ class SessionClient:
                 raise ProtocolError("invalid_response", session=self.session)
             return state["queue"]
 
+    def programs(self):
+        """Read one revision of the logical program queue without a writer lease.
+
+        Queue edits or selection changes between pages are reported as errors;
+        pages from different revisions are never combined into one result.
+        """
+        with self._operation() as deadline:
+            self._connect(deadline)
+            revision = current = None
+            programs, entries = [], set()
+            expected_start = 0
+            for offset in range(0, 32, 4):
+                page = self._roundtrip("programs", deadline, offset=offset, queue_revision=revision)
+                rows = page.get("programs")
+                observed_revision, observed_current = page.get("queue_revision"), page.get("current_program")
+                if (type(page.get("offset")) is not int or page["offset"] != offset
+                        or not _integer(observed_revision, zero=True) or not _integer(observed_current)
+                        or revision is not None and observed_revision != revision
+                        or current is not None and observed_current != current
+                        or type(rows) is not list or not 1 <= len(rows) <= 4):
+                    raise ProtocolError("invalid_response", session=self.session)
+                revision, current = observed_revision, observed_current
+                for row in rows:
+                    if (type(row) is not dict or set(row) != {
+                            "program", "source_program", "entries", "tracks", "frames",
+                            "queue_start_frame", "queue_end_frame"}
+                            or not _integer(row["program"]) or type(row["source_program"]) is not int
+                            or not 1 <= row["source_program"] <= 32
+                            or type(row["entries"]) is not list or not 1 <= len(row["entries"]) <= 32
+                            or any(not _integer(entry) or entry in entries for entry in row["entries"])
+                            or len(set(row["entries"])) != len(row["entries"])
+                            or row["entries"][0] != row["program"]
+                            or type(row["tracks"]) is not list or len(row["tracks"]) != len(row["entries"])
+                            or any(type(track) is not int or not 0 <= track < 32 for track in row["tracks"])
+                            or type(row["frames"]) is not int or not 1 <= row["frames"] <= 32_000_000
+                            or type(row["queue_start_frame"]) is not int
+                            or row["queue_start_frame"] != expected_start
+                            or type(row["queue_end_frame"]) is not int
+                            or row["queue_end_frame"] != expected_start + row["frames"]):
+                        raise ProtocolError("invalid_response", session=self.session)
+                    entries.update(row["entries"])
+                    expected_start = row["queue_end_frame"]
+                    if len(entries) > 32 or expected_start > 32_000_000:
+                        raise ProtocolError("invalid_response", session=self.session)
+                    programs.append(row)
+                if "next_offset" in page and page["next_offset"] is None:
+                    if current not in {row["program"] for row in programs}:
+                        raise ProtocolError("invalid_response", session=self.session)
+                    return {"queue_revision": revision, "current_program": current, "programs": programs}
+                if (len(rows) != 4 or type(page.get("next_offset")) is not int
+                        or page["next_offset"] != offset + 4):
+                    raise ProtocolError("invalid_response", session=self.session)
+            raise ProtocolError("invalid_response", session=self.session)
+
+    def _program_control(self, kind, *, program=None, frame=None, queue_revision=None, seq=None, wait=True):
+        if (queue_revision is not None and not _integer(queue_revision, zero=True)
+                or kind in {"select_program", "seek_program"} and not _integer(program)
+                or kind == "seek_program" and not _integer(frame, zero=True)):
+            raise ClientError("invalid_program_command", session=self.session)
+        payload = {"command": kind}
+        if kind in {"select_program", "seek_program"}:
+            payload["program"] = program
+        if kind == "seek_program":
+            payload["frame"] = frame
+        if queue_revision is not None:
+            payload["queue_revision"] = queue_revision
+        return self.command(payload, seq=seq, wait=wait)
+
+    def next_program(self, *, queue_revision=None, seq=None, wait=True):
+        return self._program_control("next_program", queue_revision=queue_revision, seq=seq, wait=wait)
+
+    def previous_program(self, *, queue_revision=None, seq=None, wait=True):
+        return self._program_control("previous_program", queue_revision=queue_revision, seq=seq, wait=wait)
+
+    def select_program(self, program, *, queue_revision=None, seq=None, wait=True):
+        return self._program_control("select_program", program=program, queue_revision=queue_revision,
+                                     seq=seq, wait=wait)
+
+    def seek_program(self, program, frame, *, queue_revision=None, seq=None, wait=True):
+        """Seek in 48 kHz frames across the selected occurrence's segments."""
+        return self._program_control("seek_program", program=program, frame=frame,
+                                     queue_revision=queue_revision, seq=seq, wait=wait)
+
     def result(self, seq):
         if not _integer(seq):
             raise ClientError("invalid_sequence", session=self.session)
@@ -690,6 +773,7 @@ def main(argv=None):
     commands.add_parser("catalog", help="list named groups, stable room IDs and receiver profiles")
     commands.add_parser("status", help="read the owner's observed state")
     commands.add_parser("queue", help="read queue metadata")
+    commands.add_parser("programs", help="read complete programs at one queue revision")
     result = commands.add_parser("result", help="reconcile a sequence without submitting another command")
     result.add_argument("seq", type=int)
     events = commands.add_parser("events", help="read a bounded event prefix through the current cursor")
@@ -714,6 +798,15 @@ def main(argv=None):
     program.add_argument("--after", type=int, help="insert the complete program after this stable queue entry")
     program.add_argument("--seq", type=int, help="retry the exact request in the expected session")
     program.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
+    for name in ("next-program", "previous-program", "select-program", "seek-program"):
+        navigation = commands.add_parser(name, help="navigate complete programs in the existing queue")
+        if name in {"select-program", "seek-program"}:
+            navigation.add_argument("program", type=int, help="program occurrence ID from programs")
+        if name == "seek-program":
+            navigation.add_argument("frame", type=int, help="position in this program's 48 kHz frames")
+        navigation.add_argument("--queue-revision", type=int, help="require this observed queue revision")
+        navigation.add_argument("--seq", type=int, help="retry the exact request in the expected session")
+        navigation.add_argument("--no-wait", action="store_true", help="return command admission only")
     args = parser.parse_args(argv)
     status = 0
     try:
@@ -727,6 +820,9 @@ def main(argv=None):
                           "catalog": client.catalog()}
             elif args.operation == "queue":
                 output = {"schema": SCHEMA, "event": "queue", "session": client.session, "queue": client.queue()}
+            elif args.operation == "programs":
+                output = {"schema": SCHEMA, "event": "programs", "session": client.session,
+                          "programs": client.programs()}
             elif args.operation == "result":
                 output = {"schema": SCHEMA, "event": "result", "session": client.session,
                           "seq": args.seq, "result": client.result(args.seq)}
@@ -741,6 +837,15 @@ def main(argv=None):
             elif args.operation == "import-program":
                 output = client.import_program(args.path, decode=args.decode, after=args.after,
                                                seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
+            elif args.operation in {"next-program", "previous-program", "select-program", "seek-program"}:
+                options = {"queue_revision": args.queue_revision, "seq": args.seq, "wait": not args.no_wait}
+                if args.operation in {"select-program", "seek-program"}:
+                    options["program"] = args.program
+                if args.operation == "seek-program":
+                    options["frame"] = args.frame
+                output = getattr(client, args.operation.replace("-", "_"))(**options)
                 if output["event"] == "rejected":
                     status = 2
             else:

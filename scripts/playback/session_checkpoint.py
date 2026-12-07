@@ -29,6 +29,7 @@ from pcm import MAX_FRAMES
 from rooms import GROUP_ID, select_group
 from session_mix import SessionMix, SessionMixError
 from session_queue import PlaybackQueue, QueueError
+from session_programs import ProgramCatalog, ProgramError
 from wave_source import read_wave
 
 
@@ -295,7 +296,8 @@ def _artifact(root, relative, limit):
 
 
 def _state(value):
-    if (not _fields(value, {"schema", "tracks", "queue", "mix", "selection", "frame", "storage", "history"})
+    fields = {"schema", "tracks", "queue", "mix", "selection", "frame", "storage", "history"}
+    if (type(value) is not dict or set(value) not in (fields, fields | {"programs"})
             or value["schema"] != SCHEMA or type(value["tracks"]) is not list
             or not 1 <= len(value["tracks"]) <= MAX_TRACKS):
         raise CheckpointError("invalid_checkpoint_state")
@@ -312,9 +314,12 @@ def _state(value):
         paths.add(track["path"])
     try:
         queue = PlaybackQueue.restore_state(value["queue"], track_count=len(value["tracks"]))
+        if "programs" in value:
+            ProgramCatalog.restore_state(value["programs"], frames=tuple(
+                track["frames"] for track in value["tracks"]))
         if value["mix"] is not None:
             SessionMix.restore_state(value["mix"])
-    except (QueueError, SessionMixError):
+    except (QueueError, SessionMixError, ProgramError):
         raise CheckpointError("invalid_checkpoint_models") from None
     if value["frame"] is not None and not _integer(value["frame"], 0, value["tracks"][queue.current_track]["frames"]):
         raise CheckpointError("invalid_checkpoint_frame")
