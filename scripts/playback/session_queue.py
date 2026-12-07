@@ -99,6 +99,26 @@ class QueueImportsPlan(QueuePlan):
                 "queue_changed": self.changed, "track_count": self.track_count}
 
 
+@dataclass(frozen=True, slots=True)
+class QueueBatchPlan(QueuePlan):
+    """One atomic edit of an owner's resolved program occurrence or sources."""
+
+    _command: tuple[tuple[str, str | int | tuple[int, ...]], ...] = field(repr=False)
+    _before_track_count: int = field(repr=False)
+    affected_entries: tuple[int, ...]
+    imported_entries: tuple[int, ...]
+
+    @property
+    def details(self):
+        value = {"queue_revision": self.base_revision + int(self.changed),
+                 "affected_entries": list(self.affected_entries),
+                 "target_entry": self.after_id, "target_track": self.target_track,
+                 "queue_changed": self.changed}
+        if self.imported_entries:
+            value["imported_entries"] = list(self.imported_entries)
+        return value
+
+
 class PlaybackQueue:
     """A fixed-capacity queue referencing independently frozen source snapshots."""
 
@@ -294,6 +314,136 @@ class PlaybackQueue:
             raise QueueError("invalid_queue_plan")
         # Use the independently reconstructed state, not arbitrary fields from
         # a caller-created dataclass. All checks precede the first mutation.
+        self._entries = expected.entries
+        self._current_id = expected.after_id
+        self._next_id = expected.next_id
+        self._revision += int(expected.changed)
+        return self.metadata()
+
+    def prepare_batch(self, command):
+        """Resolve one bounded multi-entry edit without changing any queue state.
+
+        The session resolves logical program identity before calling this
+        method. Move/remove require the exact contiguous entry IDs, in queue
+        order. Enqueue takes admitted source ordinals and assigns fresh entry
+        IDs to the whole batch. All three operations consume at most one
+        revision; they never admit or retire a source.
+        """
+        if type(command) is not dict or type(command.get("command")) is not str:
+            raise QueueError("invalid_queue_command")
+        kind = command["command"]
+        fields = {"enqueue": ({"command", "tracks"}, {"seq", "after"}),
+                  "move": ({"command", "entries"}, {"seq", "before"}),
+                  "remove": ({"command", "entries"}, {"seq", "target"})}
+        if kind not in fields:
+            raise QueueError("invalid_queue_command")
+        required, optional = fields[kind]
+        if (not required <= command.keys() or command.keys() - required - optional
+                or "seq" in command and (type(command["seq"]) is not int
+                                         or not 1 <= command["seq"] <= MAX_SEQUENCE)):
+            raise QueueError("invalid_queue_command")
+
+        current, next_id = self._current_id, self._next_id
+        imported = ()
+        if kind == "enqueue":
+            tracks = command["tracks"]
+            if (type(tracks) is not tuple or not 1 <= len(tracks) <= MAX_ENTRIES
+                    or any(type(track) is not int or not 0 <= track < self._track_count
+                           for track in tracks)):
+                raise QueueError("invalid_queue_track")
+            index = self._find(command["after"]) + 1 if "after" in command else len(self._entries)
+            if len(self._entries) + len(tracks) > MAX_ENTRIES:
+                raise QueueError("queue_full")
+            if next_id + len(tracks) - 1 > MAX_ENTRY_ID:
+                raise QueueError("queue_entry_id_limit")
+            imported = affected = tuple(range(next_id, next_id + len(tracks)))
+            added = tuple(QueueEntry(entry, track) for entry, track in zip(affected, tracks))
+            after = self._entries[:index] + added + self._entries[index:]
+            next_id += len(tracks)
+        else:
+            affected = command["entries"]
+            if (type(affected) is not tuple or not 1 <= len(affected) <= MAX_ENTRIES
+                    or any(type(entry) is not int or not 1 <= entry <= MAX_ENTRY_ID
+                           for entry in affected) or len(set(affected)) != len(affected)):
+                raise QueueError("invalid_queue_entries")
+            indexes = tuple(self._find(entry) for entry in affected)
+            index = indexes[0]
+            if indexes != tuple(range(index, index + len(affected))):
+                raise QueueError("noncontiguous_queue_entries")
+            end = index + len(affected)
+            remaining = self._entries[:index] + self._entries[end:]
+            if kind == "remove":
+                if not remaining:
+                    raise QueueError("cannot_remove_last_entry")
+                after = remaining
+                if "target" in command:
+                    self._find(command["target"])
+                    if current not in affected or command["target"] in affected:
+                        raise QueueError("invalid_queue_target")
+                    current = command["target"]
+                elif current in affected:
+                    # Select the old following entry, or the old previous tail.
+                    # The owner resets its cursor only after observed STOP and
+                    # may name the first entry of the previous whole program.
+                    current = after[min(index, len(after) - 1)].entry
+            else:
+                if "before" in command:
+                    self._find(command["before"])
+                if command.get("before") in affected:
+                    after = self._entries
+                else:
+                    target = (next(i for i, entry in enumerate(remaining)
+                                   if entry.entry == command["before"])
+                              if "before" in command else len(remaining))
+                    moving = self._entries[index:end]
+                    after = remaining[:target] + moving + remaining[target:]
+
+        changed = after != self._entries or current != self._current_id
+        if changed and self._revision >= MAX_REVISION:
+            raise QueueError("queue_revision_limit")
+        return QueueBatchPlan(
+            self._owner, tuple(sorted((key, value) for key, value in command.items() if key != "seq")),
+            self._entries, self._next_id, self._revision, self._current_id, current,
+            affected[0], next(entry.track for entry in after if entry.entry == current),
+            after, next_id, changed, self._track_count, affected, imported)
+
+    def commit_batch(self, plan):
+        """Publish one exact batch, fencing stale owners, input and forged fields."""
+        if type(plan) is not QueueBatchPlan or plan._owner is not self._owner:
+            raise QueueError("invalid_queue_plan")
+        if (type(plan.changed) is not bool
+                or any(type(value) is not int for value in (
+                    plan.base_revision, plan.before_id, plan.after_id, plan.entry,
+                    plan.target_track, plan.next_id, plan._before_next_id,
+                    plan._before_track_count))
+                or any(type(entries) is not tuple or not 1 <= len(entries) <= MAX_ENTRIES
+                       or any(type(entry) is not QueueEntry or type(entry.entry) is not int
+                              or type(entry.track) is not int for entry in entries)
+                       for entries in (plan._before_entries, plan.entries))
+                or type(plan.affected_entries) is not tuple
+                or not 1 <= len(plan.affected_entries) <= MAX_ENTRIES
+                or type(plan.imported_entries) is not tuple
+                or len(plan.imported_entries) > MAX_ENTRIES
+                or any(type(entry) is not int
+                       for entry in plan.affected_entries + plan.imported_entries)
+                or type(plan._command) is not tuple or not 2 <= len(plan._command) <= 3
+                or any(type(item) is not tuple or len(item) != 2 or type(item[0]) is not str
+                       or type(item[1]) not in (str, int, tuple)
+                       or type(item[1]) is tuple and (
+                           not 1 <= len(item[1]) <= MAX_ENTRIES
+                           or any(type(value) is not int for value in item[1]))
+                       for item in plan._command)):
+            raise QueueError("invalid_queue_plan")
+        if (plan.base_revision != self._revision or plan.before_id != self._current_id
+                or plan._before_entries != self._entries or plan._before_next_id != self._next_id
+                or plan._before_track_count != self._track_count):
+            raise QueueError("stale_queue_plan")
+        try:
+            expected = self.prepare_batch(dict(plan._command))
+        except (QueueError, TypeError, ValueError):
+            raise QueueError("invalid_queue_plan") from None
+        if plan != expected:
+            raise QueueError("invalid_queue_plan")
         self._entries = expected.entries
         self._current_id = expected.after_id
         self._next_id = expected.next_id

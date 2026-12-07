@@ -574,16 +574,28 @@ class SessionClient:
                     raise ProtocolError("invalid_response", session=self.session)
             raise ProtocolError("invalid_response", session=self.session)
 
-    def _program_control(self, kind, *, program=None, frame=None, queue_revision=None, seq=None, wait=True):
+    def _program_control(self, kind, *, program=None, frame=None, source_program=None,
+                         after_program=None, before_program=None, queue_revision=None, seq=None, wait=True):
         if (queue_revision is not None and not _integer(queue_revision, zero=True)
-                or kind in {"select_program", "seek_program"} and not _integer(program)
-                or kind == "seek_program" and not _integer(frame, zero=True)):
+                or kind in {"select_program", "seek_program", "move_program", "remove_program"}
+                and not _integer(program)
+                or kind == "seek_program" and not _integer(frame, zero=True)
+                or kind == "enqueue_program" and (type(source_program) is not int
+                                                  or not 1 <= source_program <= 32)
+                or after_program is not None and not _integer(after_program)
+                or before_program is not None and not _integer(before_program)):
             raise ClientError("invalid_program_command", session=self.session)
         payload = {"command": kind}
-        if kind in {"select_program", "seek_program"}:
+        if kind in {"select_program", "seek_program", "move_program", "remove_program"}:
             payload["program"] = program
         if kind == "seek_program":
             payload["frame"] = frame
+        if kind == "enqueue_program":
+            payload["source_program"] = source_program
+            if after_program is not None:
+                payload["after_program"] = after_program
+        if kind == "move_program" and before_program is not None:
+            payload["before_program"] = before_program
         if queue_revision is not None:
             payload["queue_revision"] = queue_revision
         return self.command(payload, seq=seq, wait=wait)
@@ -602,6 +614,22 @@ class SessionClient:
         """Seek in 48 kHz frames across the selected occurrence's segments."""
         return self._program_control("seek_program", program=program, frame=frame,
                                      queue_revision=queue_revision, seq=seq, wait=wait)
+
+    def enqueue_program(self, source_program, *, after_program=None, queue_revision=None, seq=None, wait=True):
+        """Queue every admitted segment of an original program as a new occurrence."""
+        return self._program_control("enqueue_program", source_program=source_program,
+                                     after_program=after_program, queue_revision=queue_revision,
+                                     seq=seq, wait=wait)
+
+    def move_program(self, program, *, before_program=None, queue_revision=None, seq=None, wait=True):
+        """Move a contiguous program occurrence in one owner transaction."""
+        return self._program_control("move_program", program=program, before_program=before_program,
+                                     queue_revision=queue_revision, seq=seq, wait=wait)
+
+    def remove_program(self, program, *, queue_revision=None, seq=None, wait=True):
+        """Remove one program occurrence; source snapshots remain admitted."""
+        return self._program_control("remove_program", program=program, queue_revision=queue_revision,
+                                     seq=seq, wait=wait)
 
     def result(self, seq):
         if not _integer(seq):
@@ -798,12 +826,18 @@ def main(argv=None):
     program.add_argument("--after", type=int, help="insert the complete program after this stable queue entry")
     program.add_argument("--seq", type=int, help="retry the exact request in the expected session")
     program.add_argument("--no-wait", action="store_true", help="return admission only; preparation continues")
-    for name in ("next-program", "previous-program", "select-program", "seek-program"):
-        navigation = commands.add_parser(name, help="navigate complete programs in the existing queue")
-        if name in {"select-program", "seek-program"}:
+    for name in ("next-program", "previous-program", "select-program", "seek-program",
+                 "enqueue-program", "move-program", "remove-program"):
+        navigation = commands.add_parser(name, help="control complete programs in the existing queue")
+        if name in {"select-program", "seek-program", "move-program", "remove-program"}:
             navigation.add_argument("program", type=int, help="program occurrence ID from programs")
         if name == "seek-program":
             navigation.add_argument("frame", type=int, help="position in this program's 48 kHz frames")
+        if name == "enqueue-program":
+            navigation.add_argument("source_program", type=int, help="original source program ID from programs")
+            navigation.add_argument("--after-program", type=int, help="insert after this occurrence (default append)")
+        if name == "move-program":
+            navigation.add_argument("--before-program", type=int, help="move before this occurrence (default append)")
         navigation.add_argument("--queue-revision", type=int, help="require this observed queue revision")
         navigation.add_argument("--seq", type=int, help="retry the exact request in the expected session")
         navigation.add_argument("--no-wait", action="store_true", help="return command admission only")
@@ -839,12 +873,17 @@ def main(argv=None):
                                                seq=args.seq, wait=not args.no_wait)
                 if output["event"] == "rejected":
                     status = 2
-            elif args.operation in {"next-program", "previous-program", "select-program", "seek-program"}:
+            elif args.operation in {"next-program", "previous-program", "select-program", "seek-program",
+                                    "enqueue-program", "move-program", "remove-program"}:
                 options = {"queue_revision": args.queue_revision, "seq": args.seq, "wait": not args.no_wait}
-                if args.operation in {"select-program", "seek-program"}:
+                if args.operation in {"select-program", "seek-program", "move-program", "remove-program"}:
                     options["program"] = args.program
                 if args.operation == "seek-program":
                     options["frame"] = args.frame
+                if args.operation == "enqueue-program":
+                    options.update(source_program=args.source_program, after_program=args.after_program)
+                if args.operation == "move-program":
+                    options["before_program"] = args.before_program
                 output = getattr(client, args.operation.replace("-", "_"))(**options)
                 if output["event"] == "rejected":
                     status = 2

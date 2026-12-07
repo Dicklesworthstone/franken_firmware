@@ -152,6 +152,19 @@ class ProgramCatalog:
         """Validate an occurrence ID and return its first real queue entry."""
         return self._find(queue, program)["entries"][0]
 
+    def occurrence(self, queue, program):
+        """Return an occurrence's detached segment list for an atomic queue edit."""
+        return self._find(queue, program)
+
+    def source_tracks(self, source_program):
+        """Resolve a stable source program to all of its original admitted segments."""
+        if type(source_program) is not int or not 1 <= source_program <= MAX_TRACKS:
+            raise ProgramError("invalid_source_program_id")
+        for group in self._groups:
+            if group[0] + 1 == source_program:
+                return group
+        raise ProgramError("unknown_source_program_id")
+
     def neighbor(self, queue, direction):
         """Select the adjacent occurrence, including from an interior segment."""
         if type(direction) is not str or direction not in {"next", "previous"}:

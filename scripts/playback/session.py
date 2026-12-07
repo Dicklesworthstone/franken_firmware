@@ -53,6 +53,7 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 EOF = object()
 QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
 PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
+PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program"})
 COMMAND_FIELDS = {
     "play": set(), "resume": set(), "pause": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
@@ -67,6 +68,9 @@ COMMAND_FIELDS = {
     "next_program": {"queue_revision"}, "previous_program": {"queue_revision"},
     "select_program": {"program", "queue_revision"},
     "seek_program": {"program", "frame", "queue_revision"},
+    "enqueue_program": {"source_program", "after_program", "queue_revision"},
+    "move_program": {"program", "before_program", "queue_revision"},
+    "remove_program": {"program", "queue_revision"},
 }
 
 
@@ -499,6 +503,48 @@ class Session:
             entry, offset = self.programs.locate(self.queue, command.get("program"), command["frame"])
         return {"command": "select", "entry": entry}, {**command, "_entry_frame": offset}
 
+    def program_batch_edit(self, command):
+        """Resolve public program identities to one bounded queue transaction."""
+        if "queue_revision" in command:
+            self.check_queue_revision(command["queue_revision"])
+        kind = command["command"]
+        if kind == "enqueue_program":
+            edit = {"command": "enqueue",
+                    "tracks": self.programs.source_tracks(command.get("source_program"))}
+            if "after_program" in command:
+                target = self.programs.occurrence(self.queue, command["after_program"])
+                edit["after"] = target["entries"][-1]
+            return edit
+        selected = self.programs.occurrence(self.queue, command.get("program"))
+        edit = {"command": kind.removesuffix("_program"), "entries": tuple(selected["entries"])}
+        if kind == "move_program" and "before_program" in command:
+            edit["before"] = self.programs.select(self.queue, command["before_program"])
+        if kind == "remove_program" and self.queue.current_id in selected["entries"]:
+            rows = self.programs.metadata(self.queue)["programs"]
+            index = next(index for index, row in enumerate(rows) if row["program"] == selected["program"])
+            if index + 1 < len(rows):
+                edit["target"] = rows[index + 1]["entries"][0]
+            elif index:
+                edit["target"] = rows[index - 1]["entries"][0]
+        return edit
+
+    def commit_queue_edit(self, command, plan):
+        if command["command"] in PROGRAM_EDIT_COMMANDS:
+            self.queue.commit_batch(plan)
+        else:
+            self.queue.commit(plan)
+
+    def queue_edit_details(self, command, plan):
+        details = plan.details
+        kind = command["command"]
+        if kind == "enqueue_program":
+            details.update(effect="program_enqueued", source_program=command["source_program"],
+                           enqueued_program=details["imported_entries"][0])
+        elif kind in {"move_program", "remove_program"}:
+            details.update(effect="program_moved" if kind == "move_program" else "program_removed",
+                           affected_program=command["program"])
+        return details
+
     def position(self):
         frame = None if self.state in {"playing", "failed"} else self.frame
         program = self.programs.current(self.queue)
@@ -606,7 +652,8 @@ class Session:
                   "group_id", "imported_track", "imported_frames", "track_count",
                   "imported_tracks", "imported_entries", "imported_sources"}
         fields.update({"program", "program_frame", "program_frames", "target_program_frame",
-                       "imported_program", "source_program"})
+                       "imported_program", "source_program", "affected_program", "enqueued_program",
+                       "affected_entries"})
         return {"command": saved["command"],
                 **{key: value for key, value in saved["response"].items() if key in fields}}
 
@@ -704,10 +751,13 @@ class Session:
             except QueueError as error:
                 self.reject(command, error.code)
                 return
-        if kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in {"next", "previous", "seek_queue"}:
+        if (kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in PROGRAM_EDIT_COMMANDS
+                or kind in {"next", "previous", "seek_queue"}):
             try:
                 edit = command
-                if kind in PROGRAM_COMMANDS:
+                if kind in PROGRAM_EDIT_COMMANDS:
+                    edit = self.program_batch_edit(command)
+                elif kind in PROGRAM_COMMANDS:
                     edit, command = self.program_edit(command)
                 elif kind == "seek_queue":
                     entry, offset = self.locate_queue_frame(command)
@@ -715,7 +765,8 @@ class Session:
                     command = {**command, "_entry_frame": offset}
                 elif kind in {"next", "previous"}:
                     edit = {"command": "select", "entry": self.queue.neighbor(kind)}
-                queue_plan = self.queue.prepare(edit)
+                queue_plan = (self.queue.prepare_batch(edit) if kind in PROGRAM_EDIT_COMMANDS
+                              else self.queue.prepare(edit))
             except (QueueError, ProgramError) as error:
                 self.reject(command, error.code)
                 return
@@ -760,8 +811,8 @@ class Session:
                     self.apply(command, was_playing=False)
         elif queue_plan is not None:
             if not queue_plan.changes_current and kind != "seek_queue" and kind not in PROGRAM_COMMANDS:
-                self.queue.commit(queue_plan)
-                self.complete(command, **queue_plan.details)
+                self.commit_queue_edit(command, queue_plan)
+                self.complete(command, **self.queue_edit_details(command, queue_plan))
             else:
                 # A current-entry replacement is only published after every
                 # old receiver has independently acknowledged its stop.
@@ -996,14 +1047,15 @@ class Session:
                 self.state, self.want_play = "paused", False
                 self.complete(command, outcome="position_unknown", **details)
                 return
-        elif kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in {"next", "previous", "seek_queue"}:
+        elif (kind in QUEUE_COMMANDS or kind in PROGRAM_COMMANDS or kind in PROGRAM_EDIT_COMMANDS
+              or kind in {"next", "previous", "seek_queue"}):
             plan, self.pending_queue = self.pending_queue, None
             if plan is None:
                 raise SessionError("missing_queue_transition")
-            self.queue.commit(plan)
+            self.commit_queue_edit(command, plan)
             # Position reports the current revision when START is observed;
             # harmless edits may be admitted while that observation is pending.
-            details = {key: value for key, value in plan.details.items()
+            details = {key: value for key, value in self.queue_edit_details(command, plan).items()
                        if key != "queue_revision"}
             self.frame = command["_entry_frame"] if kind == "seek_queue" or kind in PROGRAM_COMMANDS else 0
             if kind == "seek_queue":

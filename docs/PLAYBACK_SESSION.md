@@ -167,6 +167,51 @@ the existing finite receiver runs, rebuffer intervals, 32-source and 32-entry
 limits, and retained-byte budgets.
 
 
+### Edit complete programs
+
+The owner can enqueue, move or remove a logical program in one transaction:
+
+| Command | Required identity | Placement and behavior |
+| --- | --- | --- |
+| `enqueue_program` | `source_program` | Queue every segment of that originally admitted source group with fresh entry IDs. Optional `after_program` inserts after an existing occurrence's final segment; omission appends. |
+| `move_program` | `program` | Move all entries in that current occurrence together. Optional `before_program` places it before another occurrence; omission moves it to the tail. |
+| `remove_program` | `program` | Remove all entries in that current occurrence. The queue must retain at least one entry. |
+
+All three accept an optional `queue_revision`. Use the inspected revision when
+the request depends on the displayed queue. For example, if revision 8 contains
+occurrence 4 and source program 1 remains admitted:
+
+```json
+{"seq":12,"command":"enqueue_program","source_program":1,"after_program":4,"queue_revision":8}
+```
+
+An enqueue recreates the original source grouping, including segments previously
+removed from the queue. Its completion contains `effect: "program_enqueued"`,
+`source_program`, the new occurrence's `enqueued_program`, and the complete
+`imported_entries` and `affected_entries` lists. A move or removal reports
+`program_moved` or `program_removed`, `affected_program`, and
+`affected_entries`. Result reconciliation retains these fields.
+
+Every changing batch consumes one queue revision. Capacity and identity checks
+cover the entire batch before publication; a refusal cannot leave a prefix
+inserted, moved or removed. Retrying an identical retained sequence replays its
+receipt without repeating the edit. New enqueues always allocate fresh queue
+IDs, including after an earlier occurrence was removed.
+
+Moves, enqueues and removal of another occurrence preserve the current receiver,
+selection and cursor. Removing the current occurrence first confirms every
+receiver's STOP, then selects the first segment of the following program. At
+the tail it selects the first segment of the preceding program. Selection
+starts at frame zero, preserving paused or playing intent. An unconfirmed stop
+leaves the queue unchanged and prevents a successor.
+
+A move or removal acts on the occurrence currently shown by `programs`.
+If earlier segment edits split a program, another occurrence from the same
+source group remains independent. These operations retain admitted source
+snapshots and their byte reservations. Removal releases queue-entry capacity;
+the 32-source inventory and retained-byte limits still apply.
+
+
 ## Command behavior
 
 | Command | Effect |

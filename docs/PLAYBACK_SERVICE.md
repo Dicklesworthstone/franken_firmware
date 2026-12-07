@@ -240,6 +240,41 @@ finite-run limits. Logical program navigation does not remove the rebuffer
 interval between receiver runs.
 
 
+### Edit complete program occurrences
+
+The client exposes the owner's atomic program queue edits:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  enqueue-program 1 --after-program 4 --queue-revision 8
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  move-program 9 --before-program 4
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  remove-program 9
+```
+
+Use IDs and revisions returned by your own `programs` inspection; the examples
+illustrate the argument forms. `enqueue-program` takes a `source_program` ID
+and creates a new occurrence containing all original source segments.
+`move-program` and `remove-program` take a queue occurrence's `program` ID.
+Omitted `--after-program` or `--before-program` means append to the queue.
+
+The Python methods are
+`client.enqueue_program(source_program, after_program=None, ...)`,
+`client.move_program(program, before_program=None, ...)`, and
+`client.remove_program(program, ...)`. Each accepts `queue_revision`, `seq`
+and `wait`; the CLI retains `--queue-revision`, fenced `--seq` and
+`--no-wait`. Their receipts identify every affected entry, and retries and
+result reconciliation preserve the existing single-command semantics.
+
+Moving, enqueuing or removing another program keeps the active receiver running.
+Removing the current occurrence confirms the old group stop before selecting
+the next program's first segment, or the preceding program's first segment
+when removing the tail. It retains paused or playing intent. The queue cannot
+be emptied. See [complete-program editing](PLAYBACK_SESSION.md#edit-complete-programs)
+for capacity, source retention and split-occurrence behavior.
+
+
 ## The control protocol
 
 Each request is one UTF-8 JSON object followed by a newline. Requests carry a
