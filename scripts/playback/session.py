@@ -56,7 +56,7 @@ QUEUE_COMMANDS = frozenset({"enqueue", "remove", "move", "select"})
 PROGRAM_COMMANDS = frozenset({"next_program", "previous_program", "select_program", "seek_program"})
 PROGRAM_EDIT_COMMANDS = frozenset({"enqueue_program", "move_program", "remove_program"})
 COMMAND_FIELDS = {
-    "play": set(), "resume": set(), "pause": set(), "stop": set(),
+    "play": set(), "resume": set(), "pause": set(), "halt": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
     "seek": {"frame"}, "seek_queue": {"frame", "queue_revision"}, "result": {"result_seq"},
     "mix": {"ramp_frames", "master", "members"},
@@ -780,7 +780,7 @@ class Session:
                 self.reject(command, error.code)
                 return
         if (active and self.start_command is not None
-                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "mix"}
+                and kind not in {"status", "queue", "programs", "result", "stop", "pause", "halt", "mix"}
                 and (queue_plan is None or queue_plan.changes_current or kind == "seek_queue"
                      or kind in PROGRAM_COMMANDS)
                 and (group_selection is None
@@ -1065,6 +1065,16 @@ class Session:
         if kind in {"stop", "eof"}:
             self.finish(command, stop_confirmed=True)
             return
+        if kind == "halt":
+            # Cancellation reaches here only after every old receiver has
+            # acknowledged STOP. Rewind the complete current occurrence;
+            # unlike a pause, this explicit position needs no cursor evidence.
+            first = self.programs.current(self.queue)["entries"][0]
+            self.queue.commit(self.queue.prepare({"command": "select", "entry": first}))
+            self.frame = 0
+            self.state, self.want_play = "paused", False
+            self.complete(command, effect="playback_halted", stop_confirmed=True)
+            return
         if kind == "seek":
             self.frame = command["frame"]
         elif kind == "group":
@@ -1192,7 +1202,7 @@ class Session:
         else:
             self.state = "paused"
             try:
-                self.apply(command, was_playing=command["command"] not in {"pause", "stop", "eof"})
+                self.apply(command, was_playing=command["command"] not in {"pause", "halt", "stop", "eof"})
             except (OSError, ValueError) as failure:
                 # Configuration revalidation happens after the old output has
                 # stopped. Preserve that observation if the replacement fails.

@@ -134,6 +134,31 @@ Explicit reconnects through the same client instance retain its original
 service identity. Calls are synchronous and admit one caller at a time. Each
 operation has a finite deadline, configurable above zero and at most 60 seconds.
 
+### Halt and replay the current program
+
+The `halt` operation stops playback, rewinds the current logical program and
+keeps the same service instance available:
+
+```bash
+python3 scripts/playback/session_client.py --socket build/session/control.sock halt
+python3 scripts/playback/session_client.py --socket build/session/control.sock status
+python3 scripts/playback/session_client.py --socket build/session/control.sock \
+  command '{"command":"resume"}'
+```
+
+The Python method is `client.halt(seq=None, wait=True)`. Its completed receipt
+reports `effect: "playback_halted"`, confirmed receiver STOP, a paused state and
+program frame zero. Resume starts a fresh receiver attempt from the current
+occurrence's first segment. The queue, frozen media, selected rooms, applied mix
+and any pending import remain in the running owner. A halt never requests a
+terminal checkpoint or releases the service instance.
+
+The CLI accepts `--no-wait` and fenced `--seq` with the same lease and result
+reconciliation rules as other mutations. Replaying a retained halt sequence
+cannot stop a later attempt. An unconfirmed STOP still fails the owner; only a
+completed halt establishes a reusable paused session. To end the service, use
+the terminal `stop` command.
+
 ### Pick rooms from a running owner's catalog
 
 `catalog` lists the frozen room IDs, labels, receiver profiles and saved group

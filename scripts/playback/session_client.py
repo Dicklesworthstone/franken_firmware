@@ -746,6 +746,14 @@ class SessionClient:
             payload["after"] = after
         return self.command(payload, seq=seq, wait=wait)
 
+    def halt(self, *, seq=None, wait=True):
+        """Stop and rewind the current program while retaining the owner.
+
+        Completion confirms receiver STOP and an explicit program position of
+        zero. Use play or resume to start a fresh attempt in the same session.
+        """
+        return self.command({"command": "halt"}, seq=seq, wait=wait)
+
     def command(self, payload, *, seq=None, wait=True):
         """Submit once; return observed completion/rejection, or explicit admission.
 
@@ -836,6 +844,9 @@ def main(argv=None):
     command.add_argument("json")
     command.add_argument("--seq", type=int, help="deliberately retry an identical command in the expected session")
     command.add_argument("--no-wait", action="store_true", help="return admission only; the queued operation continues")
+    halt = commands.add_parser("halt", help="stop and rewind the current program while keeping the owner available")
+    halt.add_argument("--seq", type=int, help="retry the exact halt request in the expected session")
+    halt.add_argument("--no-wait", action="store_true", help="return command admission only")
     source = commands.add_parser("import", help="freeze a new local excerpt and enqueue it in the same owner")
     source.add_argument("path")
     source.add_argument("--frames", required=True, type=int, help="finite length in 48 kHz stereo frames")
@@ -894,6 +905,10 @@ def main(argv=None):
                           "seq": args.seq, "result": client.result(args.seq)}
             elif args.operation == "events":
                 output = client.events(args.after, wait_timeout=args.wait)
+            elif args.operation == "halt":
+                output = client.halt(seq=args.seq, wait=not args.no_wait)
+                if output["event"] == "rejected":
+                    status = 2
             elif args.operation == "import":
                 output = client.import_source(args.path, frames=args.frames, start_frame=args.start_frame,
                                               decode=args.decode, after=args.after, seq=args.seq,

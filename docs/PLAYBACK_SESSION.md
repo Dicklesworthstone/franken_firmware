@@ -1,7 +1,7 @@
 # Control a local playback session
 
 `scripts/playback/session.py` keeps a bounded queue of local audio excerpts under
-one command owner. It supports play, pause, resume, absolute seek, queue editing,
+one command owner. It supports play, pause, resume, halt, absolute seek, queue editing,
 entry selection, next, previous and stop. Each run uses the existing localhost group transport and
 receiver completion checks. A replacement run starts only after the old group
 has independently confirmed its stop.
@@ -218,6 +218,7 @@ the 32-source inventory and retained-byte limits still apply.
 | --- | --- |
 | `play` / `resume` | Start the selected excerpt at the known paused position, using fresh transport keys, stream identity and a common future anchor. |
 | `pause` | Stop all current receivers and retain an exact shared software cursor when their terminal evidence supports one. |
+| `halt` | Confirm receiver STOP and rewind the current logical program to its first frame, keeping the owner paused and available. |
 | `seek` with `frame` | Select an absolute frame within the current excerpt. While playing, first confirm the old group stop, then start the new range. While paused, only change the selected position. |
 | `seek_queue` with `frame` and optional `queue_revision` | Seek in the complete current queue at 48,000 frames per second. Repeated entries count separately. A revision mismatch rejects a stale view. Active output must confirm STOP before a successor starts. |
 | `next` / `previous` | Select the adjacent queue entry at its first frame. Continue playing only if the session was playing. |
@@ -248,6 +249,35 @@ Queue edits update these values immediately. A queue seek at an interior
 boundary selects frame zero of the next entry. A seek to `queue_frames`
 selects the end of the last entry. The completed seek receipt records the
 admitted `target_queue_frame` and entry-relative `target_frame`.
+
+## Halt playback while keeping the owner
+
+Use `halt` to stop the current receivers and rewind the current logical
+program without ending the command session:
+
+```json
+{"seq":20,"command":"halt"}
+```
+
+After every receiver confirms STOP, the owner selects the current occurrence's
+first segment at frame zero and remains paused. The completed receipt reports
+`effect: "playback_halted"` and `stop_confirmed: true`. A later `play` or
+`resume` starts that program from the beginning with fresh transport identity.
+Halting from an interior segment changes the selected entry and queue revision;
+inspect the current revision before issuing a fenced queue edit.
+
+Queue order, admitted sources, room selection, applied mix settings and failure
+history remain available. A pending source import continues and may finish while
+the owner is paused. Status, program navigation and queue edits remain usable.
+An identical retained `halt` retry only replays its receipt, including after a
+later playback attempt has started.
+
+Halting is an explicit rewind, so it can establish frame zero when a prior pause
+could not establish a common cursor. It still requires confirmed STOP; an
+unconfirmed stop terminates the owner with failure and prevents a successor.
+`stop`, stdin closure and signals retain their terminal behavior.
+With `--checkpoint-on-stop`, the checkpoint is written on terminal shutdown,
+not on `halt`.
 
 ## Pause and resume evidence
 
