@@ -815,6 +815,85 @@ supplied routes. A `migration_search_limit` refusal leaves feasibility
 undetermined. Neither refusal emits a partial plan. The same installed-state
 assumptions and device-admission boundaries as `plan-rollout` apply.
 
+## Discover the required compatibility bridges
+
+When several signed intermediate releases are available, `discover-migration`
+can choose the necessary bridges and their installation order together. Supply
+each member's fixed current and final package, then explicitly list optional
+bridge packages by one-based member position:
+
+```bash
+scripts/update/ffw-package discover-migration \
+  --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-final \
+  --member build/mips-current build/mips-final \
+  --bridge 1 build/ppc-bridge --bridge 1 build/ppc-other-release \
+  --bridge 2 build/mips-bridge
+```
+
+The planner searches complete group states. It can select a bridge that changes
+which wire schemas a member reads before changing the schema it emits, or one
+that makes a later settings transition readable. Each selected transition must
+retain board, hardware, ISA, kernel and calibration identity, increase release
+version, preserve or raise security version, and read its predecessor's settings.
+Every intermediate group must retain synchronized-group capability and mutual
+wire compatibility. Repeating a member's current package as its target holds
+that member throughout; optional bridges cannot move it.
+
+A successful result minimizes the number of actual installations among routes
+within the supplied pool and bounds. Direct compatible upgrades need no bridge.
+Ties are deterministic even if bridge arguments are reordered. An unsuitable or
+unnecessary bridge can remain unselected, but every supplied package still
+undergoes full signature, payload and trust verification before search. No
+directory scanning or release downloading occurs.
+
+The `ffw.u02.migration-discovery.v1` receipt contains `members` with each chosen
+`route_manifest_sha256`, an `upgrade_order` of member advances, the external
+`trust_store_sha256`, and `states_explored`. It contains no local paths. The
+limits are 32 members, six bridge inputs per member, four installations per
+member, and 16,384 admitted search states across all searches, including queued
+states. Independent compatible components can be searched separately. A direct
+solution reports zero searched states. `no_serial_migration_order` means no
+route exists within these candidates and transition bounds;
+`migration_search_limit` means the bounded search could not decide. Neither
+refusal returns a partial plan.
+
+### Keep the discovered migration as a portable kit
+
+Use the same inputs with `prepare-migration-kit` and a new output directory to
+retain exactly the selected packages:
+
+```bash
+scripts/update/ffw-package prepare-migration-kit \
+  --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-final \
+  --member build/mips-current build/mips-final \
+  --bridge 1 build/ppc-bridge --bridge 1 build/ppc-other-release \
+  --bridge 2 build/mips-bridge \
+  --output-dir build/discovered-migration-kit
+```
+
+All supplied packages and the trust store remain in custody through creation.
+The resulting kit uses the existing `ffw.u02.recovery-route-kit.v1` format, or
+v3 when initramfs policies are enabled. Unselected candidates are not copied.
+The command's receipt adds `discovery` to the ordinary prepared-kit result;
+the saved `kit.json` format is unchanged. Retain its external `kit_sha256` and
+use `open-route-kit` with each member's actual observed position, installed
+manifest, security floor and settings schema. The kit can resume after the
+original candidate paths become unavailable.
+
+Both commands accept `--initramfs-policy`. When enabled, policies must cover
+every unique supplied package, including unused bridges, and all artifacts
+undergo image inspection. Only selected policies are retained in the kit and
+listed in the discovery receipt. Existing image-policy limits still apply:
+160 unique policies and 8 MiB aggregate encoded policy data.
+
+Discovery is forward-only and does not choose settings backups or grant
+downgrade consent. Use the explicit recovery-route tools for those operations.
+As with `plan-rollout`, current packages must accurately describe the known
+installed state. A chosen route or prepared kit does not install firmware or
+replace each device's native admission, staging and trial-boot decisions.
+
 ## Plan group recovery
 
 Use `plan-recovery` when a partially or fully updated group needs to move to

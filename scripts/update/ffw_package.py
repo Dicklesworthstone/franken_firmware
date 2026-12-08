@@ -815,6 +815,31 @@ def _settings_copy_options(options: list[list[str]] | None):
             for identity, (path, expected) in selected.items()}
 
 
+def _bridge_options(options: list[list[str]] | None, member_count: int):
+    """Bound all member declarations before any package or policy is opened."""
+    from ffw_migration_search import MAX_BRIDGES_PER_MEMBER
+
+    if not 1 <= member_count <= MAX_MEMBERS:
+        raise RolloutError("invalid_member_count")
+    if options is None:
+        return {}
+    if len(options) > member_count * MAX_BRIDGES_PER_MEMBER:
+        raise RolloutError("invalid_bridge_count")
+    selected = {}
+    for member, path in options:
+        try:
+            index = int(member)
+        except ValueError:
+            raise RolloutError("invalid_bridge_member") from None
+        if not 1 <= index <= member_count:
+            raise RolloutError("invalid_bridge_member")
+        pool = selected.setdefault(index, [])
+        if len(pool) == MAX_BRIDGES_PER_MEMBER:
+            raise RolloutError("invalid_bridge_count", index)
+        pool.append(path)
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(
         description="Create, verify or plan offline U02 packages and prepare settings recovery.",
@@ -899,6 +924,19 @@ def main(argv: list[str] | None = None) -> int:
         "--route", required=True, action="append", nargs="+", metavar="PACKAGE",
         help="One member's current package followed by up to four successive upgrades.",
     )
+    discovery = commands.add_parser("discover-migration", allow_abbrev=False)
+    migration_prepare = commands.add_parser("prepare-migration-kit", allow_abbrev=False)
+    for command in (discovery, migration_prepare):
+        command.add_argument("--trust-store", required=True)
+        command.add_argument(
+            "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "TARGET"),
+            help="Fixed start and final package in member order; repeat the current package to hold a member.",
+        )
+        command.add_argument(
+            "--bridge", action="append", nargs=2, metavar=("MEMBER", "PACKAGE"),
+            help="Optional signed intermediate for a 1-based member; repeat up to six times per member.",
+        )
+    migration_prepare.add_argument("--output-dir", required=True)
     recovery = commands.add_parser("plan-recovery", allow_abbrev=False)
     recovery.add_argument("--trust-store", required=True)
     recovery_input = recovery.add_mutually_exclusive_group(required=True)
@@ -928,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
-    for command in (rollout, migration, recovery, route_prepare):
+    for command in (rollout, migration, recovery, route_prepare, discovery, migration_prepare):
         command.add_argument(
             "--initramfs-policy", action="append", nargs=3,
             metavar=("MANIFEST_SHA256", "FILES_JSON", "INIT_SHA256"),
@@ -936,6 +974,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     try:
         args = parser.parse_args(argv)
+        if args.command in ("discover-migration", "prepare-migration-kit"):
+            from ffw_initramfs import load_policy_options
+            from ffw_migration import discover_migration, prepare_migration_kit
+
+            bridges = _bridge_options(args.bridge, len(args.member))
+            options = {"bridges": bridges,
+                       "initramfs_policies": load_policy_options(args.initramfs_policy)}
+            result = (discover_migration(args.member, args.trust_store, **options)
+                      if args.command == "discover-migration" else
+                      prepare_migration_kit(args.member, args.output_dir, args.trust_store, **options))
+            print(_json_bytes(result).decode("ascii"), end="")
+            return 0
         if args.command in ("export-settings-backup", "restore-settings-backup"):
             from ffw_settings import export_settings_backup, restore_settings_backup
 
