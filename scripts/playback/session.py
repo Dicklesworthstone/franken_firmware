@@ -41,6 +41,7 @@ from session_groups import SessionGroups, SessionGroupError
 from session_imports import (LocalSourceImporter, PreparedImport, PreparedProgram, PreparedPlaylist,
                              SourceImportError, validate_import)
 from session_import_worker import SourceImportWorker
+from session_recovery import RecoveryBudget, RecoveryError, recovery_limit
 from wave_source import read_wave
 
 SCHEMA = "ffw.playback-session.v1"
@@ -400,9 +401,13 @@ class _AttemptControl:
 class Session:
     """Sequential owner: old STOP proof always precedes any replacement play."""
     def __init__(self, binary, directory, tracks, options, commands, events, signals,
-                 *, play=None, source_importer=None):
+                 *, play=None, source_importer=None, clock=time.monotonic):
         self.binary, self.directory = Path(binary), Path(directory)
         self.tracks, self.options = tuple(tracks), dict(options)
+        try:
+            self.recovery = RecoveryBudget(self.options.pop("_recover_attempts", 0), clock=clock)
+        except RecoveryError as error:
+            raise SessionError(error.code) from None
         self.queue = PlaybackQueue(len(self.tracks))
         self.programs = ProgramCatalog(tuple(track.frames for track in self.tracks),
                                        self.options.pop("_programs", None))
@@ -415,6 +420,7 @@ class Session:
         if self.importer is None and import_options is not None:
             self.importer = LocalSourceImporter(self.directory, **import_options)
         self.commands, self.events, self.signals = commands, events, signals
+        self._poll_had_command = False
         self.play = group.play if play is None else play
         self.frame, self.state = (0 if self.queue.entries else None), "paused"
         self.repeat = "off"
@@ -647,6 +653,7 @@ class Session:
                 "source_import": self.import_status(),
                 "failure_count": self.failure_count,
                 "last_failure": None if self.last_failure is None else dict(self.last_failure),
+                "recovery": self.recovery.metadata(),
                 "done": self.done, "exit_code": self.exit_code,
                 "previous_exit_code": self.previous_exit_code, **settings}
 
@@ -742,6 +749,7 @@ class Session:
                 self.reject({"seq": sequence}, reason, stop_confirmed=stop_confirmed)
 
     def poll(self, *, active=False):
+        self._poll_had_command = False
         if self.service_import() or self.pending_replacement is not None:
             # A prepared replacement owns this checkpoint through old STOP.
             # Do not read another command that could overwrite its transition
@@ -750,11 +758,13 @@ class Session:
         try:
             command = self.commands.read()
         except SessionError as error:
+            self._poll_had_command = True
             self.command_count = min(MAX_COMMAND_COUNT, self.command_count + 1)
             self.reject(None, error.code)
             return
         if command is None:
             return
+        self._poll_had_command = True
         if command is EOF:
             command = {"command": "eof"}
             if active:
@@ -881,12 +891,16 @@ class Session:
                 or queue_plan is not None and queue_plan.changed
                 or group_selection is not None and not self.groups.is_current(group_selection)):
             self.supersede_replacement()
+            self.cancel_recovery("playback_command", command)
+        elif kind == "stop":
+            self.cancel_recovery("playback_command", command)
         if kind == "status":
             settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
             if self.groups is not None:
                 settings["group"] = self.groups.metadata()
             self.complete(command, attempt=self.attempt, failure_count=self.failure_count,
-                          last_failure=self.last_failure, source_import=self.import_status(), **settings)
+                          last_failure=self.last_failure, source_import=self.import_status(),
+                          recovery=self.recovery.metadata(), **settings)
         elif kind == "set_repeat":
             changed = self.repeat != command["mode"]
             self.repeat = command["mode"]
@@ -1175,8 +1189,12 @@ class Session:
                 self.importer.submit(normalized, self.source_profiles(), **limits)
                 self.pending_import = normalized
                 self._response({"event": "accepted", "seq": command["seq"], "command": command["command"]})
+                if normalized["command"] in REPLACEMENTS:
+                    self.cancel_recovery("playback_command", normalized)
             else:
                 self._response({"event": "accepted", "seq": command["seq"], "command": command["command"]})
+                if normalized["command"] in REPLACEMENTS:
+                    self.cancel_recovery("playback_command", normalized)
                 def checkpoint():
                     self.signals.check()
                     self.events.service()
@@ -1474,6 +1492,7 @@ class Session:
             raise SessionError(error.code) from None
 
     def finish(self, command, *, stop_confirmed):
+        self.cancel_recovery("session_stopped", command)
         self.output_stop_confirmed = stop_confirmed is True
         self.state, self.done, self.want_play = "stopped", True, False
         self._reject_pending("session_stopped", stop_confirmed=stop_confirmed,
@@ -1554,6 +1573,16 @@ class Session:
         cursor = position.get("source_frame") if isinstance(position, dict) else None
         exact = (isinstance(position, dict) and position.get("status") == "exact"
                  and type(cursor) is int and 0 <= cursor <= remaining)
+        retry = (self.state == "playing" and self.start_command is None
+                 and self.transition is None and self.pending_queue is None
+                 and self.pending_group is None and self.pending_replacement is None
+                 # An accepted mute or attenuation may still be in flight.
+                 # Rejecting it below cannot authorize replay at the old gain.
+                 and (self.mixer is None or not self.mixer.pending)
+                 and (self.pending_import is None or self.pending_import["command"] not in REPLACEMENTS)
+                 and report.get("phase") == "playback"
+                 and report.get("failure_kind") in {"transport_failed", "process_failed"}
+                 and exact and cursor < remaining and self.attempt < MAX_ATTEMPTS)
         self.frame = self.attempt_start + cursor if exact else None
         self.state, self.want_play = "paused", False
         # A later successful attempt does not erase a failed program. An actual
@@ -1575,7 +1604,39 @@ class Session:
         self.emit("playback_failed", reason="playback_failed", recoverable=True,
                   stop_confirmed=True, failure_count=self.failure_count,
                   **self.last_failure, **self.position())
+        if retry and self.recovery.schedule(self.recovery_selection()):
+            pending = self.recovery.pending
+            self.emit("recovery_scheduled", retry=pending.retry, delay_ms=pending.delay_ms,
+                      recovery=self.recovery.metadata(), **self.position())
         return True
+
+    def recovery_selection(self):
+        """Bind a retry to the settled source, cursor and group it recovered."""
+        members = None if self.groups is None else self.groups.current.member_ids
+        return (self.queue.current_id, self.track, self.frame, self.options.get("group_id"), members)
+
+    def cancel_recovery(self, reason, command=None):
+        pending = self.recovery.cancel()
+        if pending is not None:
+            self.emit("recovery_cancelled", retry=pending.retry, reason=reason,
+                      seq=None if command is None else command.get("seq"),
+                      recovery=self.recovery.metadata(), **self.position())
+
+    def service_recovery(self):
+        pending = self.recovery.pending
+        if pending is None:
+            return
+        if (self.done or self.state != "paused" or self.want_play
+                or self.recovery_selection() != pending.selection):
+            self.cancel_recovery("selection_changed")
+            return
+        selected = self.recovery.take()
+        if selected is not None:
+            self.want_play = True
+            # This announces dispatch, not START or a completed user command.
+            # The ordinary started callback remains the transport observation.
+            self.emit("recovery_retry", retry=selected.retry,
+                      recovery=self.recovery.metadata(), **self.position())
 
     def attempt_play(self):
         if not self.queue.entries:
@@ -1657,7 +1718,7 @@ class Session:
             self.emit("queue_ended", **self.position())
 
     def run(self):
-        self.emit("ready", tracks=len(self.tracks), **self.position())
+        self.emit("ready", tracks=len(self.tracks), recovery=self.recovery.metadata(), **self.position())
         try:
             while not self.done:
                 self.signals.check()
@@ -1667,6 +1728,11 @@ class Session:
                     self.attempt_play()
                 else:
                     self.poll()
+                    # Drain admitted FIFO commands before an automatic START.
+                    # A status ahead of pause must not let a due retry overtake
+                    # the pause. Each pass still handles at most one command.
+                    if not self._poll_had_command:
+                        self.service_recovery()
                     if not self.want_play and not self.done:
                         self.commands.wait()
         except PlaybackCancelled as error:
@@ -1677,7 +1743,8 @@ class Session:
             report = getattr(error, "failure_report", None)
             confirmed = isinstance(report, dict) and report.get("stop_confirmed") is True
             reason = (error.code if isinstance(error, (SessionError, SessionGroupError,
-                                                       SessionMixError, QueueError)) else "playback_failed")
+                                                       SessionMixError, QueueError, RecoveryError)) else "playback_failed")
+            self.cancel_recovery("session_failed")
             self._reject_pending(reason, stop_confirmed=confirmed)
             self.emit("failed", reason=reason, stop_confirmed=confirmed)
         return self.exit_code
@@ -1704,6 +1771,8 @@ def argument_parser(*, description=__doc__):
     parser.add_argument("--frames", type=int, help="finite source excerpt length (default whole remaining WAV)")
     parser.add_argument("--checkpoint-on-stop", action="store_true",
                         help="publish resumable state in the output directory after orderly shutdown")
+    parser.add_argument("--recover-attempts", type=int, default=0, choices=range(4),
+                        help="automatically retry up to 3 confirmed, exactly positioned transport failures per owner (default: 0)")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--members", type=int)
     parser.add_argument("--profiles")
@@ -1717,6 +1786,10 @@ def prepare_arguments(args, *, checkpoint=None):
     """Admit and freeze the same source inventory for every session transport."""
     if checkpoint is not None:
         checkpoint()
+    try:
+        recover_attempts = recovery_limit(getattr(args, "recover_attempts", 0))
+    except RecoveryError as error:
+        raise SessionError(error.code) from None
     compact = getattr(args, "compact_restore", False)
     if type(compact) is not bool:
         raise SessionError("invalid_compact_restore")
@@ -1743,6 +1816,8 @@ def prepare_arguments(args, *, checkpoint=None):
         options = {"members": selected["members"], "profiles": selected["profiles"],
                    "group_id": selected["group_id"], "_restored_state": state,
                    "_import_options": {**state["storage"], "decoder_binary": args.decoder_binary}}
+        if recover_attempts:
+            options["_recover_attempts"] = recover_attempts
         if selected["catalog"] is not None:
             catalog = selected["catalog"]
             path = directory / catalog["path"]
@@ -1777,10 +1852,13 @@ def prepare_arguments(args, *, checkpoint=None):
         clip = read_wave(args.input, start_frame=args.start_frame, frame_count=args.frames)
         tracks = (Track(args.input, args.start_frame, clip.frames),)
     profiles = tuple(args.profiles.split(",")) if args.profiles is not None else None
-    return prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
-                   room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
-                   checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary, program=program,
-                   empty=empty)
+    tracks, options = prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
+                              room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
+                              checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary,
+                              program=program, empty=empty)
+    if recover_attempts:
+        options["_recover_attempts"] = recover_attempts
+    return tracks, options
 
 
 def main(argv=None):

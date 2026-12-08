@@ -82,6 +82,16 @@ source indices and source-program IDs may change. The old run remains intact.
 See [compact restore](PLAYBACK_SESSION.md#reclaim-retired-sources-in-a-fresh-owner)
 for the file checks and fresh byte accounting.
 
+For bounded recovery after an interrupted transport, start the server with
+`--recover-attempts N` (zero by default, at most three per owner). A retry needs
+confirmed STOP, clean receiver retirement and an exact shared resume position;
+it receives fresh transport credentials and does not erase the failed attempt.
+The command service remains responsive during retry delays, and a valid pause
+or playback change can cancel the retry. Snapshots and `status` expose its
+remaining budget and pending state. See
+[automatic transport recovery](PLAYBACK_SESSION.md#retry-a-transient-transport-failure-automatically)
+for eligibility, events and restart behavior.
+
 ## Use the client
 
 `scripts/playback/session_client.py` provides both a standard-library Python API

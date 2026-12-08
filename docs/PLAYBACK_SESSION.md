@@ -554,7 +554,8 @@ when every receiver has independently confirmed STOP and cleanup has completed.
 The controller emits `playback_failed` with `recoverable: true` and
 `stop_confirmed: true`, preserves the selected queue entry, source snapshots,
 group and observed mix targets, and becomes paused. It never restarts or advances
-the queue automatically after that failure.
+the queue automatically after that failure unless the explicit bounded transport
+recovery option below applies.
 
 The same cursor rules apply as after pause. A common exact source prefix gives a
 known excerpt-relative `frame`; send a new `resume` command to retry the remaining
@@ -579,6 +580,47 @@ command/event I/O, and setup or cleanup failures remain terminal. A receiver's
 process exit alone cannot satisfy the stop requirement. Unapplied mix changes
 and uncommitted queue or group transitions are rejected and cleared, preserving
 only settings and selections that actually took effect.
+
+### Retry a transient transport failure automatically
+
+Add `--recover-attempts 1`, `2` or `3` when starting either `session.py` or
+`session_server.py` to permit that many automatic retries in this owner. The
+default is zero. A retry requires an observed START, a transport or process
+failure during playback, confirmed STOP from every old receiver, completed
+cleanup, and a common exact source position strictly before the excerpt's end.
+The owner also requires that no unfinished user transition or unapplied mix
+change takes precedence. An accepted mute or volume change that did not reach
+the source transform leaves the session paused after failure.
+An uncertain audible cursor, an invalid START, a source/configuration error,
+or a setup, export, controller or cleanup failure cannot authorize a retry.
+
+Eligible failures still produce `playback_failed` and increment failure history.
+The owner then emits `recovery_scheduled` and stays paused for 250 ms before
+its first retry, 500 ms before its second, and 1,000 ms before its third.
+Commands and signals remain serviced during the delay. A valid pause, halt,
+stop, seek or other command that changes playback cancels the pending retry;
+status queries and mix controls remain available. Rejected commands and exact
+command retries do not cancel it. `recovery_cancelled` reports cancellation.
+
+`recovery_retry` means the owner dispatched the retry, not that receivers have
+started. The usual subsequent `started` event supplies that observation and
+has `seq: null`, because no new user command caused it. The retry uses fresh
+transport credentials and a fresh common presentation anchor, playing only the
+remaining samples from the proven cursor. It includes a stop and rebuffer
+interval; this is not seamless playback or native group rejoin.
+
+`ready`, `status` and service snapshots include `recovery` with `max_attempts`,
+`attempts`, `remaining_attempts`, and either a null `pending` or its `retry`
+number and `delay_ms`. The budget counts automatic retries actually dispatched.
+Cancellation before dispatch consumes none, and successful playback never
+replenishes it. Exhausting the budget leaves an otherwise recoverable session
+paused for explicit user action. A later successful retry retains the failure
+history and eventual exit status 1.
+
+The option belongs to this owner invocation. Checkpoint restoration preserves
+failure history but requires an explicit `--recover-attempts` again to enable
+automatic retries in the new owner. Existing per-session attempt limits and
+all source and receiver admission checks continue to apply.
 
 ## Restore a stopped owner
 
