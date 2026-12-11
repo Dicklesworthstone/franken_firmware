@@ -22,7 +22,7 @@ python3 scripts/playback/session_server.py \
   --output-dir build/attachable-session-001
 ```
 
-`--playlist`, `--decode`, `--decoder-binary`, `--room-catalog`, `--group`,
+`--playlist`, `--program-playlist`, `--decode`, `--decoder-binary`, `--room-catalog`, `--group`,
 `--profiles`, and `--mix` retain the existing admission rules. Sources and
 configuration are frozen before the listener is exposed. For a full local track, use `--program music.flac --decode` or
 `--program music.wav` in place of `--input` and `--frames`. The owner
@@ -30,6 +30,23 @@ queues consecutive ten-second segments and starts a new receiver run per
 segment. The service starts paused. It prints one startup JSON record with `event: "service_ready"`, its
 `socket` path and a newly generated `session` instance ID. Subsequent playback
 events travel over the control socket.
+
+To start with several complete songs, use a `ffw.program-playlist.v1` manifest
+whose rows contain only local `path` values:
+
+```bash
+python3 scripts/playback/session_server.py --binary target/debug/franken-speaker \
+  --program-playlist selection.json --decode --members 2 \
+  --output-dir build/playlist-service --checkpoint-on-stop
+```
+
+All songs finish admission before the socket is exposed, and the service starts
+paused with original-song identities available for navigation. Relative paths
+resolve against the manifest directory. Omit `--decode` for canonical WAVs.
+The existing 32-segment source/queue limits, 64 MiB source and canonical pools,
+60-second batch preparation deadline, and finite receiver runs still apply.
+See [whole-file playlist startup](PLAYBACK_SESSION.md#start-with-a-whole-file-playlist)
+for the manifest, storage rules and checkpoint behavior.
 
 To expose a service before choosing media, replace the input options with
 `--empty`:
@@ -450,9 +467,9 @@ contain only `path`, and each file is prepared completely through EOF. Omit `--d
 canonical WAV inputs. `--after ENTRY` inserts a complete appended selection;
 `--play` applies only to replacement and waits for actual new receiver START.
 Replacement without `--play` leaves the first program selected and paused.
-Whole-file playlists are a runtime operation: startup `--playlist` retains its
-finite excerpt contract. An `--empty` owner can immediately accept the whole-file
-replacement above.
+Startup `--program-playlist` accepts the same whole-file manifest; `--playlist`
+retains its finite excerpt contract. An `--empty` owner can immediately accept
+the whole-file replacement above.
 
 Every input must finish preparation before any new entry is published. A later
 file's error leaves the old queue intact. Append preserves current audio and

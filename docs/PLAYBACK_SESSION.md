@@ -131,10 +131,58 @@ advertising readiness. Direct PCM WAV input and retained canonical files
 each have a 64 MiB ceiling. Once ready, the owner can play, edit, checkpoint and restore
 the queue after the original file moves or changes.
 
+## Start with a whole-file playlist
+
+Use `--program-playlist` to start with several complete local songs, without
+measuring their durations or specifying excerpt ranges. Save a manifest such as
+`selection.json`:
+
+```json
+{
+  "schema": "ffw.program-playlist.v1",
+  "tracks": [
+    {"path": "first-song.flac"},
+    {"path": "second-song.wav"}
+  ]
+}
+```
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --program-playlist selection.json --decode --members 2 \
+  --output-dir build/program-playlist-session --checkpoint-on-stop
+```
+
+The same arguments work with `session_server.py`. Each manifest row contains
+only `path`; relative paths resolve against the manifest's directory. `--decode`
+converts every whole file to 48 kHz stereo PCM16 through verified EOF. Omit it
+when every input is already a canonical WAV. `--program-playlist` is exclusive
+with other startup source options, and does not accept `--frames` or a nonzero
+`--start-frame`. `--playlist` retains its finite excerpt manifest format.
+
+All inputs are pinned and snapshotted before decoding. Preparation uses one
+60-second deadline, and every song must finish before the owner advertises
+readiness or exposes its service socket. A malformed later file or an exceeded
+limit rejects the complete selection. The owner starts paused; send `play` to
+begin. A song retains one source-program identity across its ten-second
+segments, so `next_program`, `previous_program`, and `seek_program` address the
+original songs. The startup `session.json` records the admitted manifest hash,
+each segment's `source_program`, and its `source_start_frame` within that song.
+
+The complete selection must fit 32 source segments and 32 queue entries after
+segmentation. Raw WAV inputs have a 64 MiB per-file limit; decoded inputs have
+a 32 MiB per-file limit. Retained input snapshots share a 64 MiB pool, and
+canonical output shares another 64 MiB pool. These startup reservations carry
+into later imports and ordinary checkpoint restores. Original files and the
+manifest are no longer needed after admission. Room/mix settings, program
+identity, queue edits and position use the existing checkpoint/restore flow.
+Each segment still starts a fresh finite receiver run with a rebuffer interval;
+this option does not provide continuous or gapless playback.
+
 ## Navigate whole programs
 
-Whole files admitted with `--program`, `import_program`, `replace_program`, or
-a runtime `ffw.program-playlist.v1` selection retain each original file's logical
+Whole files admitted with `--program`, `--program-playlist`, `import_program`,
+`replace_program`, or a runtime `ffw.program-playlist.v1` selection retain each original file's logical
 program boundary even when it occupies several ten-second receiver runs.
 Ordinary startup excerpts, `ffw.playlist.v1` entries, and `import` excerpts each
 begin as a separate program. Segment-level commands such as `next`, `previous`,
@@ -935,9 +983,10 @@ The append command has no `play` option; replacement has no `after` option.
 
 The existing `ffw.playlist.v1` format also remains accepted: each row specifies
 finite `frames`, optional `start_frame`, and its local `path`. That format keeps
-one independent excerpt per row. Whole-file manifests are admitted at runtime;
-startup `--playlist` still takes the finite excerpt format. To begin with a
-whole-file playlist, start an `--empty` owner and submit `replace_playlist`.
+one independent excerpt per row. Startup `--playlist` takes that finite excerpt
+format; use [`--program-playlist`](#start-with-a-whole-file-playlist) to begin
+with a whole-file selection. An `--empty` owner can also accept
+`replace_playlist` after startup.
 
 `decode` is a strict boolean shared by the batch, defaulting to false for
 48 kHz stereo PCM16 WAV inputs. Decoded mode accepts the same bounded local

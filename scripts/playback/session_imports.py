@@ -219,7 +219,7 @@ class LocalSourceImporter:
             checkpoint()
         return prepared
 
-    def _prepare_playlist(self, command, profiles, max_tracks, checkpoint):
+    def _prepare_playlist(self, command, profiles, max_tracks, checkpoint, *, required_schema=None):
         """Prepare every manifest entry under one deadline and reservation.
 
         All original descriptors are pinned before any snapshot is retained,
@@ -232,6 +232,10 @@ class LocalSourceImporter:
             playlist._remaining(deadline)
 
         manifest = session_playlist.read_manifest(command["path"], checkpoint=check, allow_programs=True)
+        schema = (session_playlist.PROGRAM_SCHEMA
+                  if type(manifest) is session_playlist.ProgramPlaylistSpec else playlist.SCHEMA)
+        if required_schema is not None and schema != required_schema:
+            raise SourceImportError("invalid_queue")
         if len(manifest.tracks) > max_tracks:
             raise SourceImportError("playlist_track_limit")
         if type(manifest) is session_playlist.ProgramPlaylistSpec:
@@ -468,17 +472,26 @@ class LocalSourceImporter:
         check()
         return PreparedImport(path, 0, frames, digest, pcm_hash, metadata)
 
-    def prepare(self, command, profiles, *, checkpoint=None, max_tracks=None):
+    def prepare(self, command, profiles, *, checkpoint=None, max_tracks=None,
+                required_playlist_schema=None):
         """Freeze and validate one excerpt, returning no partially prepared source.
 
         The caller publishes source/queue state only after this returns and
         after revalidating its current selection. Source descriptors are pinned
         before reservation; the same descriptors supply the snapshot, so a
         pathname replacement cannot bypass the lifetime byte budget.
+
+        Startup callers may require one playlist schema. Check that requirement
+        against the exact parsed manifest used for preparation, before opening
+        any media, rather than inspecting and reopening its pathname.
         """
         normalized = validate_import(command)
         program = normalized["command"] in {"import_program", "replace_program"}
         playlist_batch = normalized["command"] in {"import_playlist", "replace_playlist"}
+        if required_playlist_schema is not None and (
+                not playlist_batch or type(required_playlist_schema) is not str
+                or required_playlist_schema not in {playlist.SCHEMA, session_playlist.PROGRAM_SCHEMA}):
+            raise SourceImportError("invalid_playlist_schema")
         if program or playlist_batch:
             max_tracks = session_sources.MAX_TRACKS if max_tracks is None else max_tracks
             if type(max_tracks) is not int or not 1 <= max_tracks <= session_sources.MAX_TRACKS:
@@ -496,7 +509,8 @@ class LocalSourceImporter:
             if program:
                 return self._prepare_program(normalized, profiles, max_tracks, checkpoint)
             if playlist_batch:
-                return self._prepare_playlist(normalized, profiles, max_tracks, checkpoint)
+                return self._prepare_playlist(normalized, profiles, max_tracks, checkpoint,
+                                              required_schema=required_playlist_schema)
             if normalized["command"] == "import_rtp":
                 return self._prepare_rtp(normalized, profiles, checkpoint)
             track = playlist.TrackSpec(Path(normalized["path"]), normalized["start_frame"],

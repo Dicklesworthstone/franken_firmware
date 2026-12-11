@@ -33,7 +33,8 @@ from rooms import read_group
 from rtp_source import validate_rtp_metadata
 from session_sources import SessionSourceError, prepare_tracks
 from session_program import SEGMENT_FRAMES, prepare_program
-from session_playlist import SessionPlaylistError, read_manifest as read_session_playlist
+from session_playlist import (PROGRAM_SCHEMA, SessionPlaylistError,
+                              read_manifest as read_session_playlist)
 from session_mix import SessionMix, SessionMixError
 from session_queue import MAX_ENTRIES, PlaybackQueue, QueueError
 from session_programs import ProgramCatalog, ProgramError
@@ -167,13 +168,16 @@ def _selection(members, profiles, room_catalog, group_id):
 
 def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None,
             group_id=None, mix_path=None, checkpoint=None, decode=False, decoder_binary=None, program=None,
-            empty=False):
+            program_playlist=None, empty=False):
     """Freeze every source and selected room/mix setting before any renderer starts."""
-    if type(empty) is not bool or empty and (tracks or program is not None or decode):
+    if type(empty) is not bool or empty and (
+            tracks or program is not None or program_playlist is not None or decode):
         raise SessionError("invalid_empty_selection")
-    if program is not None and tracks:
+    if ((program is not None and (tracks or program_playlist is not None))
+            or program_playlist is not None and tracks):
         raise SessionError("conflicting_program_selection")
-    if not empty and program is None and not 1 <= len(tracks) <= MAX_TRACKS:
+    if (not empty and program is None and program_playlist is None
+            and not 1 <= len(tracks) <= MAX_TRACKS):
         raise SessionError("invalid_queue")
     if type(decode) is not bool or decoder_binary is not None and not decode and not empty:
         raise SessionError("explicit_decode_required")
@@ -181,8 +185,43 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     prepared_metadata = None
+    program_groups = None
+    playlist_sha256 = None
     source_bytes = canonical_bytes = 0
-    if decode or program is not None:
+    if program_playlist is not None:
+        # Keep initial batch custody separate from the runtime worker's exclusive
+        # imports directory. Both admissions still consume the same lifetime
+        # source and canonical pools, including after checkpoint restoration.
+        initial = directory / "program-playlist"
+        initial.mkdir(mode=0o700)
+        try:
+            importer = LocalSourceImporter(initial, decoder_binary=decoder_binary)
+            prepared = importer.prepare(
+                {"command": "import_playlist", "seq": 1,
+                 "path": str(Path(program_playlist).absolute()), "decode": decode},
+                by_member, checkpoint=checkpoint, max_tracks=MAX_TRACKS,
+                required_playlist_schema=PROGRAM_SCHEMA)
+        except SourceImportError as error:
+            failure = SessionError(error.code)
+            failure.cleanup_failed = error.cleanup_failed
+            raise failure from None
+        source_bytes, canonical_bytes = importer.source_bytes, importer.canonical_bytes
+        admitted = [Track(track.path, track.start_frame, track.frames,
+                          track.source_sha256, track.pcm_sha256) for track in prepared.tracks]
+        program_groups, prepared_metadata = [], []
+        for count in prepared.program_segments:
+            start, position = len(prepared_metadata), 0
+            program_groups.append(list(range(start, start + count)))
+            for index in program_groups[-1]:
+                track = admitted[index]
+                prepared_metadata.append({
+                    "index": index, "input": "whole_program", "source_program": start + 1,
+                    "start_frame": 0, "source_start_frame": position, "frames": track.frames,
+                    "wav_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256,
+                })
+                position += track.frames
+        playlist_sha256 = prepared.manifest_sha256
+    elif decode or program is not None:
         try:
             if program is not None:
                 prepared, prepared_metadata = prepare_program(
@@ -223,6 +262,8 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
     options = {"members": members, "profiles": profiles, "group_id": group_id, "_snapshots": []}
     if program is not None:
         options["_programs"] = [list(range(len(admitted)))]
+    elif program_groups is not None:
+        options["_programs"] = program_groups
     # Runtime admission shares the startup snapshot ceilings. Count only owned
     # files while stopped; no original path is consulted by an active owner.
     options["_import_options"] = {
@@ -262,6 +303,8 @@ def prepare(directory, tracks, *, members=None, profiles=None, room_catalog=None
          "source_sha256": track.source_sha256, "pcm_sha256": track.pcm_sha256}
         for index, track in enumerate(admitted)],
         "members": [{"id": member, "profile": profile} for member, profile in by_member.items()]}
+    if playlist_sha256 is not None:
+        metadata["playlist_sha256"] = playlist_sha256
     with (directory / "session.json").open("x", encoding="utf-8") as target:
         json.dump(metadata, target, sort_keys=True)
         target.write("\n")
@@ -1757,6 +1800,8 @@ def argument_parser(*, description=__doc__):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="local PCM WAV, or an explicitly decoded file")
     source.add_argument("--program", type=Path, help="queue a whole local program in bounded segments (PCM WAV or --decode)")
+    source.add_argument("--program-playlist", type=Path,
+                        help="ffw.program-playlist.v1 queue of whole local files (PCM WAV or --decode)")
     source.add_argument("--playlist", type=Path, help="ffw.playlist.v1 queue of finite local excerpts")
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
@@ -1832,11 +1877,12 @@ def prepare_arguments(args, *, checkpoint=None):
     if args.decoder_binary is not None and not args.decode and not empty:
         raise SessionError("explicit_decode_required")
     program = getattr(args, "program", None)
+    program_playlist = getattr(args, "program_playlist", None)
     if empty:
         if args.start_frame != 0 or args.frames is not None or args.decode:
             raise SessionError("empty_has_no_media_range")
         tracks = ()
-    elif program is not None:
+    elif program is not None or program_playlist is not None:
         if args.start_frame != 0 or args.frames is not None:
             raise SessionError("program_has_own_ranges")
         tracks = ()
@@ -1855,7 +1901,7 @@ def prepare_arguments(args, *, checkpoint=None):
     tracks, options = prepare(args.output_dir, tracks, members=args.members, profiles=profiles,
                               room_catalog=args.room_catalog, group_id=args.group, mix_path=args.mix,
                               checkpoint=checkpoint, decode=args.decode, decoder_binary=args.decoder_binary,
-                              program=program, empty=empty)
+                              program=program, program_playlist=program_playlist, empty=empty)
     if recover_attempts:
         options["_recover_attempts"] = recover_attempts
     return tracks, options
