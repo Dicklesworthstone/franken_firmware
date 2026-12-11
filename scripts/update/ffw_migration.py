@@ -60,7 +60,8 @@ def _stable_pool(held):
 
 
 @contextlib.contextmanager
-def _discovered(members, trust_store, *, bridges, initramfs_policies):
+def _verified_candidates(members, trust_store, *, bridges, initramfs_policies):
+    """Authenticate and retain the complete pool through planning and copying."""
     pools = _paths(members, bridges)
     trust_store = _path(trust_store)
     policies, _encoded = freeze_policies(initramfs_policies)
@@ -87,44 +88,60 @@ def _discovered(members, trust_store, *, bridges, initramfs_policies):
             digest, verified = _verified_routes(pools, trust_store, initramfs_policies=policies)
             if digest != trust[1]:
                 raise PackageError("input_changed")
-            selected = search.discover_migration(
-                [(row[0], row[1]) for row in verified],
-                {member: row[2:] for member, row in enumerate(verified, 1) if len(row) > 2},
-            )
-            routes = []
-            for paths, receipts, route in zip(pools, verified, selected.routes):
-                by_digest = {}
-                for path, receipt in zip(paths, receipts):
-                    manifest = receipt["manifest_sha256"]
-                    if manifest in by_digest and by_digest[manifest][1] != receipt:
-                        raise PackageError("input_changed")
-                    by_digest.setdefault(manifest, (path, receipt))
-                chosen = []
-                for receipt in route:
-                    path, verified_receipt = by_digest[receipt["manifest_sha256"]]
-                    if receipt != verified_receipt:
-                        raise PackageError("input_changed")
-                    chosen.append(path)
-                routes.append(chosen)
-            result = {
-                "schema": DISCOVERY_SCHEMA, "status": "planned",
-                "trust_store_sha256": digest, "upgrade_order": list(selected.order),
-                "members": [
-                    {"member": member, "route_manifest_sha256": [r["manifest_sha256"] for r in route]}
-                    for member, route in enumerate(selected.routes, 1)
-                ],
-                "states_explored": selected.states_explored,
-                "device_admission": "not_evaluated", **_initramfs_bindings(selected.routes),
-            }
-            chosen_hashes = {r["manifest_sha256"] for route in selected.routes for r in route}
-            chosen_policies = (None if policies is None else
-                               {manifest: policies[manifest] for manifest in sorted(chosen_hashes)})
             _stable_pool(held)
             _check_stable(trust[2], trust[3], trust_store)
-            yield result, routes, chosen_policies, held
+            yield pools, verified, trust, policies, held
             _stable_pool(held)
     except (OSError, ValueError, OverflowError):
         raise PackageError("file_io") from None
+
+
+def _chosen_routes(pools, verified, selection, policies):
+    """Resolve selected receipts to held paths and preserve only their policies."""
+    routes = []
+    for paths, receipts, route in zip(pools, verified, selection):
+        by_digest = {}
+        for path, receipt in zip(paths, receipts):
+            manifest = receipt["manifest_sha256"]
+            if manifest in by_digest and by_digest[manifest][1] != receipt:
+                raise PackageError("input_changed")
+            by_digest.setdefault(manifest, (path, receipt))
+        chosen = []
+        for receipt in route:
+            path, verified_receipt = by_digest[receipt["manifest_sha256"]]
+            if receipt != verified_receipt:
+                raise PackageError("input_changed")
+            chosen.append(path)
+        routes.append(chosen)
+    chosen_hashes = {r["manifest_sha256"] for route in selection for r in route}
+    chosen_policies = (None if policies is None else
+                       {manifest: policies[manifest] for manifest in sorted(chosen_hashes)})
+    return routes, chosen_policies
+
+
+@contextlib.contextmanager
+def _discovered(members, trust_store, *, bridges, initramfs_policies):
+    with _verified_candidates(members, trust_store, bridges=bridges,
+                              initramfs_policies=initramfs_policies) as pool:
+        pools, verified, trust, policies, held = pool
+        selected = search.discover_migration(
+            [(row[0], row[1]) for row in verified],
+            {member: row[2:] for member, row in enumerate(verified, 1) if len(row) > 2},
+        )
+        routes, chosen_policies = _chosen_routes(pools, verified, selected.routes, policies)
+        result = {
+            "schema": DISCOVERY_SCHEMA, "status": "planned",
+            "trust_store_sha256": trust[1], "upgrade_order": list(selected.order),
+            "members": [
+                {"member": member, "route_manifest_sha256": [r["manifest_sha256"] for r in route]}
+                for member, route in enumerate(selected.routes, 1)
+            ],
+            "states_explored": selected.states_explored,
+            "device_admission": "not_evaluated", **_initramfs_bindings(selected.routes),
+        }
+        _stable_pool(held)
+        _check_stable(trust[2], trust[3], _path(trust_store))
+        yield result, routes, chosen_policies, held
 
 
 def discover_migration(

@@ -791,6 +791,17 @@ class _Parser(argparse.ArgumentParser):
         raise PackageError("invalid_arguments")
 
 
+def _settings_backup_options(options):
+    if len(options) > MAX_MEMBERS:
+        raise RolloutError("invalid_settings_backup_member")
+    backups = {}
+    for member, schema in options:
+        if member in backups:
+            raise RolloutError("duplicate_settings_backup")
+        backups[member] = schema
+    return backups
+
+
 def _settings_copy_options(options: list[list[str]] | None):
     """Validate a bounded complete declaration list before reading any copy."""
     if options is None:
@@ -926,7 +937,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     discovery = commands.add_parser("discover-migration", allow_abbrev=False)
     migration_prepare = commands.add_parser("prepare-migration-kit", allow_abbrev=False)
-    for command in (discovery, migration_prepare):
+    recovery_discovery = commands.add_parser("discover-recovery", allow_abbrev=False)
+    recovery_prepare = commands.add_parser("prepare-recovery-kit", allow_abbrev=False)
+    for command in (discovery, migration_prepare, recovery_discovery, recovery_prepare):
         command.add_argument("--trust-store", required=True)
         command.add_argument(
             "--member", required=True, action="append", nargs=2, metavar=("CURRENT", "TARGET"),
@@ -937,6 +950,17 @@ def main(argv: list[str] | None = None) -> int:
             help="Optional signed intermediate for a 1-based member; repeat up to six times per member.",
         )
     migration_prepare.add_argument("--output-dir", required=True)
+    recovery_prepare.add_argument("--output-dir", required=True)
+    for command in (recovery_discovery, recovery_prepare):
+        command.add_argument(
+            "--allow-downgrade", action="store_true",
+            help="Allow lower release versions at any selected step; security versions may never decrease.",
+        )
+        command.add_argument(
+            "--settings-backup", action="append", nargs=2, type=int, default=[],
+            metavar=("MEMBER", "SCHEMA"),
+            help="Declare one preserved settings schema available to a member throughout discovery.",
+        )
     recovery = commands.add_parser("plan-recovery", allow_abbrev=False)
     recovery.add_argument("--trust-store", required=True)
     recovery_input = recovery.add_mutually_exclusive_group(required=True)
@@ -966,7 +990,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in (create, verify):
         command.add_argument("--initramfs-files", help="Manifest pinning all extra files in a speaker initramfs")
         command.add_argument("--expected-init-sha256", help="Required /init digest with --initramfs-files")
-    for command in (rollout, migration, recovery, route_prepare, discovery, migration_prepare):
+    for command in (rollout, migration, recovery, route_prepare, discovery, migration_prepare,
+                    recovery_discovery, recovery_prepare):
         command.add_argument(
             "--initramfs-policy", action="append", nargs=3,
             metavar=("MANIFEST_SHA256", "FILES_JSON", "INIT_SHA256"),
@@ -974,16 +999,28 @@ def main(argv: list[str] | None = None) -> int:
         )
     try:
         args = parser.parse_args(argv)
-        if args.command in ("discover-migration", "prepare-migration-kit"):
+        if args.command in ("discover-migration", "prepare-migration-kit",
+                            "discover-recovery", "prepare-recovery-kit"):
             from ffw_initramfs import load_policy_options
-            from ffw_migration import discover_migration, prepare_migration_kit
 
             bridges = _bridge_options(args.bridge, len(args.member))
-            options = {"bridges": bridges,
-                       "initramfs_policies": load_policy_options(args.initramfs_policy)}
-            result = (discover_migration(args.member, args.trust_store, **options)
-                      if args.command == "discover-migration" else
-                      prepare_migration_kit(args.member, args.output_dir, args.trust_store, **options))
+            options = {"bridges": bridges}
+            if args.command in ("discover-recovery", "prepare-recovery-kit"):
+                from ffw_recovery import discover_recovery, prepare_recovery_kit
+                from ffw_recovery_search import validate_recovery_inputs
+
+                options.update(allow_downgrade=args.allow_downgrade,
+                               settings_backups=_settings_backup_options(args.settings_backup))
+                validate_recovery_inputs(args.member, **options)
+                discover, prepare_discovered = discover_recovery, prepare_recovery_kit
+            else:
+                from ffw_migration import discover_migration, prepare_migration_kit
+
+                discover, prepare_discovered = discover_migration, prepare_migration_kit
+            options["initramfs_policies"] = load_policy_options(args.initramfs_policy)
+            result = (discover(args.member, args.trust_store, **options)
+                      if args.command.startswith("discover-") else
+                      prepare_discovered(args.member, args.output_dir, args.trust_store, **options))
             print(_json_bytes(result).decode("ascii"), end="")
             return 0
         if args.command in ("export-settings-backup", "restore-settings-backup"):
@@ -1007,13 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("plan-recovery", "prepare-route-kit", "open-route-kit", "restore-route-settings"):
             if args.command == "plan-recovery" and args.member is not None and args.settings_backup_step:
                 raise PackageError("invalid_arguments")
-            backups = {}
-            if len(args.settings_backup) > MAX_MEMBERS:
-                raise RolloutError("invalid_settings_backup_member")
-            for member, schema in args.settings_backup:
-                if member in backups:
-                    raise RolloutError("duplicate_settings_backup")
-                backups[member] = schema
+            backups = _settings_backup_options(args.settings_backup)
             step_backups = {}
             if len(args.settings_backup_step) > MAX_MEMBERS * (MAX_ROUTE_IMAGES - 1):
                 raise RolloutError("invalid_settings_backup_step")

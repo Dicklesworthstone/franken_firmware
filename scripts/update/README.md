@@ -888,11 +888,82 @@ undergo image inspection. Only selected policies are retained in the kit and
 listed in the discovery receipt. Existing image-policy limits still apply:
 160 unique policies and 8 MiB aggregate encoded policy data.
 
-Discovery is forward-only and does not choose settings backups or grant
-downgrade consent. Use the explicit recovery-route tools for those operations.
-As with `plan-rollout`, current packages must accurately describe the known
-installed state. A chosen route or prepared kit does not install firmware or
-replace each device's native admission, staging and trial-boot decisions.
+These two migration commands remain forward-only. For recovery releases and
+explicit settings-backup declarations, use the recovery discovery commands
+below or the explicit recovery-route tools. As with `plan-rollout`, current
+packages must accurately describe the known installed state. A chosen route or
+prepared kit does not install firmware or replace each device's native
+admission, staging and trial-boot decisions.
+
+## Discover signed recovery bridges
+
+When a group cannot move directly to its recovery releases, `discover-recovery`
+chooses compatible intermediates from explicitly supplied signed packages.
+Each `--member` fixes a current and final package; repeated current packages
+hold that member in every group compatibility check. The search admits at most
+four transitions per member and chooses a complete route with the fewest total
+transitions. It does not scan directories or download releases.
+
+```bash
+scripts/update/ffw-package discover-recovery \
+  --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-recovery \
+  --member build/mips-current build/mips-recovery \
+  --bridge 1 build/ppc-recovery-bridge \
+  --bridge 2 build/mips-recovery-bridge \
+  --allow-downgrade --settings-backup 1 2 --settings-backup 2 2
+```
+
+The same inputs work with `prepare-recovery-kit --output-dir NEW_DIRECTORY`.
+That command copies the selected releases into the existing portable route-kit
+format, retains the chosen member routes and explicit recovery policy, and
+returns an external `kit_sha256` pin. All supplied packages, including unused
+bridges, must authenticate under the same external trust snapshot and remain
+unchanged through copying. No unselected release is copied. The kit can be
+reopened with `open-route-kit` after the original input paths are unavailable.
+
+Recovery may move through higher or lower release versions. A lower version
+at **any** selected transition requires `--allow-downgrade`, including an
+intermediate rollback on the way to a newer corrective release. Every step
+must preserve board, hardware revision, ISA, kernel and calibration identity,
+and may never lower its predecessor's security version. Every intermediate
+installed group must retain bidirectional wire compatibility. A changed
+member may revisit a release when another member needs that temporary bridge;
+the route's observed position distinguishes repeated manifests on reopening.
+
+`--settings-backup MEMBER SCHEMA` declares one independently preserved settings
+schema available to that member. Discovery uses the settings written by each
+preceding release and selects a restore only if the next release cannot read
+them. A declaration neither creates a backup nor proves that its bytes are
+available. The receipt identifies every necessary restore at its selected
+member and route-step position. Use the explicit route tools when different
+steps require different backups. Reopening the prepared kit still requires
+fresh downgrade consent, required backup declarations, the actual installed
+manifest and route position, observed security floor and current settings
+schema. A saved plan never overrides that observed state or current trust.
+
+The `ffw.u02.recovery-discovery.v1` receipt contains `recovery_order`, `steps`,
+`members`, the external `trust_store_sha256`, and `states_explored`. Each step
+binds the current/target manifest hashes, downgrade status, and any required
+`settings_restore_schema`; it contains no input paths. A portable kit may
+choose another valid interleaving of the same member routes. Its transition
+identities, consent requirements and necessary restores remain identical.
+
+The bounds are 32 members, six bridge inputs per member, four transitions per
+member, and a shared limit of 16,384 discovered states, including queued and
+terminal states. Ties are deterministic regardless of bridge input ordering.
+An immediately compatible direct recovery needs no search.
+`no_serial_recovery_order` means the supplied candidates and transition limits
+have no complete route; `recovery_search_limit` means the bounded search could
+not decide. Neither result returns a partial recovery. Unknown endpoints,
+incompatible initial/final groups and prohibited security decreases retain
+their specific refusal reasons.
+
+Both commands support `--initramfs-policy` for every supplied unique package,
+including unused candidates. Only selected policies are retained in the kit.
+`device_admission` remains `not_evaluated`: these commands prepare offline
+recovery choices and never install a package, advance native journal state,
+or alter a speaker.
 
 ## Plan group recovery
 
