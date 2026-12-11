@@ -2,8 +2,9 @@
 
 Every supplied package is authenticated, including unused bridges. Explicit
 downgrade consent never lowers a security floor. Settings schema declarations
-describe independently preserved backups; they do not create or restore one.
-The existing portable route-kit consumer rechecks observed state on reopening.
+describe independently preserved backups; preparation can instead retain
+verified copies at their selected restore steps. The existing portable
+route-kit consumer rechecks observed state and consent on reopening.
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ from ffw_initramfs import InitramfsPolicy
 from ffw_migration import _chosen_routes, _path, _stable_pool, _verified_candidates
 from ffw_package import _check_stable, _directory, _identity, _initramfs_bindings
 import ffw_recovery_search as search
+from ffw_recovery_settings import freeze_member_copies, selected_step_copies
 from ffw_route_kit import prepare_route_kit
+from ffw_settings import SettingsBackup
 
 
 DISCOVERY_SCHEMA = "ffw.u02.recovery-discovery.v1"
@@ -100,22 +103,31 @@ def prepare_recovery_kit(
     members: list[tuple[str, str]], output: str, trust_store: str, *,
     bridges: dict[int, list[str]] | None = None, allow_downgrade: bool = False,
     settings_backups: dict[int, int] | None = None,
+    settings_copies: dict[int, SettingsBackup] | None = None,
     initramfs_policies: dict[str, InitramfsPolicy] | None = None,
 ) -> dict[str, Any]:
     """Retain chosen signed packages in the existing portable recovery format."""
+    search.validate_recovery_inputs(
+        members, bridges, allow_downgrade=allow_downgrade, settings_backups=settings_backups,
+    )
+    frozen = freeze_member_copies(settings_copies, len(members), settings_backups=settings_backups)
+    available = ({member: backup.settings_schema for member, backup in frozen.items()}
+                 if frozen is not None else settings_backups)
     destination = Path(_path(output))
     with _discovered(
         members, trust_store, bridges=bridges, allow_downgrade=allow_downgrade,
-        settings_backups=settings_backups, initramfs_policies=initramfs_policies,
+        settings_backups=available, initramfs_policies=initramfs_policies,
     ) as found:
         discovery, routes, policies, held, backups = found
+        copies = selected_step_copies(discovery["steps"], frozen)
         with _directory(destination.parent) as parent:
             if any(_identity(os.fstat(directory)) == _identity(os.fstat(parent))
                    for directory, _before, _files in held.values()):
                 raise PackageError("output_inside_bundle")
         prepared = prepare_route_kit(
             routes, str(destination), trust_store, allow_downgrade=allow_downgrade,
-            settings_backups=backups, initramfs_policies=policies,
+            settings_backups=backups if frozen is None else {}, settings_copies=copies,
+            initramfs_policies=policies,
         )
         if (prepared["prepared_with_trust_sha256"] != discovery["trust_store_sha256"]
                 or prepared["plan"]["members"] != discovery["members"]

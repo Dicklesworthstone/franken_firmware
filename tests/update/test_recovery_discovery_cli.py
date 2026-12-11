@@ -9,6 +9,7 @@ import unittest
 import test_recovery_discovery as fixture
 import test_route_kit_cli as cli_fixture
 import test_route_kit_images as image_fixture
+import test_settings_cli as settings_fixture
 
 
 class RecoveryDiscoveryCLI(unittest.TestCase):
@@ -140,6 +141,107 @@ class RecoveryDiscoveryCLI(unittest.TestCase):
                 self.refused(self.command("prepare-recovery-kit", [(missing, missing)], options=options),
                              "invalid_arguments")
                 self.assertFalse(self.output.exists())
+
+
+class RecoverySettingsCopyCLI(unittest.TestCase):
+    setUp = fixture.SignedRecoveryDiscoveryTests.setUp
+    bundle = fixture.SignedRecoveryDiscoveryTests.bundle
+    paths = fixture.SignedRecoveryDiscoveryTests.paths
+    states = fixture.SignedRecoveryDiscoveryTests.states
+    accepted = cli_fixture.RouteKitCLI.accepted
+    refused = cli_fixture.RouteKitCLI.refused
+    state = settings_fixture.SettingsCLI.state
+    write_journal = settings_fixture.SettingsCLI.write_journal
+    export = settings_fixture.SettingsCLI.export
+    command = RecoveryDiscoveryCLI.command
+    reopen = RecoveryDiscoveryCLI.reopen
+
+    def test_cli_pins_member_copies_to_discovered_steps_and_restores_without_originals(self):
+        original, copy_path, exported = self.export(2, name="preserved-settings")
+        routes, members, bridges = self.paths()
+        options = ("--allow-downgrade", "--settings-copy", 1, copy_path, exported["backup_sha256"],
+                   "--settings-copy", 2, copy_path, exported["backup_sha256"])
+        prepared = self.accepted(self.command("prepare-recovery-kit", members, bridges, options=options))
+        self.assertEqual(prepared["schema"], "ffw.u02.recovery-route-kit.v4")
+        self.assertEqual([(row["member"], row["route_step"]) for row in prepared["settings_copies"]], [(1, 2), (2, 2)])
+        retained = self.output / "settings" / (exported["backup_sha256"] + ".json")
+        self.assertEqual(retained.read_bytes(), copy_path.read_bytes())
+        for source in [original, copy_path, *map(Path, self.receipts)]:
+            source.rename(source.with_suffix(source.suffix + ".offline"))
+        observed = self.states(routes, [1, 1])
+        self.refused(self.reopen(prepared, observed), "downgrade_not_permitted")
+        self.refused(self.reopen(prepared, observed, options=("--allow-downgrade",)), "settings_incompatible")
+        fresh = ("--allow-downgrade", "--settings-backup-step", 1, 2, 2,
+                 "--settings-backup-step", 2, 2, 2)
+        opened = self.accepted(self.reopen(prepared, observed, options=fresh))
+        self.assertEqual((opened["next_step"]["member"], opened["next_step"]["route_step"]), (1, 2))
+        self.assertEqual(opened["next_step"]["settings_backup"]["backup_sha256"], exported["backup_sha256"])
+        current, pin = self.write_journal("current-state.journal", self.state())
+        output = self.files.root / "restored-settings.journal"
+        args = ["restore-route-settings", "--kit", self.output, "--kit-sha256", prepared["kit_sha256"],
+                "--trust-store", self.files.store, "--member", 1, "--journal", current,
+                "--journal-sha256", pin, "--output", output, *fresh]
+        for state in observed:
+            args.extend(("--member-state", state["route_position"], state["manifest_sha256"],
+                         state["security_floor"], state["settings_schema"]))
+        restored = self.accepted(self.files.cli(*args))
+        expected = self.state()
+        expected[1] = self.state(old=True)[1]
+        self.assertEqual(settings_fixture.read_state(output.read_bytes()), expected)
+        self.assertEqual(restored["settings_restore"]["backup_sha256"], exported["backup_sha256"])
+        self.assertEqual(hashlib.sha256(current.read_bytes()).hexdigest(), pin)
+        observed[0]["security_floor"] = 6
+        self.refused(self.reopen(prepared, observed, options=fresh), "below_security_floor", members=[1])
+
+    def test_cli_omits_valid_unneeded_copies_without_changing_normal_kit_reopening(self):
+        _source, copy_path, exported = self.export(2)
+        current = self.bundle("current", 30)
+        target = self.bundle("target", 10)
+        prepared = self.accepted(self.command("prepare-recovery-kit", [(current, target)], options=(
+            "--allow-downgrade", "--settings-copy", 1, copy_path, exported["backup_sha256"])))
+        self.assertEqual(prepared["schema"], "ffw.u02.recovery-route-kit.v1")
+        self.assertEqual(prepared["settings_backups"], [])
+        self.assertNotIn("settings_copies", prepared)
+        self.assertFalse((self.output / "settings").exists())
+        opened = self.accepted(self.reopen(prepared, self.states([[current, target]]),
+                                           options=("--allow-downgrade",)))
+        self.assertIsNone(opened["next_step"]["settings_restore_schema"])
+
+    def test_cli_rejects_all_invalid_declarations_and_mode_conflicts_before_loading_copies(self):
+        absent = self.files.root / "never-opened-copy"
+        pairs = [(absent, absent)] * 2
+        cases = (
+            (("--settings-copy", 1, absent, "a" * 64, "--settings-copy", 2, absent, "A" * 64),
+             "invalid_settings_copies"),
+            (("--settings-copy", 1, absent, "a" * 64, "--settings-copy", 1, absent, "a" * 64),
+             "duplicate_settings_copy"),
+            (("--settings-copy", 0, absent, "a" * 64), "invalid_settings_copies"),
+            (("--settings-copy", 3, absent, "a" * 64), "invalid_settings_copies"),
+            (("--settings-copy", 1, absent, "a" * 64, "--settings-backup", 2, 2), "settings_copy_conflict"),
+        )
+        for options, reason in cases:
+            with self.subTest(reason=reason):
+                self.refused(self.command("prepare-recovery-kit", pairs, options=options), reason)
+                self.assertFalse(self.output.exists())
+        self.refused(self.command("discover-recovery", pairs,
+                                 options=("--settings-copy", 1, absent, "a" * 64)), "invalid_arguments")
+
+    def test_cli_authenticates_unused_copy_pins_and_payloads_before_output(self):
+        _source, copy_path, exported = self.export(2)
+        current = self.bundle("current", 30)
+        members = [(current, current), (current, current)]
+        self.refused(self.command("prepare-recovery-kit", members, options=(
+            "--settings-copy", 1, copy_path, exported["backup_sha256"],
+            "--settings-copy", 2, copy_path, "0" * 64)), "settings_backup_digest_mismatch")
+        self.assertFalse(self.output.exists())
+        malformed = self.files.root / "malformed-copy.json"
+        malformed.write_bytes(b"{}\n")
+        malformed.chmod(0o600)
+        self.refused(self.command("prepare-recovery-kit", members, options=(
+            "--settings-copy", 1, copy_path, exported["backup_sha256"],
+            "--settings-copy", 2, malformed, hashlib.sha256(malformed.read_bytes()).hexdigest())),
+                     "invalid_settings_backup")
+        self.assertFalse(self.output.exists())
 
 
 class RecoveryImageDiscoveryCLI(unittest.TestCase):

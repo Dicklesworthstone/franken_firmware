@@ -942,6 +942,55 @@ fresh downgrade consent, required backup declarations, the actual installed
 manifest and route position, observed security floor and current settings
 schema. A saved plan never overrides that observed state or current trust.
 
+### Carry pinned settings copies through discovery
+
+`prepare-recovery-kit` can retain the actual preserved settings instead of
+schema-only declarations. Export each backup as described in
+[settings preservation](#retain-and-restore-settings-for-a-recovery-route),
+then provide its independent SHA-256 pin:
+
+```bash
+scripts/update/ffw-package prepare-recovery-kit \
+  --trust-store .local-real/release-trust.json \
+  --member build/ppc-current build/ppc-recovery \
+  --member build/mips-current build/mips-recovery \
+  --bridge 1 build/ppc-recovery-bridge \
+  --bridge 2 build/mips-recovery-bridge \
+  --allow-downgrade --output-dir build/discovered-settings-kit \
+  --settings-copy 1 .local-real/ppc-schema2-settings.json "$PPC_BACKUP_SHA256" \
+  --settings-copy 2 .local-real/mips-schema2-settings.json "$MIPS_BACKUP_SHA256"
+```
+
+Here `--settings-copy MEMBER FILE SHA256` supplies **one copy per member**;
+discovery chooses the route-step positions. The copy's own settings schema
+determines which recovery transitions are possible. All supplied copies must
+pass private-file, digest and content checks, including unused copies. The
+complete declaration list is validated before any backup opens. There are at
+most 32 copies, each at most 4 KiB, with a 128 KiB aggregate input bound.
+Python callers pass `settings_copies={member: SettingsBackup(...)}` to
+`prepare_recovery_kit`; the consumer freezes and validates every copy before
+opening packages, trust or output.
+
+Only copies needed by selected transitions are retained, bound to the exact
+member and original route-step index in a v4 kit. The same member's copy may
+serve several transitions, and identical retained bytes share storage. A route
+requiring no restoration keeps the ordinary kit format and omits unused
+copies. Copied mode cannot be combined with `--settings-backup`. Use the
+explicit `prepare-route-kit --settings-copy MEMBER ROUTE_STEP FILE SHA256`
+form when a member's route needs several different preserved schemas.
+
+The returned `kit_sha256` pins packages, selected policy and retained settings.
+Original backup files and packages may then be offline. Reopen with
+`open-route-kit`, supplying fresh state and consent; the saved copy itself
+does not authorize restoration. The selected `steps` and
+`step_settings_backups` identify the positions for fresh
+`--settings-backup-step MEMBER STEP SCHEMA` declarations. The existing
+`restore-route-settings` workflow prepares a separate current journal using
+those retained bytes, preserving current credentials, revocations, calibration
+and update records. It never overwrites the supplied current journal.
+
+### Discovery receipts and bounds
+
 The `ffw.u02.recovery-discovery.v1` receipt contains `recovery_order`, `steps`,
 `members`, the external `trust_store_sha256`, and `states_explored`. Each step
 binds the current/target manifest hashes, downgrade status, and any required

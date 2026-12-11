@@ -951,6 +951,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     migration_prepare.add_argument("--output-dir", required=True)
     recovery_prepare.add_argument("--output-dir", required=True)
+    recovery_prepare.add_argument(
+        "--settings-copy", action="append", nargs=3, metavar=("MEMBER", "FILE", "SHA256"),
+        help="Retain a pinned settings backup at the selected restore steps of one member.",
+    )
     for command in (recovery_discovery, recovery_prepare):
         command.add_argument(
             "--allow-downgrade", action="store_true",
@@ -1012,6 +1016,14 @@ def main(argv: list[str] | None = None) -> int:
                 options.update(allow_downgrade=args.allow_downgrade,
                                settings_backups=_settings_backup_options(args.settings_backup))
                 validate_recovery_inputs(args.member, **options)
+                if args.command == "prepare-recovery-kit":
+                    from ffw_recovery_settings import load_member_copy_options
+
+                    if args.settings_copy is not None and options["settings_backups"]:
+                        raise PackageError("settings_copy_conflict")
+                    options["settings_copies"] = load_member_copy_options(
+                        args.settings_copy, len(args.member),
+                    )
                 discover, prepare_discovered = discover_recovery, prepare_recovery_kit
             else:
                 from ffw_migration import discover_migration, prepare_migration_kit

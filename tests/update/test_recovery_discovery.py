@@ -21,10 +21,12 @@ import ffw_migration as migration
 import ffw_package as package
 import ffw_recovery as recovery
 import ffw_route_kit as kit
+import ffw_settings as settings
 from ffw_errors import PackageError
 import test_migration_discovery
 import test_route_kit
 import test_route_kit_images
+import test_route_settings
 
 
 class SignedRecoveryDiscoveryTests(unittest.TestCase):
@@ -323,6 +325,135 @@ class SignedRecoveryDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(PackageError, "output_exists"):
             self.prepare([(current, target)], allow_downgrade=True)
         self.assertEqual(sentinel.read_bytes(), b"existing")
+
+
+class SignedRecoverySettingsCopyTests(unittest.TestCase):
+    setUp = test_route_settings.RouteSettingsTests.setUp
+    bundle = test_route_kit.RouteKits.bundle
+    states = test_route_kit.RouteKits.states
+    open = test_route_kit.RouteKits.open
+    restore = test_route_settings.RouteSettingsTests.restore
+    paths = SignedRecoveryDiscoveryTests.paths
+    prepare = SignedRecoveryDiscoveryTests.prepare
+    bindings = SignedRecoveryDiscoveryTests.bindings
+
+    def test_discovered_step_copies_survive_every_original_and_restore_only_settings(self):
+        routes, members, bridges = self.paths()
+        original = self.files.root / "pinned-backup.json"
+        original.write_bytes(self.backups[2].to_bytes())
+        original.chmod(0o600)
+        raw = original.read_bytes()
+        pin = hashlib.sha256(raw).hexdigest()
+        backup = settings.load_settings_backup(original, expected_backup_sha256=pin)
+        prepared = self.prepare(members, bridges, allow_downgrade=True, settings_copies={1: backup, 2: backup})
+        self.assertEqual(prepared["schema"], kit.SETTINGS_ROUTE_KIT_SCHEMA)
+        self.assertEqual(prepared["plan"]["members"], self.bindings(routes))
+        self.assertEqual(prepared["settings_backups"], [])
+        self.assertEqual(prepared["step_settings_backups"], [
+            {"member": member, "route_step": 2, "schema": 2} for member in (1, 2)])
+        self.assertEqual(prepared["settings_copies"], [
+            {"member": member, "route_step": 2, "settings_schema": 2,
+             "backup_sha256": pin, "backup_size": len(raw)} for member in (1, 2)])
+        self.assertEqual([path.name for path in (self.output / "settings").iterdir()], [pin + ".json"])
+        self.assertEqual((self.output / "settings" / (pin + ".json")).read_bytes(), raw)
+        for source in [original, *self.source_files, *map(Path, self.receipts)]:
+            source.rename(source.with_suffix(source.suffix + ".offline"))
+        consent = {(1, 2): 2, (2, 2): 2}
+        positions = [0, 0]
+        for member in prepared["plan"]["recovery_order"]:
+            observed = self.states(routes, positions)
+            selected = self.open(prepared, observed, allow_downgrade=True, step_settings_backups=consent)
+            step = selected["next_step"]
+            self.assertEqual((step["member"], step["route_step"]), (member, positions[member - 1] + 1))
+            if step["route_step"] == 1:
+                self.assertNotIn("settings_backup", step)
+            else:
+                self.assertEqual(step["settings_backup"]["backup_sha256"], pin)
+                output = self.files.root / f"member-{member}-restored.journal"
+                restored = self.restore(prepared, observed, member=member, output=output,
+                                        allow_downgrade=True, step_settings_backups=consent)
+                actual = test_route_settings.observed_journal(output.read_bytes()).state
+                self.assertEqual(actual[1], dict(backup.settings))
+                for namespace in range(2, 6):
+                    self.assertEqual(actual[namespace], self.current_state[namespace])
+                self.assertEqual(restored["settings_restore"]["backup_sha256"], pin)
+                self.assertEqual(self.current.read_bytes(), self.current_bytes)
+            positions[member - 1] += 1
+        self.assertEqual(self.open(prepared, self.states(routes, positions))["status"], "complete")
+        self.assertNotIn(str(self.files.root), json.dumps(prepared))
+
+    def test_copied_bytes_do_not_replace_fresh_consent_state_or_current_trust(self):
+        current = self.bundle("current", 30)
+        target = self.bundle("target", 10, settings_schema=2, key=1)
+        prepared = self.prepare([(current, target)], allow_downgrade=True, settings_copies={1: self.backups[2]})
+        states = self.states([[current, target]])
+        for policy, reason in (({}, "downgrade_not_permitted"),
+                               ({"allow_downgrade": True}, "settings_incompatible"),
+                               ({"allow_downgrade": True, "step_settings_backups": {(1, 1): 3}},
+                                "kit_backup_mismatch")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PackageError, reason):
+                self.open(prepared, states, **policy)
+        policy = {"allow_downgrade": True, "step_settings_backups": {(1, 1): 2}}
+        self.assertEqual(self.open(prepared, states, **policy)["next_step"]["settings_restore_schema"], 2)
+        states[0]["security_floor"] = 6
+        with self.assertRaisesRegex(PackageError, "below_security_floor"):
+            self.open(prepared, states, **policy)
+        states[0]["security_floor"] = 5
+        self.files.write_store(revoked=(1,))
+        with self.assertRaisesRegex(PackageError, "revoked_signing_key"):
+            self.open(prepared, states, **policy)
+
+    def test_valid_unused_member_copies_are_excluded_from_the_selected_kit(self):
+        current = self.bundle("current", 30)
+        target = self.bundle("target", 10, settings_schema=2)
+        prepared = self.prepare([(current, target), (current, current)], allow_downgrade=True,
+                                settings_copies={1: self.backups[2], 2: self.backups[3]})
+        self.assertEqual([(row["member"], row["route_step"]) for row in prepared["settings_copies"]], [(1, 1)])
+        selected = hashlib.sha256(self.backups[2].to_bytes()).hexdigest()
+        self.assertEqual({path.name for path in (self.output / "settings").iterdir()}, {selected + ".json"})
+
+    def test_no_required_restoration_omits_all_copies_and_uses_the_normal_kit_format(self):
+        current = self.bundle("current", 30)
+        target = self.bundle("target", 10)
+        prepared = self.prepare([(current, target)], allow_downgrade=True,
+                                settings_backups={}, settings_copies={1: self.backups[2]})
+        self.assertEqual(prepared["schema"], kit.ROUTE_KIT_SCHEMA)
+        self.assertEqual(prepared["settings_backups"], [])
+        self.assertNotIn("settings_copies", prepared)
+        self.assertFalse((self.output / "settings").exists())
+        selected = self.open(prepared, self.states([[current, target]]), allow_downgrade=True)
+        self.assertIsNone(selected["next_step"]["settings_restore_schema"])
+        self.assertNotIn("settings_backup", selected["next_step"])
+
+    def test_conflicting_modes_and_invalid_unused_copies_fail_before_package_io(self):
+        pairs = [("absent-current", "absent-target")] * 2
+        for copies, declarations, reason in (
+                ({1: self.backups[2]}, {1: 2}, "settings_copy_conflict"),
+                ({1: self.backups[2]}, {2: 3}, "settings_copy_conflict"),
+                ({1: self.backups[2], 2: settings.SettingsBackup(0, "a" * 64, ())}, {}, "invalid_settings_schema"),
+                ({}, {}, "invalid_settings_copies")):
+            with self.subTest(reason=reason), patch.object(recovery, "_verified_candidates") as opened:
+                with self.assertRaisesRegex(PackageError, reason):
+                    self.prepare(pairs, settings_copies=copies, settings_backups=declarations)
+                opened.assert_not_called()
+            self.assertFalse(self.output.exists())
+
+    def test_member_copy_mapping_is_frozen_before_search_and_selected_step_binding(self):
+        current = self.bundle("current", 30)
+        target = self.bundle("target", 10, settings_schema=2)
+        supplied = {1: self.backups[2]}
+        search = recovery.search.discover_recovery
+
+        def change_caller_mapping(*args, **kwargs):
+            selected = search(*args, **kwargs)
+            supplied[1] = self.backups[3]
+            return selected
+
+        with patch.object(recovery.search, "discover_recovery", side_effect=change_caller_mapping):
+            prepared = self.prepare([(current, target)], allow_downgrade=True, settings_copies=supplied)
+        expected = hashlib.sha256(self.backups[2].to_bytes()).hexdigest()
+        self.assertEqual(prepared["settings_copies"][0]["backup_sha256"], expected)
+        self.assertEqual((self.output / "settings" / (expected + ".json")).read_bytes(), self.backups[2].to_bytes())
 
 
 class SignedRecoveryImageTests(unittest.TestCase):
