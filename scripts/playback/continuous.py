@@ -12,7 +12,7 @@ import group
 from cancellation import Cancellation, PlaybackCancelled
 from mix import program_window, read_program_plan
 from pcm import RATE
-from program_output import assemble
+from program_output import ProgramGroup, assemble
 from program_playlist import prepare_playlist
 from session_program import prepare_program
 from session_sources import MAX_TRACKS
@@ -59,7 +59,7 @@ def _clock_offset():
     raise ProgramClockError("program_clock_uncertain")
 
 
-def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None):
+def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
@@ -72,7 +72,9 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
     first = time.monotonic_ns() + offset + LEAD_NS
     abort = threading.Event()
 
-    member_ids = tuple(range(1, members + 1))
+    member_ids = tuple(range(1, members + 1)) if room_group is None else room_group.member_ids
+    if len(member_ids) != members:
+        raise ValueError("group size differs from program selection")
     hashes = [None] * len(tracks)
     if mix is not None and (mix.members != member_ids or mix.frames != sum(t.frames for t in tracks)):
         raise ValueError("mix does not cover this program")
@@ -82,7 +84,11 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         try:
             control.check()
             options = {} if mix is None else {"program_mix": program_window(mix, start, track.frames)}
-            result = group.play(binary, track.path, members, directory / f"segment-{index:04}",
+            if room_group is not None:
+                options.update(room_catalog=room_group.path, group_id=room_group.selection.id,
+                               expected_catalog_sha256=room_group.digest)
+            result = group.play(binary, track.path, members if room_group is None else None,
+                                directory / f"segment-{index:04}",
                                 wav_start_frame=0, wav_frames=track.frames,
                                 expected_source_sha256=track.wav_sha256,
                                 target_anchor_ns=anchor, cancellation=control, **options)
@@ -135,19 +141,29 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
             raise
     signals.check()
     options = {} if mix is None else {"mix": mix.metadata(), "expected": tuple(hashes)}
-    return assemble(directory, tracks, member_ids, first, checkpoint=signals.check, playlist=playlist, **options)
+    return assemble(directory, tracks, member_ids, first, checkpoint=signals.check,
+                    playlist=playlist, room_group=room_group, **options)
 
 
-def play_program(binary, source, directory, *, members=2, decoder=None, mix_path=None,
-                 program_playlist=None, signals):
+def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
+                 program_playlist=None, room_catalog=None, group_id=None, signals):
     if (source is None) == (program_playlist is None):
         raise ValueError("select a program or a whole-file playlist")
-    if type(members) is not int or not 1 <= members <= 8:
-        raise ValueError("expected one to eight prepared receivers")
     signals.check()
+    room_group = None
+    if room_catalog is not None or group_id is not None:
+        if room_catalog is None or group_id is None or members is not None:
+            raise ValueError("--room-catalog and --group together replace --members")
+        room_group = ProgramGroup.read(room_catalog, group_id)
+        members = len(room_group.member_ids)
+        profiles = dict.fromkeys(room_group.member_ids, "prepared")
+    else:
+        members = 2 if members is None else members
+        if type(members) is not int or not 1 <= members <= 8:
+            raise ValueError("expected one to eight prepared receivers")
+        profiles = dict.fromkeys(range(1, members + 1), "prepared")
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    profiles = dict.fromkeys(range(1, members + 1), "prepared")
     playlist = None
     if program_playlist is not None:
         tracks, playlist = prepare_playlist(directory, program_playlist, profiles, decoder, signals.check)
@@ -155,7 +171,8 @@ def play_program(binary, source, directory, *, members=2, decoder=None, mix_path
         tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
     mix = None if mix_path is None else read_program_plan(
         mix_path, members=profiles, frames=sum(t.frames for t in tracks))
-    return schedule(Path(binary), directory, tracks, members, signals, mix=mix, playlist=playlist)
+    return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
+                    playlist=playlist, room_group=room_group)
 
 
 def main(argv=None):
@@ -166,12 +183,15 @@ def main(argv=None):
     source.add_argument("--program-playlist", type=Path, help="ffw.program-playlist.v1 whole local files")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
-    parser.add_argument("--members", type=int, default=2)
+    parser.add_argument("--members", type=int, help="number of prepared receivers (default two)")
+    parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
+    parser.add_argument("--group", help="prepared group ID to select from --room-catalog")
     parser.add_argument("--decode", action="store_true", help="decode the entire program once with FFmpeg")
     args = parser.parse_args(argv)
     try:
         with Cancellation() as signals:
             result = play_program(args.binary, args.program, args.output_dir, members=args.members,
+                                  room_catalog=args.room_catalog, group_id=args.group,
                                   decoder="ffmpeg" if args.decode else None, mix_path=args.mix,
                                   program_playlist=args.program_playlist, signals=signals)
     except PlaybackCancelled as error:

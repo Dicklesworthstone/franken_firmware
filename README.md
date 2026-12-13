@@ -250,6 +250,14 @@ room fades continue through segment boundaries, even when a new transition
 interrupts an earlier one. The final summary records the original PCM hash
 and each room's individual output hash.
 
+Use `--room-catalog rooms.json --group downstairs` in place of `--members 2`
+to keep the same [saved room IDs](#play-a-saved-group-by-id) through every
+song. All rooms in the selection must use the `prepared` profile. Use those
+IDs in the mix and in output filenames such as `audio/member-701.wav`.
+The coordinator checks the catalog digest at every receiver start and again
+before publishing. A changed catalog stops the run. The summary includes
+the admitted group and `catalog_sha256`.
+
 The host prepares up to 32 ten-second segments. It starts each successor's
 receivers in advance and computes their presentation time from the original
 anchor and total preceding frames. At most two receiver groups run at once.

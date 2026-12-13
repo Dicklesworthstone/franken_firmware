@@ -5,14 +5,18 @@ identity and the timeline independently for every receiver before exposing
 any whole-program WAV. This checks software captures, not acoustic output.
 """
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
+from pathlib import Path
 import stat
 import struct
 
 from mix import SCHEMA as MIX_SCHEMA, decode_json
 from pcm import BLOCK_FRAMES, FRAME_BYTES, RATE, validate_horizon
+from rooms import Group, select_group
+from session_groups import _read_catalog
 from session_sources import MAX_CANONICAL_BYTES, MAX_TRACKS
 
 
@@ -21,6 +25,28 @@ _CHUNK = 64 * 1024
 # exceed the input manifest's 64 KiB limit.
 _MIX_RECEIPT_LIMIT = 128 * 1024
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+@dataclass(frozen=True)
+class ProgramGroup:
+    """One exact catalog and selection for all overlapping receiver groups."""
+
+    path: Path
+    digest: str
+    selection: Group
+
+    @classmethod
+    def read(cls, path, group_id):
+        path = Path(path).absolute()
+        data = _read_catalog(path)
+        selected = select_group(decode_json(data), group_id)
+        if any(room.profile != "prepared" for room in selected.rooms):
+            raise ValueError("continuous playback requires prepared rooms")
+        return cls(path, hashlib.sha256(data).hexdigest(), selected)
+
+    @property
+    def member_ids(self):
+        return tuple(room.id for room in self.selection.rooms)
 
 
 def _header(frames):
@@ -68,7 +94,7 @@ def _mix_inputs(mix, expected, members, count):
     return json.loads(json.dumps(mix)), tuple(dict(row) for row in expected)
 
 
-def _verify_segment(folder, track, members, segment, mix, expected):
+def _verify_segment(folder, track, members, segment, mix, expected, room_group):
     limit = _CHUNK if mix is None else _MIX_RECEIPT_LIMIT
     with _artifact(folder, "session.json", limit) as reader:
         result = decode_json(reader.read(limit + 1))
@@ -82,6 +108,9 @@ def _verify_segment(folder, track, members, segment, mix, expected):
             or not isinstance(result.get("transport"), dict)
             or set(result["transport"]) != {str(member) for member in members}):
         raise ValueError("program segment does not match the admitted timeline")
+    if (("group" in result) != (room_group is not None)
+            or room_group is not None and result["group"] != room_group.selection.metadata()):
+        raise ValueError("program segment group differs from admission")
     if mix is not None:
         window = {"schema": "ffw.program-mix-window.v1", "start_frame": segment["start_frame"],
                   "frames": count, "plan": mix}
@@ -136,7 +165,7 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
 
 
 def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
-             playlist=None):
+             playlist=None, room_group=None):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -148,6 +177,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
             or type(members) is not tuple or not 1 <= len(members) <= 8
             or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
             or len(set(members)) != len(members)
+            or room_group is not None and room_group.member_ids != members
             or type(first_anchor_ns) is not int or first_anchor_ns <= 0
             or checkpoint is not None and not callable(checkpoint)):
         raise ValueError("invalid program output selection")
@@ -190,7 +220,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
                 folder = os.open("audio", _READ | os.O_DIRECTORY, dir_fd=root)
                 opened.callback(os.close, folder)
                 targets = None if expected is None else expected[segment["index"]]
-                _verify_segment(folder, track, members, segment, mix, targets)
+                _verify_segment(folder, track, members, segment, mix, targets, room_group)
                 if source is not None:
                     # No room need carry unity stereo. Hash the original pinned
                     # canonical WAVs and verify each against its admission.
@@ -217,12 +247,20 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
         result.update(mix=mix, authentication="per-member")
     if playlist is not None:
         result["playlist"] = playlist
+    if room_group is not None:
+        result.update(group=room_group.selection.metadata(), catalog_sha256=room_group.digest)
     with (staged / "session.json").open("x", encoding="utf-8") as output:
         json.dump(result, output, sort_keys=True)
         output.write("\n")
         output.flush()
         os.fsync(output.fileno())
     check()
+    # The last receiver was provisioned before its predecessor finished.
+    # A catalog edit during that last window must also prevent publication.
+    if room_group is not None:
+        if ProgramGroup.read(room_group.path, room_group.selection.id) != room_group:
+            raise ValueError("program catalog changed during playback")
+        check()
     if os.path.lexists(destination):
         raise FileExistsError("program audio already exists")
     staged.rename(destination)
