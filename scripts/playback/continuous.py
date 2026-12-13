@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Send a whole local program on one timestamped, prepared PCM timeline."""
+import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import json
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+import group
+from cancellation import Cancellation, PlaybackCancelled
+from pcm import RATE
+from program_output import assemble
+from session_program import prepare_program
+from session_sources import MAX_TRACKS
+
+LEAD_NS = 2_000_000_000
+CLOCK_TOLERANCE_NS = 2_000_000
+
+
+class _SegmentControl:
+    """A worker may suspend its own checks only while stopping its receivers."""
+
+    def __init__(self, signals, abort):
+        self.signals, self.abort = signals, abort
+        self.suspended = False
+
+    def check(self):
+        if self.suspended:
+            return
+        self.signals.check()
+        if self.abort.is_set():
+            raise ValueError("another program segment failed")
+
+    def suspend(self):
+        self.suspended = True
+        self.abort.set()
+
+
+def _clock_offset():
+    before = time.monotonic_ns()
+    wall = time.time_ns()
+    after = time.monotonic_ns()
+    if after - before > 1_000_000:
+        raise ValueError("uncertain program clock mapping")
+    return wall - (before + after) // 2
+
+
+def schedule(binary, directory, tracks, members, signals):
+    """Pre-roll one successor while its predecessor finishes.
+
+    Each receiver has its own finite identity, key, capture and STOP path.
+    Only the lead windows overlap. START times reference one program clock.
+    """
+    if (not 1 <= len(tracks) <= MAX_TRACKS or type(members) is not int or not 1 <= members <= 8):
+        raise ValueError("invalid program selection")
+    signals.check()
+    offset = _clock_offset()
+    first = time.monotonic_ns() + offset + LEAD_NS
+    abort = threading.Event()
+
+    def send(index, track, anchor):
+        control = _SegmentControl(signals, abort)
+        try:
+            control.check()
+            return group.play(binary, track.path, members, directory / f"segment-{index:04}",
+                              wav_start_frame=0, wav_frames=track.frames,
+                              expected_source_sha256=track.wav_sha256,
+                              target_anchor_ns=anchor, cancellation=control)
+        except BaseException:
+            abort.set()
+            raise
+
+    pending = {}
+    next_index = start = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            while pending or next_index < len(tracks):
+                signals.check()
+                if abs(_clock_offset() - offset) > CLOCK_TOLERANCE_NS:
+                    raise ValueError("program clock mapping changed")
+                for future in tuple(pending):
+                    if future.done():
+                        expected = pending.pop(future)
+                        result = future.result()
+                        if result["anchor_ns"] != expected:
+                            raise ValueError("segment changed the program timeline")
+                delay = 0.025
+                if next_index < len(tracks) and len(pending) < 2 and not abort.is_set():
+                    anchor = first + start * 10**9 // RATE
+                    remaining = anchor - offset - time.monotonic_ns()
+                    if remaining <= LEAD_NS:
+                        track = tracks[next_index]
+                        pending[pool.submit(send, next_index, track, anchor)] = anchor
+                        start += track.frames
+                        next_index += 1
+                        continue
+                    delay = min(delay, (remaining - LEAD_NS) / 10**9)
+                if pending:
+                    wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
+                elif next_index < len(tracks):
+                    if abort.is_set():
+                        raise ValueError("program stopped before completion")
+                    time.sleep(delay)
+        except BaseException:
+            abort.set()
+            # Wait for both supervisors, including their independent STOP
+            # observations. Never publish a whole program on a partial result.
+            raise
+    signals.check()
+    return assemble(directory, tracks, tuple(range(1, members + 1)), first,
+                    checkpoint=signals.check)
+
+
+def play_program(binary, source, directory, *, members=2, decoder=None, signals):
+    if type(members) is not int or not 1 <= members <= 8:
+        raise ValueError("expected one to eight prepared receivers")
+    signals.check()
+    directory = Path(directory).absolute()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    profiles = dict.fromkeys(range(1, members + 1), "prepared")
+    tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
+    return schedule(Path(binary), directory, tracks, members, signals)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--program", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--members", type=int, default=2)
+    parser.add_argument("--decode", action="store_true", help="decode the entire program once with FFmpeg")
+    args = parser.parse_args(argv)
+    try:
+        with Cancellation() as signals:
+            result = play_program(args.binary, args.program, args.output_dir, members=args.members,
+                                  decoder="ffmpeg" if args.decode else None, signals=signals)
+    except PlaybackCancelled as error:
+        return 128 + error.signum
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"program failed ({getattr(error, 'code', type(error).__name__)})\n")
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -225,6 +225,32 @@ stereo audio. The coordinator checks the exact size before playback.
 Captured samples represent the localhost software playout timeline.
 Physical audio and service sessions require separate qualification.
 
+### Render a whole song on one timeline
+
+For a song longer than one prepared capture, use the continuous host coordinator.
+It accepts a 48 kHz stereo PCM16 WAV directly or decodes a complete local file
+once with FFmpeg when you add `--decode`.
+
+```bash
+python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
+  --program song.flac --decode --members 2 --output-dir build/song-001
+```
+
+The host prepares up to 32 ten-second segments. It starts each successor's
+receivers in advance and computes their presentation time from the original
+anchor and total preceding frames. At most two receiver groups run at once.
+A late START, a clock step outside the two-millisecond tolerance, or failure
+of either group aborts the program. SIGINT and SIGTERM request shutdown of
+both groups. Per-segment files stay in the private run directory.
+
+After all segments finish, the coordinator checks the timestamps, transport
+receipts and every room's WAV against the admitted input. It publishes one
+full-length WAV per room and `audio/session.json` together. Allow space for
+the input snapshots, per-room JSONL and WAV segments and final WAVs. This
+mode targets prepared localhost receivers only. The interactive session still
+uses independent starts for queue editing and recovery. Acoustic continuity
+and retained-driver transitions require separate evidence.
+
 ### Play a saved group by ID
 
 For recurring groups, save a local room catalog and select a group by its ID.

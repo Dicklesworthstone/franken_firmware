@@ -62,7 +62,7 @@ class _CancellableChildren(Children):
 class _RunControl:
     """Track the child protocol stage needed to stop failed or cancelled playback."""
 
-    def __init__(self, cancellation, on_started=None, on_progress=None):
+    def __init__(self, cancellation, on_started=None, on_progress=None, target_anchor_ns=None):
         self.cancellation = cancellation
         self.directory = None
         self.group = None
@@ -74,6 +74,7 @@ class _RunControl:
         self.stopped = None
         self.on_started = on_started
         self.on_progress = on_progress
+        self.target_anchor_ns = target_anchor_ns
         self.stream_id = None
 
     def check(self):
@@ -275,7 +276,14 @@ def provision_receivers(children, binary, profiles, run, key, options, *, sessio
 
 
 def start_timeline(children, receivers, control, frames, profiles, *, session=None):
-    anchor = time.time_ns() + 2_000_000_000
+    now = time.time_ns()
+    anchor = getattr(session, "target_anchor_ns", None)
+    if anchor is None:
+        anchor = now + 2_000_000_000
+    elif type(anchor) is not int or not now + 100_000_000 < anchor <= now + 3_000_000_000:
+        # The prepared receiver requires >100 ms of lead. Never rebase a
+        # missed segment on the local clock or exceed the sender timeout.
+        raise ValueError("program segment outside the START window")
     validate_session(frames, anchor, profiles)
     if session is not None:
         session.check()
@@ -641,7 +649,8 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
          cancellation=None, mix_control_fd=None, on_started=None, on_mix_applied=None,
-         on_mix_rejected=None, on_progress=None, expected_catalog_sha256=None, **options) -> dict:
+         on_mix_rejected=None, on_progress=None, expected_catalog_sha256=None,
+         target_anchor_ns=None, **options) -> dict:
     """Publish a finite group, observing admission only after every START ack.
 
     ``on_started`` receives the common timeline and fresh transport identity.
@@ -649,6 +658,8 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
     For PCM publishing, ``on_progress`` observes advances in the smallest
     authenticated transport credit across all members, in attempt-relative
     frames. Credit may skip packets and precede playout. Keep callbacks brief.
+    A prepared WAV segment can request an exact future target_anchor_ns.
+    Missing that admission window fails the run without moving the timeline.
     An admitted catalog digest binds the bytes parsed before any receiver is
     provisioned; an earlier caller-side pathname check cannot replace it.
     """
@@ -661,7 +672,7 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
         raise ValueError("group started observer must be callable")
     if on_progress is not None and not callable(on_progress):
         raise ValueError("group progress observer must be callable")
-    session = _RunControl(cancellation, on_started, on_progress)
+    session = _RunControl(cancellation, on_started, on_progress, target_anchor_ns)
     try:
         with control_pipe(mix_control_fd, options.get("pcm_input")):
             return _play(binary, source, members, directory, session=session,
@@ -745,6 +756,10 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     if expected_source_sha256 is not None and not wave_input:
         raise ValueError("an admitted source digest requires WAV input")
     pcm_source = wave_input or decoded or any(value is not None for value in (pcm_input, playlist_path, rtp_path))
+    if session.target_anchor_ns is not None and (
+            type(session.target_anchor_ns) is not int or not wave_input
+            or set(by_member.values()) != {"prepared"}):
+        raise ValueError("a fixed anchor requires prepared WAV receivers")
     if not pcm_source and session.on_progress is not None:
         raise ValueError("progress observation requires a PCM source")
     if not pcm_source and (mix_path is not None or mix_control_fd is not None):
