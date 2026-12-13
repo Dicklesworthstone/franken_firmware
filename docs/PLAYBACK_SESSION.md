@@ -703,6 +703,21 @@ hash and frame count. Capture and native-PCM hashes remain historical provenance
 restore does not need the original dump. Sender timing describes the captured
 source. A later START chooses a fresh local presentation anchor.
 
+### Inspect live group delivery
+
+During playback, both the `status` command and service snapshot include
+`transport`. Its `attempt_start_frame` is the starting offset in the selected
+entry and `attempt_frames` is the remaining length admitted by START.
+`credit_frames` starts at zero on each attempt and advances with the minimum
+authenticated transport credit across all original receivers, including a
+stalled receiver. The last packet contributes only its actual frames.
+Outside playback `transport` is null.
+
+Credit can skip missing packets and lead presentation. Even a full count
+cannot establish complete audio or a resume point. Active `frame`,
+`program_frame` and `queue_frame` stay null. Only terminal receiver evidence
+can establish the exact continuation cursor after STOP.
+
 ### Reclaim retired sources in a fresh owner
 
 Ordinary restore retains every admitted source and its lifetime byte charges,

@@ -62,7 +62,7 @@ class _CancellableChildren(Children):
 class _RunControl:
     """Track the child protocol stage needed to stop failed or cancelled playback."""
 
-    def __init__(self, cancellation, on_started=None):
+    def __init__(self, cancellation, on_started=None, on_progress=None):
         self.cancellation = cancellation
         self.directory = None
         self.group = None
@@ -73,6 +73,7 @@ class _RunControl:
         self.sender = None
         self.stopped = None
         self.on_started = on_started
+        self.on_progress = on_progress
         self.stream_id = None
 
     def check(self):
@@ -580,6 +581,8 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
         # protected run that lasts longer than the publisher's short-run default.
         timing = {"key": key, "stream": stream, "epoch": 1, "anchor_ns": anchor,
                   "timeout": frames / RATE + 6.0, "copies": copies, "service": service, "mix": mix}
+        if session is not None and session.on_progress is not None:
+            timing["on_progress"] = session.on_progress
 
         def reject_source(error):
             # Receiving all declared bytes cannot turn a failed or unterminated
@@ -638,11 +641,14 @@ def send_pcm(children, clip, pipe, frames, peers, receivers, profiles, key, stre
 
 def play(binary: Path, source: Path | None, members: int | None, directory: Path, *,
          cancellation=None, mix_control_fd=None, on_started=None, on_mix_applied=None,
-         on_mix_rejected=None, expected_catalog_sha256=None, **options) -> dict:
+         on_mix_rejected=None, on_progress=None, expected_catalog_sha256=None, **options) -> dict:
     """Publish a finite group, observing admission only after every START ack.
 
     ``on_started`` receives the common timeline and fresh transport identity.
     It acknowledges receiver admission, not delivered samples or completion.
+    For PCM publishing, ``on_progress`` observes advances in the smallest
+    authenticated transport credit across all members, in attempt-relative
+    frames. Credit may skip packets and precede playout. Keep callbacks brief.
     An admitted catalog digest binds the bytes parsed before any receiver is
     provisioned; an earlier caller-side pathname check cannot replace it.
     """
@@ -653,7 +659,9 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
         raise ValueError("mix observers require a control pipe")
     if on_started is not None and not callable(on_started):
         raise ValueError("group started observer must be callable")
-    session = _RunControl(cancellation, on_started)
+    if on_progress is not None and not callable(on_progress):
+        raise ValueError("group progress observer must be callable")
+    session = _RunControl(cancellation, on_started, on_progress)
     try:
         with control_pipe(mix_control_fd, options.get("pcm_input")):
             return _play(binary, source, members, directory, session=session,
@@ -737,6 +745,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     if expected_source_sha256 is not None and not wave_input:
         raise ValueError("an admitted source digest requires WAV input")
     pcm_source = wave_input or decoded or any(value is not None for value in (pcm_input, playlist_path, rtp_path))
+    if not pcm_source and session.on_progress is not None:
+        raise ValueError("progress observation requires a PCM source")
     if not pcm_source and (mix_path is not None or mix_control_fd is not None):
         raise ValueError("--mix requires PCM input; use --decode-frames for a compressed source")
     if not pcm_source and pcm_copies != 1:

@@ -273,13 +273,14 @@ class _PipeSource:
 
 
 def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_ns, timeout=20.0,
-                   copies=1, service=None, mix=None):
+                   copies=1, service=None, mix=None, on_progress=None):
     """Read exactly frames of raw stereo 48 kHz signed LE16 PCM while publishing.
 
     The caller retains the pipe, its blocking mode, and any data after the
     declared horizon. Return the source PCM SHA-256 and per-peer credit counters.
     copies=2 adds one paced, deadline-bounded identical copy of each datagram.
     service, when supplied, is a bounded nonblocking callback for child supervision.
+    on_progress observes the same group transport credit as publish().
     mix applies one admitted per-member plan after reading each original block
     once. Its per-member PCM hashes are distinct from the returned source hash.
     """
@@ -289,7 +290,7 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
     try:
         counts = _publish(sock, frames, source.block, peers, key=key, stream=stream, epoch=epoch,
                           anchor_ns=anchor_ns, timeout=timeout, input_fd=source.fd,
-                          copies=copies, service=service, mix=mix)
+                          copies=copies, service=service, mix=mix, on_progress=on_progress)
         return source.digest.hexdigest(), counts
     except WaveTransferError as error:
         # A healthy peer can complete even when a different peer stalls.
@@ -302,11 +303,13 @@ def publish_stream(sock, fileobj, frames, peers, *, key, stream, epoch, anchor_n
 
 
 def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, copies=1,
-            service=None, mix=None):
+            service=None, mix=None, on_progress=None):
     """Publish cached PCM and await final N01 credit, with optional two-copy redundancy.
 
     Credit is the highest authenticated sequence consumed, not proof of every
     earlier packet or of playout. The controller must still verify capture PCM.
+    on_progress must be nonblocking. It receives the minimum credit across
+    every original peer in source frames, only when that minimum advances.
     With a nonblocking service callback, each poll wait is limited to 10 ms.
     """
     if not isinstance(clip.pcm, bytes) or len(clip.pcm) % FRAME_BYTES:
@@ -318,11 +321,11 @@ def publish(sock, clip, peers, *, key, stream, epoch, anchor_ns, timeout=20.0, c
 
     return _publish(sock, clip.frames, block, peers, key=key, stream=stream, epoch=epoch,
                     anchor_ns=anchor_ns, timeout=timeout, input_fd=None, copies=copies,
-                    service=service, mix=mix)
+                    service=service, mix=mix, on_progress=on_progress)
 
 
 def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, timeout, input_fd,
-             copies=1, service=None, mix=None):
+             copies=1, service=None, mix=None, on_progress=None):
     # The receiver capture separately proves N04 actually prepared each block.
     if (type(frames) is not int or not 1 <= frames <= MAX_FRAMES or type(anchor_ns) is not int or anchor_ns < MARGIN_NS
             or anchor_ns + (frames - 1) * 1_000_000_000 // RATE > 1 << 62):
@@ -333,6 +336,8 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
         raise ValueError("invalid source key, stream, epoch or timeout")
     if type(copies) is not int or copies not in (1, 2) or (service is not None and not callable(service)):
         raise ValueError("copies must be 1 or 2 and service must be callable")
+    if on_progress is not None and not callable(on_progress):
+        raise ValueError("progress observer must be callable")
     controls = _states(sock, peers)
     states = controls.values()
     if mix is not None and (not isinstance(mix, (MixPlan, LiveMix)) or mix.frames != frames
@@ -360,6 +365,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
     # position. Stalled members cannot delay a healthy peer's source.
     packets = {}
     next_seq = 0
+    observed_credit = 0
 
     def cached_packet(seq, member):
         return packets[seq] if shared else packets[seq][member]
@@ -413,6 +419,13 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                 if addr in controls:
                     state = controls[addr]
                     state.credit(report, keys[state.number], stream, epoch)
+            if on_progress is not None:
+                # Even failed members remain in the original denominator.
+                # FFWR can skip holes, so this cannot establish a resume point.
+                credit = min(state.consumed_next for state in states)
+                if credit > observed_credit:
+                    observed_credit = credit
+                    on_progress(min(frames, credit * BLOCK_FRAMES))
             if all((s.consumed_next == blocks and not s.duplicates) or s.failure is not None
                    for s in states):
                 if any(s.failure is not None for s in states):

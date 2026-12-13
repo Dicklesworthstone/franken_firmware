@@ -481,6 +481,7 @@ class Session:
         self.failure_count = 0
         self.last_failure = None
         self.attempt_start = 0
+        self.credit_frames = 0
         self.results = {}
         restored = self.options.pop("_restored_state", None)
         self.previous_exit_code = None
@@ -691,7 +692,8 @@ class Session:
         settings = {} if self.mixer is None else {"mix": self.mixer.metadata()}
         if self.groups is not None:
             settings["group"] = self.groups.metadata()
-        return {**self.position(), "attempt": self.attempt, "sequence": self.sequence,
+        return {**self.position(), "transport": self.transport(),
+                "attempt": self.attempt, "sequence": self.sequence,
                 "sources": len(self.tracks), "queue": self.queue.metadata(),
                 "source_import": self.import_status(),
                 "failure_count": self.failure_count,
@@ -699,6 +701,20 @@ class Session:
                 "recovery": self.recovery.metadata(),
                 "done": self.done, "exit_code": self.exit_code,
                 "previous_exit_code": self.previous_exit_code, **settings}
+
+    def transport(self):
+        """Expose the slowest receiver's credit separately from position."""
+        if self.state != "playing":
+            return None
+        return {"attempt_start_frame": self.attempt_start,
+                "attempt_frames": self.tracks[self.track].frames - self.attempt_start,
+                "credit_frames": self.credit_frames}
+
+    def observe_credit(self, attempt, frames):
+        if (self.state != "playing" or attempt != self.attempt or type(frames) is not int
+                or not self.credit_frames < frames <= self.tracks[self.track].frames - self.attempt_start):
+            raise SessionError("invalid_transport_credit")
+        self.credit_frames = frames
 
     def import_status(self):
         if self.pending_import is None:
@@ -943,6 +959,7 @@ class Session:
                 settings["group"] = self.groups.metadata()
             self.complete(command, attempt=self.attempt, failure_count=self.failure_count,
                           last_failure=self.last_failure, source_import=self.import_status(),
+                          transport=self.transport(),
                           recovery=self.recovery.metadata(), **settings)
         elif kind == "set_repeat":
             changed = self.repeat != command["mode"]
@@ -1704,8 +1721,10 @@ class Session:
             if observed != digest:
                 raise SessionError("snapshot_changed")
         self.attempt_start = self.frame
+        self.credit_frames = 0
         self.state, self.want_play = "starting", False
         control = _AttemptControl(self)
+        attempt = self.attempt
         options = dict(self.options)
         if self.groups is not None:
             options["expected_catalog_sha256"] = self.groups.catalog_sha256
@@ -1724,6 +1743,7 @@ class Session:
                     self.play(self.binary, track.path, members, self.directory / f"attempt-{self.attempt:04}",
                               wav_start_frame=track.start_frame + self.frame, wav_frames=track.frames - self.frame,
                               cancellation=control, on_started=control.observe(self.started),
+                              on_progress=control.observe(lambda frames: self.observe_credit(attempt, frames)),
                               expected_source_sha256=track.source_sha256 or None, **options)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     # Preserve the exact origin and let context cleanup finish
