@@ -21,6 +21,12 @@ LEAD_NS = 2_000_000_000
 CLOCK_TOLERANCE_NS = 2_000_000
 
 
+class ProgramClockError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
 class _SegmentControl:
     """A worker may suspend its own checks only while stopping its receivers."""
 
@@ -41,12 +47,16 @@ class _SegmentControl:
 
 
 def _clock_offset():
-    before = time.monotonic_ns()
-    wall = time.time_ns()
-    after = time.monotonic_ns()
-    if after - before > 1_000_000:
-        raise ValueError("uncertain program clock mapping")
-    return wall - (before + after) // 2
+    # A thread switch between these reads widens the uncertainty interval
+    # without implying a wall-clock step. Discard only imprecise samples.
+    # The first precise measurement must still match the original mapping.
+    for _ in range(3):
+        before = time.monotonic_ns()
+        wall = time.time_ns()
+        after = time.monotonic_ns()
+        if 0 <= after - before <= 1_000_000:
+            return wall - (before + after) // 2
+    raise ProgramClockError("program_clock_uncertain")
 
 
 def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None):
@@ -94,7 +104,7 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
             while pending or next_index < len(tracks):
                 signals.check()
                 if abs(_clock_offset() - offset) > CLOCK_TOLERANCE_NS:
-                    raise ValueError("program clock mapping changed")
+                    raise ProgramClockError("program_clock_changed")
                 for future in tuple(pending):
                     if future.done():
                         expected = pending.pop(future)

@@ -26,6 +26,32 @@ class ContinuousTests(unittest.TestCase):
     setUp = fixtures.WaveGroupTests.setUp
     make_program = fixtures.WaveGroupTests.make_program
 
+    def test_clock_discards_descheduled_sample_without_reusing_its_wall_time(self):
+        with mock.patch.object(continuous, "time") as clock:
+            clock.monotonic_ns.side_effect = [0, 5_000_000, 5_000_100, 5_000_200]
+            clock.time_ns.side_effect = [1_000_000_000, 1_005_000_150]
+            self.assertEqual(continuous._clock_offset(), 1_000_000_000)
+            self.assertEqual(clock.time_ns.call_count, 2)
+
+    def test_continually_uncertain_clock_refuses_start_after_bounded_retries(self):
+        track = PreparedTrack(self.source, 257, "a", "b")
+        with mock.patch.object(continuous, "time") as clock, mock.patch.object(group, "play") as play:
+            clock.monotonic_ns.side_effect = [i * 1_000_001 for i in range(6)]
+            with self.assertRaisesRegex(continuous.ProgramClockError, "program_clock_uncertain"):
+                continuous.schedule(self.receiver, self.directory, (track,), 2, Cancellation())
+            self.assertEqual(clock.time_ns.call_count, 3)
+            play.assert_not_called()
+
+    def test_precise_clock_step_is_never_retried_or_rebased(self):
+        track = PreparedTrack(self.source, 257, "a", "b")
+        with mock.patch.object(continuous, "time") as clock, mock.patch.object(group, "play") as play:
+            clock.monotonic_ns.side_effect = [0, 100, 120, 200, 300]
+            clock.time_ns.side_effect = [1_000_000_050, 1_002_000_251]
+            with self.assertRaisesRegex(continuous.ProgramClockError, "program_clock_changed"):
+                continuous.schedule(self.receiver, self.directory, (track,), 2, Cancellation())
+            self.assertEqual(clock.time_ns.call_count, 2)
+            play.assert_not_called()
+
     def test_whole_program_crosses_real_receiver_limit_on_one_timeline(self):
         frames = 480_000 + 257
         pcm = self.make_program(frames)
