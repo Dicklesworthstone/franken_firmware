@@ -53,7 +53,8 @@ class LiveMix:
         self.initial = plan.metadata()
         self.scheduled = deque(self.initial["events"])
         self.live_events = []
-        self.envelopes = MixEnvelopes(self.initial["master"], self.initial["members"])
+        self.envelopes = MixEnvelopes(self.initial["master"], self.initial["members"],
+                                      self.initial.get("active_rooms"))
         self.plan = MixRenderer(self.frames, self.members, self.envelopes.rooms(self.members))
         self.buffer = bytearray()
         self.discarding = False
@@ -141,7 +142,7 @@ class LiveMix:
                        else None)
         try:
             if (not isinstance(command, dict)
-                    or not command.keys() <= {"seq", "ramp_frames", "master", "members"}):
+                    or not command.keys() <= {"seq", "ramp_frames", "master", "members", "active_rooms"}):
                 raise MixError("invalid_command")
             sequence = command.pop("seq", None)
             if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:

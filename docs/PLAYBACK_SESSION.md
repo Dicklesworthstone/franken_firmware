@@ -355,7 +355,7 @@ occurrences. See the attached client's
 | `select` with `entry` | Select an entry at frame zero after confirming any active group stop; selecting the current entry is a no-op. |
 | `status` | Return the state, selected track, retained mix/group settings and bounded failure diagnostics. Active playback reports `frame: null`; it does not estimate the current position from a clock. |
 | `result` with `result_seq` | Retrieve a retained command's latest accepted or terminal result without repeating its effect. |
-| `mix` with `ramp_frames` and `master` and/or `members` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
+| `mix` with `ramp_frames` and any of `master`, `members`, `active_rooms` | Change gain/mute for the selected rooms, observing the common source frame for live changes. |
 | `group` with `group_id` | Select another group from the frozen room catalog. Stop every old member first; resume only at an exact common source position, otherwise remain paused for an explicit seek. |
 | `stop` | Confirm any active group stop, emit terminal state and exit. |
 
@@ -702,6 +702,33 @@ optional RTCP `sender_clock`. Restore binds it to the verified canonical PCM
 hash and frame count. Capture and native-PCM hashes remain historical provenance;
 restore does not need the original dump. Sender timing describes the captured
 source. A later START chooses a fresh local presentation anchor.
+
+### Move sound between rooms without stopping the source
+
+Provision all potential rooms in one group. Set `active_rooms` in the initial
+mix file to start with a subset. This command shifts output to rooms 19 and 701
+over 480 frames, lowers the group gain by five percentage points and raises
+room 19 by three points in one transition.
+
+```json
+{"seq":21,"command":"mix","ramp_frames":480,"active_rooms":[19,701],"master":{"gain_delta_percent":-5},"members":{"19":{"gain_delta_percent":3}}}
+```
+
+During playback the transition starts on one observed source frame for all
+rooms. Standby receivers continue on the same timeline with silent PCM so
+they can fade back in without replaying the beginning or restarting the other
+rooms. An empty list puts every room on standby. All provisioned rooms still
+consume transport resources and participate in delivery and STOP checks.
+Use `group` for a change to the provisioned receivers.
+
+Standby preserves each room's trim, mute and role across pauses, group
+changes and checkpoint restoration. A newly provisioned room defaults to
+active. Omitting `active_rooms` leaves the current selection intact.
+`gain_delta_percent` takes an integer from −100 to 100, clamps the result
+to 0–100, and excludes `gain_percent` on the same target. Deltas use the
+last applied target even during a ramp. A rejected update has no effect.
+Retry the identical sequence in the same session to avoid applying it twice.
+Status shows the resulting absolute targets.
 
 ### Inspect live group delivery
 

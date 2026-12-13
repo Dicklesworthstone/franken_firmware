@@ -73,6 +73,7 @@ Only `schema` is required. Omitted settings use these defaults:
 | `members.<id>.gain_percent` | `100` | Integer 0 through 100 |
 | `members.<id>.muted` | `false` | Boolean |
 | `members.<id>.role` | `"stereo"` | `"stereo"`, `"left"`, `"right"`, `"mono"` |
+| `active_rooms` | All provisioned rooms | Array of distinct integer room IDs from this group, including `[]` for all standby |
 | `events` | `[]` | Up to 128 changes in strictly increasing frame order |
 
 With `--room-catalog`, use the selected rooms’ stable numeric IDs as JSON keys,
@@ -88,11 +89,17 @@ source samples before applying gain. These routes do not bypass the downstream
 Play:1 or Play:5 protection path, assign individual physical drivers, or implement
 a Sub crossover. Routing remains fixed for the program.
 
-Each event requires `at_frame` and `ramp_frames`, plus a nonempty `master` or
-`members` update. Event settings accept `gain_percent` and `muted`; one event can
-change both master and multiple room settings atomically. To make several changes
-at one position, combine them in one event. Role changes during playback are
-rejected.
+Each event requires `at_frame` and `ramp_frames`, plus at least one of
+`master`, `members` or `active_rooms`. Combine changes at one frame in the
+same event so they apply together. Role changes during playback are rejected.
+
+For master and room updates, use `gain_percent` to set a target or
+`gain_delta_percent` to adjust the previous target by an integer from −100
+through 100 percentage points. For example, a delta of −10 takes 60% to 50%.
+The mixer clamps each target to 0–100% before combining gains. During a ramp,
+the delta applies to the intended destination and the new ramp starts from the
+current gain. A patch can also change `muted`. Supplying both gain fields in
+the same patch or a delta in the initial settings is an error.
 
 Ramps last 1 through 48,000 frames. The target frame, `at_frame + ramp_frames`, must
 be inside the program. At `at_frame`, the first affected sample uses the previous
@@ -109,9 +116,40 @@ The engine represents gain in Q16 fixed point, with 65,536 representing unity.
 Integer rounding uses nearest values with exact ties away from zero, for both
 sample signs. An identity plan leaves every input sample bit unchanged.
 
+## Move playback between rooms on one timeline
+
+Provision the rooms together and select which receive the program with
+`active_rooms`. This example starts in room 1. Two seconds in, room 1 fades
+out as room 2 fades in over 10 ms. At three seconds, room 1 rejoins at the
+current sample. Room 2 continues uninterrupted.
+
+```json
+{
+  "schema": "ffw.playback-mix.v1",
+  "active_rooms": [1],
+  "events": [
+    {"at_frame": 96000, "ramp_frames": 480, "active_rooms": [2]},
+    {"at_frame": 144000, "ramp_frames": 480, "active_rooms": [1, 2]}
+  ]
+}
+```
+
+Each list replaces the entire active set. Omit the field in an update to
+preserve the current selection. A standby room receives silence after its
+fade, keeps its role, gain and mute, and can still take setting changes.
+Rejoining respects both room and master mute. An empty list puts every room
+in standby while preserving the master settings. The provisioned group still
+requires one to eight rooms. The normalized plan sorts each explicit list by
+numeric ID.
+
+All provisioned rooms start together and continue receiving packets with
+the same presentation times. Standby still consumes bandwidth and requires
+the same delivery, completion and STOP checks. Adding a receiver outside
+this set requires a new group timeline.
+
 ## Change a room while the program is playing
 
-Pass a local pipe to `--mix-control-fd` to change gain and mute during the run.
+Pass a local pipe to `--mix-control-fd` to change gain, mute and active rooms during the run.
 For example, to enter commands in a terminal while playing a local WAV, use
 this shell pipeline. Type one JSON object followed by Enter for each change.
 
@@ -126,6 +164,13 @@ Mute the second room over 10 ms, then restore its volume over 20 ms.
 ```jsonl
 {"seq":1,"ramp_frames":480,"members":{"2":{"muted":true}}}
 {"seq":2,"ramp_frames":960,"members":{"2":{"muted":false,"gain_percent":75}}}
+```
+
+To move the program to room 2 alone and lower its target to 65% in the same
+transition, continue with this command.
+
+```jsonl
+{"seq":3,"ramp_frames":480,"active_rooms":[2],"members":{"2":{"gain_delta_percent":-10}}}
 ```
 
 A controller can supply another inherited descriptor for the commands, including

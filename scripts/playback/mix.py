@@ -136,12 +136,18 @@ def _object(value, allowed, code):
 
 def _settings(value, *, role=False, update=False):
     allowed = {"gain_percent", "muted", "role"} if role else {"gain_percent", "muted"}
+    if update:
+        allowed.add("gain_delta_percent")
     _object(value, allowed, "invalid_settings")
     if update and not value:
         raise MixError("empty_update")
     if "gain_percent" in value and (type(value["gain_percent"]) is not int
                                      or not 0 <= value["gain_percent"] <= 100):
         raise MixError("invalid_gain")
+    if "gain_delta_percent" in value and ("gain_percent" in value
+                                         or type(value["gain_delta_percent"]) is not int
+                                         or not -100 <= value["gain_delta_percent"] <= 100):
+        raise MixError("invalid_gain_delta")
     if "muted" in value and type(value["muted"]) is not bool:
         raise MixError("invalid_mute")
     if "role" in value and (type(value["role"]) is not str or value["role"] not in ROLES):
@@ -158,46 +164,71 @@ def _member_settings(value, members, *, update=False):
     return {key: _settings(value[key], role=not update, update=update) for key in sorted(value)}
 
 
-def _target(master, room):
-    if master["muted"] or room["muted"]:
-        return 0
-    return _rounded(master["gain_percent"] * room["gain_percent"] * UNITY, 10_000)
+def _active_rooms(value, peers):
+    if (not isinstance(value, list) or len(value) > len(peers)
+            or any(type(peer) is not int or peer not in peers for peer in value)
+            or len(set(value)) != len(value)):
+        raise MixError("invalid_active_rooms")
+    return sorted(value)
+
+
+def apply_settings(settings, patch):
+    """Apply a normalized update to the retained target, even in standby."""
+    if "gain_delta_percent" in patch:
+        target = settings["gain_percent"] + patch["gain_delta_percent"]
+        settings["gain_percent"] = max(0, min(100, target))
+    elif "gain_percent" in patch:
+        settings["gain_percent"] = patch["gain_percent"]
+    if "muted" in patch:
+        settings["muted"] = patch["muted"]
 
 
 def normalize_event(event, peers, frames, previous):
     """Validate the complete group update before mutating any gain or ramp."""
-    _object(event, {"at_frame", "ramp_frames", "master", "members"}, "invalid_event")
+    _object(event, {"at_frame", "ramp_frames", "master", "members", "active_rooms"}, "invalid_event")
     at, duration = event.get("at_frame"), event.get("ramp_frames")
     if (type(at) is not int or type(duration) is not int or not previous < at < frames
             or not 1 <= duration <= RATE or at + duration >= frames):
         raise MixError("invalid_event_range")
-    if "master" not in event and "members" not in event:
+    if not event.keys() & {"master", "members", "active_rooms"}:
         raise MixError("empty_update")
     record = {"at_frame": at, "ramp_frames": duration}
     if "master" in event:
         record["master"] = _settings(event["master"], update=True)
     if "members" in event:
         record["members"] = _member_settings(event["members"], peers, update=True)
+    if "active_rooms" in event:
+        record["active_rooms"] = _active_rooms(event["active_rooms"], peers)
     return record
 
 
 class MixEnvelopes:
     """Compile admitted events in timeline order, once each."""
-    def __init__(self, master, settings):
+    def __init__(self, master, settings, active_rooms=None):
         self.master = dict(master)
         self.settings = {peer: dict(room) for peer, room in settings.items()}
+        self.active = set(settings) if active_rooms is None else set(map(str, active_rooms))
         self.ramps = {}
-        for peer, room in settings.items():
-            initial = _target(master, room)
+        for peer in settings:
+            initial = self._target(peer)
             self.ramps[peer] = [_Ramp(0, initial, initial, 0)]
 
+    def _target(self, peer):
+        # Standby overrides output without changing a room's own mute or trim.
+        room = self.settings[peer]
+        if peer not in self.active or self.master["muted"] or room["muted"]:
+            return 0
+        return _rounded(self.master["gain_percent"] * room["gain_percent"] * UNITY, 10_000)
+
     def apply(self, record):
-        self.master.update(record.get("master", {}))
+        if "active_rooms" in record:
+            self.active = set(map(str, record["active_rooms"]))
+        apply_settings(self.master, record.get("master", {}))
         for peer, update in record.get("members", {}).items():
-            self.settings[peer].update(update)
+            apply_settings(self.settings[peer], update)
         at = record["at_frame"]
-        for peer, room in self.settings.items():
-            target = _target(self.master, room)
+        for peer in self.settings:
+            target = self._target(peer)
             last = self.ramps[peer][-1]
             # Keep an ongoing mute or unaffected room's ramp intact.
             if target != last.target:
@@ -211,7 +242,7 @@ class MixEnvelopes:
 def parse_plan(value, *, members, frames):
     """Admit and compile an immutable plan for one exact group and frame horizon."""
     peers = _admission(members, frames)
-    _object(value, {"schema", "master", "members", "events"}, "invalid_schema")
+    _object(value, {"schema", "master", "members", "active_rooms", "events"}, "invalid_schema")
     if value.get("schema") != SCHEMA:
         raise MixError("invalid_schema")
     master = {"gain_percent": 100, "muted": False, **_settings(value.get("master", {}))}
@@ -223,7 +254,9 @@ def parse_plan(value, *, members, frames):
         raise MixError("invalid_events")
     normalized = {"schema": SCHEMA, "master": dict(master),
                   "members": {key: dict(row) for key, row in settings.items()}, "events": []}
-    envelopes = MixEnvelopes(master, settings)
+    if "active_rooms" in value:
+        normalized["active_rooms"] = _active_rooms(value["active_rooms"], peers)
+    envelopes = MixEnvelopes(master, settings, normalized.get("active_rooms"))
     previous = -1
     for event in events:
         record = normalize_event(event, peers, frames, previous)

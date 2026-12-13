@@ -9,7 +9,7 @@ import json
 import os
 import re
 
-from mix import MixError, normalize_event, parse_plan
+from mix import MixError, apply_settings, normalize_event, parse_plan
 from pcm import MAX_FRAMES
 
 
@@ -34,6 +34,7 @@ class SessionMix:
             raise SessionMixError("scheduled_mix_requires_single_run")
         self.members = admitted.members
         self._retained = deepcopy(self.state["members"])
+        self._standby = set(self.members).difference(self.state.get("active_rooms", self.members))
         self.pending = {}
         self.reader = self.writer = None
         self.frames = None
@@ -52,8 +53,12 @@ class SessionMix:
         if (self.reader is not None or self.writer is not None or self.frames is not None
                 or self.pending):
             raise SessionMixError("mix_attempt_still_active")
-        return {"schema": STATE_SCHEMA, "members": list(self.members),
-                "plan": self.metadata(), "retained": deepcopy(self._retained)}
+        saved = {"schema": STATE_SCHEMA, "members": list(self.members),
+                 "plan": self.metadata(), "retained": deepcopy(self._retained)}
+        absent = self._standby.difference(self.members)
+        if absent:
+            saved["absent_standby"] = sorted(absent)
+        return saved
 
     @classmethod
     def restore_state(cls, state):
@@ -64,14 +69,16 @@ class SessionMix:
         falling back to unmuted defaults. Past ramps are not replayed, and no
         pending command or live descriptor is recreated.
         """
-        if (type(state) is not dict or set(state) != {"schema", "members", "plan", "retained"}
+        if (type(state) is not dict
+                or set(state) - {"absent_standby"} != {"schema", "members", "plan", "retained"}
                 or state["schema"] != STATE_SCHEMA):
             raise SessionMixError("invalid_mix_state")
         members, plan, retained = state["members"], state["plan"], state["retained"]
         if (type(members) is not list or not 1 <= len(members) <= 8
                 or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
                 or members != sorted(set(members))
-                or type(plan) is not dict or set(plan) != {"schema", "master", "members", "events"}
+                or type(plan) is not dict
+                or set(plan) - {"active_rooms"} != {"schema", "master", "members", "events"}
                 or type(plan["events"]) is not list or plan["events"]
                 or type(retained) is not dict or not 1 <= len(retained) <= MAX_RETAINED_MEMBERS
                 or any(type(member) is not str or not _MEMBER_ID.fullmatch(member)
@@ -94,6 +101,13 @@ class SessionMix:
                 raise SessionMixError("invalid_mix_state")
         except MixError:
             raise SessionMixError("invalid_mix_state") from None
+        absent = state.get("absent_standby", [])
+        if (type(absent) is not list or len(absent) > len(normalized)
+                or any(type(member) is not int or str(member) not in normalized
+                       or member in members for member in absent)
+                or absent != sorted(set(absent))):
+            raise SessionMixError("invalid_mix_state")
+        restored._standby.update(absent)
         restored._retained = normalized
         return restored
 
@@ -101,15 +115,19 @@ class SessionMix:
         try:
             return normalize_event(
                 {"at_frame": 0, **{key: value for key, value in command.items()
-                                  if key in {"ramp_frames", "master", "members"}}},
+                                  if key in {"ramp_frames", "master", "members", "active_rooms"}}},
                 self.members, MAX_FRAMES, -1)
         except MixError as error:
             raise SessionMixError(error.code) from None
 
     def update(self, record):
-        self.state["master"].update(record.get("master", {}))
+        if "active_rooms" in record:
+            self.state["active_rooms"] = list(record["active_rooms"])
+            self._standby.update(self.members)
+            self._standby.difference_update(record["active_rooms"])
+        apply_settings(self.state["master"], record.get("master", {}))
         for member, settings in record.get("members", {}).items():
-            self.state["members"][member].update(settings)
+            apply_settings(self.state["members"][member], settings)
             self._retained[member] = dict(self.state["members"][member])
 
     def select_members(self, members):
@@ -135,6 +153,8 @@ class SessionMix:
         for member, settings in selected["members"].items():
             retained.setdefault(member, settings)
         selected["master"] = dict(self.state["master"])
+        if self._standby or "active_rooms" in self.state:
+            selected["active_rooms"] = [peer for peer in defaults.members if peer not in self._standby]
         selected["members"] = {member: dict(retained[member]) for member in selected["members"]}
         self.members, self.state, self._retained = defaults.members, selected, retained
 

@@ -67,7 +67,7 @@ COMMAND_FIELDS = {
     "play": set(), "resume": set(), "pause": set(), "halt": set(), "stop": set(),
     "next": set(), "previous": set(), "status": set(), "queue": set(),
     "seek": {"frame"}, "seek_queue": {"frame", "queue_revision"}, "result": {"result_seq"},
-    "mix": {"ramp_frames", "master", "members"},
+    "mix": {"ramp_frames", "master", "members", "active_rooms"},
     "enqueue": {"track", "after"}, "remove": {"entry"},
     "move": {"entry", "before"}, "select": {"entry"},
     "group": {"group_id", "rooms"},
