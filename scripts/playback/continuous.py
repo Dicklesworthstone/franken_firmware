@@ -13,6 +13,7 @@ from cancellation import Cancellation, PlaybackCancelled
 from mix import program_window, read_program_plan
 from pcm import RATE
 from program_output import assemble
+from program_playlist import prepare_playlist
 from session_program import prepare_program
 from session_sources import MAX_TRACKS
 
@@ -48,7 +49,7 @@ def _clock_offset():
     return wall - (before + after) // 2
 
 
-def schedule(binary, directory, tracks, members, signals, *, mix=None):
+def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
@@ -124,26 +125,35 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None):
             raise
     signals.check()
     options = {} if mix is None else {"mix": mix.metadata(), "expected": tuple(hashes)}
-    return assemble(directory, tracks, member_ids, first, checkpoint=signals.check, **options)
+    return assemble(directory, tracks, member_ids, first, checkpoint=signals.check, playlist=playlist, **options)
 
 
-def play_program(binary, source, directory, *, members=2, decoder=None, mix_path=None, signals):
+def play_program(binary, source, directory, *, members=2, decoder=None, mix_path=None,
+                 program_playlist=None, signals):
+    if (source is None) == (program_playlist is None):
+        raise ValueError("select a program or a whole-file playlist")
     if type(members) is not int or not 1 <= members <= 8:
         raise ValueError("expected one to eight prepared receivers")
     signals.check()
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     profiles = dict.fromkeys(range(1, members + 1), "prepared")
-    tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
+    playlist = None
+    if program_playlist is not None:
+        tracks, playlist = prepare_playlist(directory, program_playlist, profiles, decoder, signals.check)
+    else:
+        tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
     mix = None if mix_path is None else read_program_plan(
         mix_path, members=profiles, frames=sum(t.frames for t in tracks))
-    return schedule(Path(binary), directory, tracks, members, signals, mix=mix)
+    return schedule(Path(binary), directory, tracks, members, signals, mix=mix, playlist=playlist)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--program", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--program", type=Path)
+    source.add_argument("--program-playlist", type=Path, help="ffw.program-playlist.v1 whole local files")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
     parser.add_argument("--members", type=int, default=2)
@@ -152,7 +162,8 @@ def main(argv=None):
     try:
         with Cancellation() as signals:
             result = play_program(args.binary, args.program, args.output_dir, members=args.members,
-                                  decoder="ffmpeg" if args.decode else None, mix_path=args.mix, signals=signals)
+                                  decoder="ffmpeg" if args.decode else None, mix_path=args.mix,
+                                  program_playlist=args.program_playlist, signals=signals)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

@@ -135,7 +135,8 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
         raise ValueError("program samples differ from the admitted source")
 
 
-def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None):
+def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
+             playlist=None):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -214,6 +215,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
               "segments": segments, "members": outputs}
     if mix is not None:
         result.update(mix=mix, authentication="per-member")
+    if playlist is not None:
+        result["playlist"] = playlist
     with (staged / "session.json").open("x", encoding="utf-8") as output:
         json.dump(result, output, sort_keys=True)
         output.write("\n")

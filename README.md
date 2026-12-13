@@ -236,6 +236,14 @@ python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
   --program song.flac --decode --members 2 --output-dir build/song-001
 ```
 
+For several whole songs use `--program-playlist songs.json` in place of
+`--program song.flac`. Use the [whole-file playlist format](docs/PLAYBACK_SESSION.md#start-with-a-whole-file-playlist).
+The coordinator pins every input before decoding, keeps the same 32-segment
+admission budget across songs, and packs the output into ten-second windows.
+Song boundaries may fall inside a packet. The summary's `playlist.programs`
+lists each song's starting frame and length. Repacking can use up to another
+64 MiB of disk space for canonical PCM.
+
 Add `--mix mix.json` to schedule [room changes](docs/PLAYBACK_MIX.md) across
 the whole song. Frame zero is the first sample of the song. Gain ramps and
 room fades continue through segment boundaries, even when a new transition
