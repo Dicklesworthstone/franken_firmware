@@ -115,7 +115,30 @@ class MixPlan(MixRenderer):
         return json.loads(self._manifest)
 
 
-def _admission(members, frames):
+def program_window(plan, start, frames):
+    """Keep original Q16 ramp endpoints across a finite receiver boundary.
+
+    A ramp spanning the boundary gets a negative start in this window. This
+    avoids a second rounding step and preserves interrupted ramps exactly.
+    """
+    if (type(plan) is not MixPlan or type(start) is not int or start < 0
+            or type(frames) is not int or not 1 <= frames <= MAX_FRAMES
+            or start + frames > plan.frames):
+        raise MixError("invalid_program_window")
+    rooms = []
+    for room in plan._rooms:
+        first = bisect_right(room.starts, start) - 1
+        last = bisect_right(room.starts, start + frames - 1)
+        ramps = tuple(_Ramp(r.at - start, r.initial, r.target, r.duration)
+                      for r in room.ramps[first:last])
+        rooms.append(_Room(room.role, ramps, tuple(r.at for r in ramps)))
+    manifest = {"schema": "ffw.program-mix-window.v1", "start_frame": start,
+                "frames": frames, "plan": plan.metadata()}
+    return MixPlan(frames, plan.members, tuple(rooms),
+                   json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+
+
+def _admission(members, frames, limit=MAX_FRAMES):
     try:
         peers = tuple(islice(members, 9))
     except TypeError as error:
@@ -124,7 +147,7 @@ def _admission(members, frames):
             or any(type(peer) is not int or not 1 <= peer <= 0xffffff for peer in peers)
             or len(set(peers)) != len(peers)):
         raise MixError("invalid_members")
-    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+    if type(frames) is not int or not 1 <= frames <= limit:
         raise MixError("invalid_frame_horizon")
     return tuple(sorted(peers))
 
@@ -241,7 +264,10 @@ class MixEnvelopes:
 
 def parse_plan(value, *, members, frames):
     """Admit and compile an immutable plan for one exact group and frame horizon."""
-    peers = _admission(members, frames)
+    return _compile(value, _admission(members, frames), frames)
+
+
+def _compile(value, peers, frames):
     _object(value, {"schema", "master", "members", "active_rooms", "events"}, "invalid_schema")
     if value.get("schema") != SCHEMA:
         raise MixError("invalid_schema")
@@ -296,7 +322,15 @@ def decode_json(data):
 
 def read_plan(path, *, members, frames):
     """Snapshot a small ordinary JSON file before any receiver is admitted."""
-    peers = _admission(members, frames)
+    return _read_plan(path, _admission(members, frames), frames)
+
+
+def read_program_plan(path, *, members, frames):
+    """Admit one bounded schedule covering up to 32 ten-second captures."""
+    return _read_plan(path, _admission(members, frames, 32 * 10 * RATE), frames)
+
+
+def _read_plan(path, peers, frames):
     try:
         path = Path(path).absolute()
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
@@ -310,4 +344,4 @@ def read_plan(path, *, members, frames):
                 raise MixError("plan_changed")
     except OSError as error:
         raise MixError("unreadable_plan") from error
-    return parse_plan(decode_json(data), members=peers, frames=frames)
+    return _compile(decode_json(data), peers, frames)

@@ -11,12 +11,15 @@ import os
 import stat
 import struct
 
-from mix import decode_json
+from mix import SCHEMA as MIX_SCHEMA, decode_json
 from pcm import BLOCK_FRAMES, FRAME_BYTES, RATE, validate_horizon
 from session_sources import MAX_CANONICAL_BYTES, MAX_TRACKS
 
 
 _CHUNK = 64 * 1024
+# A normalized whole-program mix and its segment receipt can together
+# exceed the input manifest's 64 KiB limit.
+_MIX_RECEIPT_LIMIT = 128 * 1024
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
@@ -47,38 +50,70 @@ def _matches(row, **expected):
         for key, value in expected.items())
 
 
-def _verify_segment(folder, track, members, anchor):
-    with _artifact(folder, "session.json", _CHUNK) as reader:
-        result = decode_json(reader.read(_CHUNK + 1))
+def _mix_inputs(mix, expected, members, count):
+    if (not _matches(mix, schema=MIX_SCHEMA)
+            or type(mix.get("members")) is not dict
+            or set(mix["members"]) != {str(member) for member in members}
+            or type(expected) is not tuple or len(expected) != count):
+        raise ValueError("incomplete program mix")
+    for row in expected:
+        if (type(row) is not dict or set(row) != set(members)
+                or any(type(member) is not int for member in row)
+                or any(type(value) is not str or len(value) != 64
+                       or any(c not in "0123456789abcdef" for c in value)
+                       for value in row.values())):
+            raise ValueError("invalid program mix hashes")
+    # Retain the in-memory sender's expectations independently of the disk
+    # receipts. Neither a callback nor a rewritten receipt may redefine them.
+    return json.loads(json.dumps(mix)), tuple(dict(row) for row in expected)
+
+
+def _verify_segment(folder, track, members, segment, mix, expected):
+    limit = _CHUNK if mix is None else _MIX_RECEIPT_LIMIT
+    with _artifact(folder, "session.json", limit) as reader:
+        result = decode_json(reader.read(limit + 1))
     count = track.frames
     blocks = (count + BLOCK_FRAMES - 1) // BLOCK_FRAMES
     if (not _matches(result, schema="ffw.host-group.v1", codec="pcm-s16le",
-                     frames=count, anchor_ns=anchor, source_frames=count,
+                     frames=count, anchor_ns=segment["anchor_ns"], source_frames=count,
                      source_start_frame=0, source_pcm_sha256=track.pcm_sha256)
-            or "mix" in result or not isinstance(result.get("members"), dict)
+            or ("mix" in result) != (mix is not None) or not isinstance(result.get("members"), dict)
             or set(result["members"]) != {f"member-{member}" for member in members}
             or not isinstance(result.get("transport"), dict)
             or set(result["transport"]) != {str(member) for member in members}):
         raise ValueError("program segment does not match the admitted timeline")
+    if mix is not None:
+        window = {"schema": "ffw.program-mix-window.v1", "start_frame": segment["start_frame"],
+                  "frames": count, "plan": mix}
+        # Canonical JSON distinguishes false/0 and true/1 throughout the plan.
+        if (result.get("authentication") != "per-member"
+                or json.dumps(result["mix"], sort_keys=True) != json.dumps(window, sort_keys=True)):
+            raise ValueError("program mix window changed")
     for member in members:
         name = f"member-{member}"
         credit = result["transport"][str(member)]
-        if (not _matches(result["members"][name], file=f"{name}.wav", profile="prepared",
-                         frames=count, blocks=blocks, pcm_sha256=track.pcm_sha256)
+        output = result["members"][name]
+        target = track.pcm_sha256 if expected is None else expected[member]
+        if (not _matches(output, file=f"{name}.wav", profile="prepared",
+                         frames=count, blocks=blocks, pcm_sha256=target)
                 or not _matches(credit, sent_packets=blocks, sent_frames=count,
                                 consumed_next=blocks, failure=None)
                 or type(credit.get("accepted_reports")) is not int or credit["accepted_reports"] < 1):
             raise ValueError("incomplete prepared program member")
+        if expected is not None and (
+                not _matches(credit, mixed_frames=count, expected_pcm_sha256=target)
+                or not _matches(output, expected_pcm_sha256=target)):
+            raise ValueError("program mix differs from sealed PCM")
 
 
-def _append(folder, name, track, writer, digest, check):
+def _append(folder, name, track, writer, digest, check, *, expected=None):
     header = _header(track.frames)
     remaining = track.frames * FRAME_BYTES
     samples = hashlib.sha256()
     with _artifact(folder, name, len(header) + remaining) as reader:
         if reader.read(len(header)) != header:
             raise ValueError("unexpected program member WAV format")
-        wav = hashlib.sha256(header)
+        wav = hashlib.sha256(header) if expected is None else None
         while remaining:
             check()
             chunk = reader.read(min(remaining, _CHUNK))
@@ -86,19 +121,27 @@ def _append(folder, name, track, writer, digest, check):
                 raise ValueError("truncated program member WAV")
             remaining -= len(chunk)
             samples.update(chunk)
-            wav.update(chunk)
+            if wav is not None:
+                wav.update(chunk)
             digest.update(chunk)
-            writer.write(chunk)
+            if writer is not None:
+                writer.write(chunk)
+    if expected is not None:
+        if samples.hexdigest() != expected:
+            raise ValueError("program member samples differ from sealed PCM")
+        return
     admitted_wav = getattr(track, "source_sha256", None) or getattr(track, "wav_sha256", None)
     if samples.hexdigest() != track.pcm_sha256 or wav.hexdigest() != admitted_wav:
         raise ValueError("program samples differ from the admitted source")
 
 
-def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None):
+def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
     The segment anchors derive from cumulative frames to avoid rounding drift.
+    For a mix, pass its normalized plan and one member-to-digest mapping per
+    segment from the actual sender, never from the exported capture files.
     """
     if (type(tracks) is not tuple or not 1 <= len(tracks) <= MAX_TRACKS
             or type(members) is not tuple or not 1 <= len(members) <= 8
@@ -107,6 +150,9 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None):
             or type(first_anchor_ns) is not int or first_anchor_ns <= 0
             or checkpoint is not None and not callable(checkpoint)):
         raise ValueError("invalid program output selection")
+    if mix is not None or expected is not None:
+        mix, expected = _mix_inputs(mix, expected, members, len(tracks))
+    source = hashlib.sha256() if mix is not None else None
     check = checkpoint if checkpoint is not None else lambda: None
     check()
     total, segments = 0, []
@@ -133,7 +179,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None):
             name = f"member-{member}"
             writer = owned.enter_context((staged / f"{name}.wav").open("xb"))
             writer.write(header)
-            writers[name] = writer, hashlib.sha256()
+            writers[member] = writer, hashlib.sha256()
 
         for segment, track in zip(segments, tracks):
             check()
@@ -142,10 +188,17 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None):
                 opened.callback(os.close, root)
                 folder = os.open("audio", _READ | os.O_DIRECTORY, dir_fd=root)
                 opened.callback(os.close, folder)
-                _verify_segment(folder, track, members, segment["anchor_ns"])
-                for name, (writer, digest) in writers.items():
-                    _append(folder, f"{name}.wav", track, writer, digest, check)
-        for name, (writer, digest) in writers.items():
+                targets = None if expected is None else expected[segment["index"]]
+                _verify_segment(folder, track, members, segment, mix, targets)
+                if source is not None:
+                    # No room need carry unity stereo. Hash the original pinned
+                    # canonical WAVs and verify each against its admission.
+                    _append(None, track.path, track, None, source, check)
+                for member, (writer, digest) in writers.items():
+                    _append(folder, f"member-{member}.wav", track, writer, digest, check,
+                            expected=None if targets is None else targets[member])
+        for member, (writer, digest) in writers.items():
+            name = f"member-{member}"
             check()
             writer.flush()
             os.fsync(writer.fileno())
@@ -153,11 +206,14 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None):
                              "frames": total, "pcm_sha256": digest.hexdigest()}
 
     hashes = {row["pcm_sha256"] for row in outputs.values()}
-    if len(hashes) != 1:
+    if mix is None and len(hashes) != 1:
         raise ValueError("program members disagree")
     result = {"schema": "ffw.host-program.v1", "codec": "pcm-s16le", "frames": total,
-              "anchor_ns": first_anchor_ns, "source_pcm_sha256": hashes.pop(),
+              "anchor_ns": first_anchor_ns,
+              "source_pcm_sha256": hashes.pop() if source is None else source.hexdigest(),
               "segments": segments, "members": outputs}
+    if mix is not None:
+        result.update(mix=mix, authentication="per-member")
     with (staged / "session.json").open("x", encoding="utf-8") as output:
         json.dump(result, output, sort_keys=True)
         output.write("\n")

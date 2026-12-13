@@ -12,6 +12,7 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/playback"))
+from mix import parse_plan
 from program_output import assemble
 from session import Track
 
@@ -74,6 +75,109 @@ class ProgramOutputTests(unittest.TestCase):
                 self.assertEqual(reader.readframes(result["frames"] + 1), self.samples)
         with self.assertRaises(FileExistsError):
             self.assemble()
+
+    def mixed(self):
+        # Neither member gets unmodified stereo. Keep an independent copy
+        # of the digests for the sealed samples, separate from the receipts.
+        plan = parse_plan({"schema": "ffw.playback-mix.v1",
+                           "members": {"7": {"role": "left"}, "13": {"muted": True}}},
+                          members=MEMBERS, frames=len(self.samples) // 4).metadata()
+        left = b"".join(self.samples[i:i + 2] * 2 for i in range(0, len(self.samples), 4))
+        outputs = {7: left, 13: bytes(len(self.samples))}
+        expected, start = [], 0
+        for index, track in enumerate(self.tracks):
+            folder = self.run / f"segment-{index:04}/audio"
+            path = folder / "session.json"
+            row = json.loads(path.read_text())
+            row.update(authentication="per-member", mix={
+                "schema": "ffw.program-mix-window.v1", "start_frame": start,
+                "frames": track.frames, "plan": plan})
+            expected.append({})
+            for member, samples in outputs.items():
+                pcm = samples[start * 4:(start + track.frames) * 4]
+                digest = hashlib.sha256(pcm).hexdigest()
+                name = f"member-{member}"
+                expected[-1][member] = digest
+                (folder / f"{name}.wav").write_bytes(track.path.read_bytes()[:44] + pcm)
+                row["members"][name].update(pcm_sha256=digest, expected_pcm_sha256=digest)
+                row["transport"][str(member)].update(mixed_frames=track.frames,
+                                                      expected_pcm_sha256=digest)
+            path.write_text(json.dumps(row))
+            start += track.frames
+        return plan, tuple(expected), outputs
+
+    def test_mixed_program_preserves_source_and_distinct_room_samples(self):
+        plan, expected, outputs = self.mixed()
+        result = self.assemble(mix=plan, expected=expected)
+        self.assertEqual(result["mix"], plan)
+        self.assertEqual(result["source_pcm_sha256"], hashlib.sha256(self.samples).hexdigest())
+        for member, samples in outputs.items():
+            record = result["members"][f"member-{member}"]
+            self.assertEqual(record["pcm_sha256"], hashlib.sha256(samples).hexdigest())
+            with wave.open(str(self.run / "audio" / record["file"]), "rb") as reader:
+                self.assertEqual(reader.readframes(result["frames"] + 1), samples)
+
+    def test_requires_every_member_digest_for_each_mix_window(self):
+        plan, expected, _ = self.mixed()
+        for mix, targets in ((None, expected), (plan, None), (plan, expected[:-1]),
+                             (plan, ({7: "a" * 64}, *expected[1:]))):
+            with self.assertRaises(ValueError):
+                self.assemble(mix=mix, expected=targets)
+        self.assertFalse((self.run / "preparing").exists())
+
+    def test_mixed_output_rechecks_pinned_source(self):
+        plan, expected, _ = self.mixed()
+        path = self.tracks[-1].path
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "admitted source"):
+            self.assemble(mix=plan, expected=expected)
+        self.assertFalse((self.run / "audio").exists())
+
+    def test_matching_rewritten_receipt_and_audio_cannot_override_sender(self):
+        plan, expected, _ = self.mixed()
+        folder = self.run / "segment-0003/audio"
+        (folder / "member-7.wav").write_bytes((folder / "member-13.wav").read_bytes())
+        path = folder / "session.json"
+        row = json.loads(path.read_text())
+        target = expected[3][13]
+        row["members"]["member-7"].update(pcm_sha256=target, expected_pcm_sha256=target)
+        row["transport"]["7"].update(expected_pcm_sha256=target)
+        path.write_text(json.dumps(row))
+        with self.assertRaises(ValueError):
+            self.assemble(mix=plan, expected=expected)
+        self.assertFalse((self.run / "audio").exists())
+
+    def test_mixed_capture_must_match_sealed_pcm(self):
+        plan, expected, _ = self.mixed()
+        folder = self.run / "segment-0003/audio"
+        (folder / "member-7.wav").write_bytes((folder / "member-13.wav").read_bytes())
+        with self.assertRaisesRegex(ValueError, "sealed PCM"):
+            self.assemble(mix=plan, expected=expected)
+        self.assertFalse((self.run / "audio").exists())
+
+    def test_mix_receipts_bind_exact_plan_timeline_and_transport(self):
+        plan, expected, _ = self.mixed()
+        source = self.run / "segment-0000/audio"
+        for index, mutate in enumerate((
+                lambda row: row["mix"].update(start_frame=1),
+                lambda row: row["mix"]["plan"]["members"]["13"].update(muted=1),
+                lambda row: row["transport"]["7"].update(mixed_frames=1),
+                lambda row: row["transport"]["7"].update(expected_pcm_sha256="a" * 64),
+                lambda row: row["members"]["member-7"].pop("expected_pcm_sha256"))):
+            with self.subTest(case=index):
+                run = self.run / f"refusal-{index}"
+                folder = run / "segment-0000/audio"
+                folder.mkdir(parents=True)
+                row = json.loads((source / "session.json").read_text())
+                mutate(row)
+                (folder / "session.json").write_text(json.dumps(row))
+                for member in MEMBERS:
+                    name = f"member-{member}.wav"
+                    (folder / name).write_bytes((source / name).read_bytes())
+                with self.assertRaises(ValueError):
+                    assemble(run, self.tracks[:1], MEMBERS, ANCHOR, mix=plan, expected=expected[:1])
+                self.assertFalse((run / "audio").exists())
 
     def test_late_receiver_pcm_corruption_does_not_publish_any_room(self):
         path = self.run / "segment-0003/audio/member-13.wav"

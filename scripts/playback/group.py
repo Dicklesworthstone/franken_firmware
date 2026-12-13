@@ -28,7 +28,7 @@ import playlist
 from cancellation import Cancellation, PlaybackCancelled, resume_position, stop_group
 from decoder import DecodedSource, DecoderError
 from live_mix import LiveMix, control_pipe
-from mix import read_plan
+from mix import MixPlan, read_plan
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from rooms import read_group
 from rtp_source import read_l16, stage_rate_conversion
@@ -694,7 +694,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          pcm_copies=1, decode_frames=None, decode_start_frame=None, decoder_binary=None,
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
          expected_source_sha256=None, expected_catalog_sha256=None, room_ids=None,
-         rtp_path=None, rtp_rate=None, rtp_payload_type=None,
+         rtp_path=None, rtp_rate=None, rtp_payload_type=None, program_mix=None,
          on_mix_applied=None, on_mix_rejected=None) -> dict:
     group = None
     if expected_catalog_sha256 is not None and room_catalog is None:
@@ -832,6 +832,12 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         details["group"] = group.metadata()
     ids = tuple(by_member)
     plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
+    if program_mix is not None:
+        if (session.target_anchor_ns is None or plan is not None or mix_control_fd is not None
+                or type(program_mix) is not MixPlan or program_mix.members != tuple(sorted(ids))
+                or program_mix.frames != frames):
+            raise ValueError("program mix does not match the prepared receiver window")
+        plan = program_mix
     if mix_control_fd is not None:
         plan = LiveMix(mix_control_fd, plan, ids, frames,
                        on_applied=on_mix_applied, on_rejected=on_mix_rejected)

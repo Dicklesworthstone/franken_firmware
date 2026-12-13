@@ -236,6 +236,12 @@ python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
   --program song.flac --decode --members 2 --output-dir build/song-001
 ```
 
+Add `--mix mix.json` to schedule [room changes](docs/PLAYBACK_MIX.md) across
+the whole song. Frame zero is the first sample of the song. Gain ramps and
+room fades continue through segment boundaries, even when a new transition
+interrupts an earlier one. The final summary records the original PCM hash
+and each room's individual output hash.
+
 The host prepares up to 32 ten-second segments. It starts each successor's
 receivers in advance and computes their presentation time from the original
 anchor and total preceding frames. At most two receiver groups run at once.
