@@ -26,6 +26,36 @@ class ContinuousTests(unittest.TestCase):
     setUp = fixtures.WaveGroupTests.setUp
     make_program = fixtures.WaveGroupTests.make_program
 
+    def test_successor_launch_spacing_uses_only_unused_lead_and_respects_abort(self):
+        now = 0
+        waits = []
+        abort = threading.Event()
+        control = continuous._SegmentControl(Cancellation(), abort)
+        launch = control.launch_pacer(2_000_000_000)
+
+        def advance(seconds):
+            nonlocal now
+            duration = round(seconds * 1_000_000_000)
+            waits.append(duration)
+            now += duration
+
+        with mock.patch.object(continuous, "time") as clock, mock.patch.object(abort, "wait", advance):
+            clock.time_ns.side_effect = clock.monotonic_ns.side_effect = lambda: now
+            launch()
+            now += 30_000_000
+            launch()  # Only the remaining 70 ms are needed.
+            now += 130_000_000
+            launch()  # Slow spawn already exceeded the desired spacing.
+            now = 970_000_000
+            launch()
+            launch()  # Only 30 ms remain before the READY budget.
+            launch()
+            self.assertEqual(waits, [70_000_000, 30_000_000])
+            self.assertEqual(now, 1_000_000_000)
+            abort.set()
+            with self.assertRaisesRegex(ValueError, "another program segment failed"):
+                launch()
+
     def test_clock_discards_descheduled_sample_without_reusing_its_wall_time(self):
         with mock.patch.object(continuous, "time") as clock:
             clock.monotonic_ns.side_effect = [0, 5_000_000, 5_000_100, 5_000_200]

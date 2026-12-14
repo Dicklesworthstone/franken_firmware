@@ -24,6 +24,8 @@ from session_sources import MAX_TRACKS
 
 LEAD_NS = 2_000_000_000
 CLOCK_TOLERANCE_NS = 2_000_000
+LAUNCH_SPACING_NS = 100_000_000
+READY_BUDGET_NS = 1_000_000_000
 
 
 class ProgramClockError(ValueError):
@@ -61,6 +63,25 @@ class _SegmentControl:
         # per batch this budgets 117 one-ms pauses per full room window.
         self.check()
         time.sleep(0.001)
+
+    def launch_pacer(self, anchor):
+        """Spread successor startup over at most 700 ms of the two-second lead."""
+        previous = None
+
+        def before_launch():
+            nonlocal previous
+            if previous is not None:
+                # Starting eight processes together can starve the active
+                # sender. Charge actual spawn time against the spacing and
+                # reserve the last second for READY and START acknowledgments.
+                delay = min(previous + LAUNCH_SPACING_NS - time.monotonic_ns(),
+                            anchor - time.time_ns() - READY_BUDGET_NS)
+                if delay > 0:
+                    self.abort.wait(delay / 1_000_000_000)
+            self.check()
+            previous = time.monotonic_ns()
+
+        return before_launch
 
 
 def _clock_offset():
@@ -110,6 +131,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         try:
             control.check()
             options = {}
+            if index > 0 and members >= 4:
+                options["program_before_launch"] = control.launch_pacer(anchor)
             if index + 1 < len(tracks):
                 options["program_export_checkpoint"] = control.export_checkpoint
             if progress is not None:

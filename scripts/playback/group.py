@@ -254,11 +254,14 @@ def validate_session(frames, anchor, profiles):
         raise ValueError("group timeline is outside the receiver limits")
 
 
-def provision_receivers(children, binary, profiles, run, key, options, *, session=None):
+def provision_receivers(children, binary, profiles, run, key, options, *, session=None,
+                        before_launch=None):
     peers, receivers, endpoints = {}, {} if session is None else session.receivers, set()
     for member, profile in profiles.items():
         if session is not None:
             session.check()
+        if before_launch is not None:
+            before_launch()
         mode = (["--source-loopback-receive"] if profile == "prepared" else
                 ["--source-loopback-render", "--board", profile])
         receiver = children.spawn(f"member-{member}", [
@@ -721,11 +724,12 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
          expected_source_sha256=None, expected_catalog_sha256=None, room_ids=None,
          rtp_path=None, rtp_rate=None, rtp_payload_type=None, program_mix=None,
-         on_mix_applied=None, on_mix_rejected=None, program_export_checkpoint=None) -> dict:
+         on_mix_applied=None, on_mix_rejected=None, program_export_checkpoint=None,
+         program_before_launch=None) -> dict:
     group = None
-    if program_export_checkpoint is not None and (
-            session.target_anchor_ns is None or not callable(program_export_checkpoint)):
-        raise ValueError("capture checkpoint requires a program window")
+    for callback in (program_export_checkpoint, program_before_launch):
+        if callback is not None and (session.target_anchor_ns is None or not callable(callback)):
+            raise ValueError("program checkpoint requires a program window")
     if expected_catalog_sha256 is not None and room_catalog is None:
         raise ValueError("an admitted catalog digest requires a room catalog")
     if room_catalog is not None or group_id is not None or room_ids is not None:
@@ -880,7 +884,7 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     options = ["--timeout-ms", str(CHILD_TIMEOUT_MS), "--stream-id", str(stream), "--epoch", "1"]
     with session.children(directory) as children:
         peers, receivers = provision_receivers(children, binary, by_member, directory, key, options,
-                                              session=session)
+                                              session=session, before_launch=program_before_launch)
         if decoded or convert_rtp:
             expected = rtp_clock["conversion_input_sha256"] if convert_rtp else details["source_sha256"]
             with DecodedSource(owned, frames=frames, start_frame=0 if convert_rtp else decode_start_frame,
