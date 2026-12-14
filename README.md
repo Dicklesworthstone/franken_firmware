@@ -309,6 +309,14 @@ preparation budget before it starts any room. A partial packet at a song
 boundary continues straight into the next song. The final `playlist.programs`
 array gives each song's start frame and length.
 
+To start 30 seconds into song 4 and play through song 7, add
+`--start-song 4 --song-offset-frames 1440000 --end-song 7`. Song numbers
+start at one and the last song is included. Only selected songs need to be
+present. The offset counts canonical 48 kHz frames in the first selected
+song and must leave at least one sample. Frame zero for the mix and output
+is the first selected sample. The summary retains the original song numbers,
+offset and manifest digest.
+
 The host keeps at most two receiver groups active. It retains the source
 snapshots, up to 1.38 GB of canonical WAVs and about 5.7 GB per room for a
 two-hour run including JSONL captures, window WAVs and the final WAV.

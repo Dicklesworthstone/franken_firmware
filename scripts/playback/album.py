@@ -52,7 +52,7 @@ def admit_capture(directory, windows, mapping, members):
         raise playlist.PlaylistError("album_capture_space")
 
 
-def _pin(manifest, directory, owned, budget, decode):
+def _pin(manifest, directory, owned, budget, decode, skip):
     """Preflight every original before copying data or starting a decoder."""
     readers, ranges = [], []
     total = frames = 0
@@ -75,6 +75,11 @@ def _pin(manifest, directory, owned, budget, decode):
                 _demuxer(reader.read(128))
             else:
                 offset, count = _wave_data(reader, info.st_size)
+                if index == 0:
+                    if skip >= count:
+                        raise playlist.PlaylistError("album_offset_outside_song", track=index)
+                    offset += skip * FRAME_BYTES
+                    count -= skip
                 frames += count
                 if not count or frames > MAX_ALBUM_FRAMES:
                     raise playlist.PlaylistError("album_frame_limit", track=index)
@@ -98,7 +103,8 @@ def _raw_chunks(reader, offset, frames, budget):
         remaining -= size
 
 
-def prepare_album(directory, path, profiles, decoder, checkpoint):
+def prepare_album(directory, path, profiles, decoder, checkpoint, *,
+                  start_song=None, end_song=None, song_offset_frames=None):
     """Return pinned receiver windows and a path-free song map after clean EOF.
 
     Original snapshots cost at most 2 GiB. Canonical audio costs four bytes
@@ -121,6 +127,17 @@ def prepare_album(directory, path, profiles, decoder, checkpoint):
     manifest = read_manifest(path, checkpoint=check, allow_programs=True, max_programs=MAX_SONGS)
     if not isinstance(manifest, ProgramPlaylistSpec):
         raise playlist.PlaylistError("invalid_album_schema")
+    selection = {}
+    if any(value is not None for value in (start_song, end_song, song_offset_frames)):
+        first = 1 if start_song is None else start_song
+        last = len(manifest.tracks) if end_song is None else end_song
+        offset = 0 if song_offset_frames is None else song_offset_frames
+        if (type(first) is not int or type(last) is not int or type(offset) is not int
+                or not 1 <= first <= last <= len(manifest.tracks) or not 0 <= offset < MAX_ALBUM_FRAMES):
+            raise playlist.PlaylistError("invalid_album_selection")
+        selection = {"first_song": first, "first_song_offset_frames": offset, "last_song": last}
+        manifest = ProgramPlaylistSpec(manifest.tracks[first - 1:last], manifest.manifest_sha256)
+    skip = selection.get("first_song_offset_frames", 0)
     validate_horizon(SEGMENT_FRAMES, 1 << 61)
     windows, programs = [], []
     pending = bytearray()
@@ -137,14 +154,16 @@ def prepare_album(directory, path, profiles, decoder, checkpoint):
                                      hashlib.sha256(pending).hexdigest()))
         pending.clear()
 
-    def pack(chunks):
+    def pack(chunks, discard=0):
         nonlocal cursor
         for chunk in chunks:
             check()
-            cursor += len(chunk) // FRAME_BYTES
+            dropped = min(discard, len(chunk) // FRAME_BYTES)
+            discard -= dropped
+            cursor += len(chunk) // FRAME_BYTES - dropped
             if len(chunk) % FRAME_BYTES or cursor > MAX_ALBUM_FRAMES:
                 raise playlist.PlaylistError("album_frame_limit")
-            view = memoryview(chunk)
+            view = memoryview(chunk)[dropped * FRAME_BYTES:]
             while view:
                 count = min(size - len(pending), len(view))
                 pending.extend(view[:count])
@@ -153,7 +172,7 @@ def prepare_album(directory, path, profiles, decoder, checkpoint):
                     flush()
 
     with ExitStack() as owned:
-        snapshots, ranges = _pin(manifest, directory, owned, budget, decoder is not None)
+        snapshots, ranges = _pin(manifest, directory, owned, budget, decoder is not None, skip)
         for index, snapshot in enumerate(snapshots):
             check()
             start = cursor
@@ -165,10 +184,14 @@ def prepare_album(directory, path, profiles, decoder, checkpoint):
                 with DecodedSource(snapshot[0], frames=None, program_limit=MAX_ALBUM_FRAMES - cursor,
                                    expected_sha256=snapshot[3], executable=decoder,
                                    checkpoint=check, album_song=True) as source:
-                    pack(_decoded_segments(source, budget))
+                    # Skip converted samples, not encoded packets or input-rate
+                    # frames. This also verifies the decoder through clean EOF.
+                    pack(_decoded_segments(source, budget), skip if index == 0 else 0)
+            if cursor == start:
+                raise playlist.PlaylistError("album_offset_outside_song", track=index)
             playlist._verify_snapshot(snapshot, budget, index)
             programs.append({"start_frame": start, "frames": cursor - start})
         if pending:
             flush()
     check()
-    return tuple(windows), {"manifest_sha256": manifest.manifest_sha256, "programs": programs}
+    return tuple(windows), {"manifest_sha256": manifest.manifest_sha256, "programs": programs, **selection}

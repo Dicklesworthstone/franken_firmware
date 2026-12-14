@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -73,6 +74,55 @@ class AlbumPlaybackTests(unittest.TestCase):
             continuous.play_program(self.receiver, None, self.out, album_path=self.manifest,
                                     signals=Cancellation())
         send.assert_not_called()
+
+    def test_range_cli_skips_unselected_files_and_starts_on_exact_sample(self):
+        first = fixtures.WaveGroupTests.make_program(self, 517)
+        second = self.directory / "second.wav"
+        with wave.open(str(second), "wb") as writer:
+            writer.setparams((2, 2, 48000, 0, "NONE", ""))
+            writer.writeframes(self.sample * 257)
+        songs = ["absent.wav", self.source.name, second.name, "also-absent.wav"]
+        self.manifest.write_text(json.dumps({"schema": "ffw.program-playlist.v1",
+                                             "tracks": [{"path": name} for name in songs]}))
+        proc = subprocess.run([sys.executable, str(ROOT / "scripts/playback/continuous.py"),
+                               "--binary", str(self.receiver), "--album", str(self.manifest),
+                               "--start-song", "2", "--end-song", "3", "--song-offset-frames", "516",
+                               "--output-dir", str(self.out)], capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["playlist"], {
+            "manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+            "first_song": 2, "last_song": 3, "first_song_offset_frames": 516,
+            "programs": [{"start_frame": 0, "frames": 1}, {"start_frame": 1, "frames": 257}]})
+        for room in (1, 2):
+            with wave.open(str(self.out / f"audio/member-{room}.wav"), "rb") as reader:
+                self.assertEqual(reader.readframes(259), first[-4:] + self.sample * 257)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_seek_across_decoder_windows_preserves_the_final_partial_packet(self):
+        frames = 480_000 + 413
+        pcm = fixtures.WaveGroupTests.make_program(self, frames)
+        self.out.mkdir(mode=0o700)
+        tracks, mapping = album.prepare_album(self.out, self.manifest, {1: "prepared"}, "ffmpeg",
+                                              None, start_song=128, song_offset_frames=480_007)
+        self.assertEqual(mapping["programs"], [{"start_frame": 0, "frames": 406}])
+        with wave.open(str(tracks[0].path), "rb") as reader:
+            self.assertEqual(reader.readframes(407), pcm[480_007 * 4:])
+
+    def test_bad_song_ranges_and_seek_past_first_song_never_advance_or_start(self):
+        self.songs(2, 257)
+        selections = [{"start_song": 0}, {"end_song": 3}, {"start_song": 2, "end_song": 1},
+                      {"song_offset_frames": True}, {"song_offset_frames": -1},
+                      {"song_offset_frames": 257}, {"start_song": 2, "song_offset_frames": 258}]
+        with patch.object(continuous.group, "play") as send:
+            for i, options in enumerate(selections):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    continuous.play_program(self.receiver, None, self.directory / f"invalid-{i}",
+                                            album_path=self.manifest, signals=Cancellation(), **options)
+            with self.assertRaises(ValueError):
+                continuous.play_program(self.receiver, self.source, self.out,
+                                        start_song=1, signals=Cancellation())
+            send.assert_not_called()
 
     def test_album_mix_schedules_the_last_frame_with_a_bounded_horizon(self):
         end = album.MAX_ALBUM_FRAMES
