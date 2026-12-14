@@ -121,7 +121,10 @@ class AlbumSession:
                   "failure_count": self.failure_count, "last_failure": self.last_failure,
                   "source_import": None, "capabilities": sorted(_FIELDS)}
         if self.room_group is not None:
-            result["group"] = self.room_group.selection.metadata()
+            selected = self.room_group.selection
+            result["group"] = {"id": selected.id, "label": selected.label,
+                               "members": [{"id": room.id, "profile": room.profile}
+                                           for room in selected.rooms]}
         return deepcopy(result)
 
     def _emit(self, event, **fields):
