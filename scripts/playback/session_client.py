@@ -36,6 +36,10 @@ MAX_RECORD_BYTES = 4096
 MAX_HISTORY_EVENTS = 128
 MAX_PENDING_COMMANDS = 32
 MAX_JSON_DEPTH = 16
+# Album pages opt into the larger continuous-playback inventory explicitly.
+# These wire limits do not change finite-session admission or source imports.
+MAX_ALBUM_PROGRAMS = 128
+MAX_ALBUM_FRAMES = 2 * 60 * 60 * 48_000
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 60.0
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -531,10 +535,21 @@ class SessionClient:
         with self._operation() as deadline:
             self._connect(deadline)
             revision = current = None
+            mode, program_limit, frame_limit = None, 32, 32_000_000
             programs, entries = [], set()
             expected_start = 0
-            for offset in range(0, 32, 4):
+            for offset in range(0, MAX_ALBUM_PROGRAMS, 4):
+                if offset >= program_limit:
+                    raise ProtocolError("invalid_response", session=self.session)
                 page = self._roundtrip("programs", deadline, offset=offset, queue_revision=revision)
+                observed_mode = page.get("mode")
+                if (("mode" in page and observed_mode != "album")
+                        or offset and observed_mode != mode):
+                    raise ProtocolError("invalid_response", session=self.session)
+                if not offset:
+                    mode = observed_mode
+                    if mode == "album":
+                        program_limit, frame_limit = MAX_ALBUM_PROGRAMS, MAX_ALBUM_FRAMES
                 rows = page.get("programs")
                 observed_revision, observed_current = page.get("queue_revision"), page.get("current_program")
                 if (type(page.get("offset")) is not int or page["offset"] != offset
@@ -543,7 +558,8 @@ class SessionClient:
                         or type(rows) is not list or len(rows) > 4):
                     raise ProtocolError("invalid_response", session=self.session)
                 if not rows:
-                    if (offset != 0 or "current_program" not in page or observed_current is not None
+                    if (mode == "album" or offset != 0
+                            or "current_program" not in page or observed_current is not None
                             or "next_offset" not in page or page["next_offset"] is not None):
                         raise ProtocolError("invalid_response", session=self.session)
                     return {"queue_revision": observed_revision, "current_program": None, "programs": []}
@@ -556,28 +572,35 @@ class SessionClient:
                             "program", "source_program", "entries", "tracks", "frames",
                             "queue_start_frame", "queue_end_frame"}
                             or not _integer(row["program"]) or type(row["source_program"]) is not int
-                            or not 1 <= row["source_program"] <= 32
-                            or type(row["entries"]) is not list or not 1 <= len(row["entries"]) <= 32
+                            or not 1 <= row["source_program"] <= program_limit
+                            or type(row["entries"]) is not list or not 1 <= len(row["entries"]) <= program_limit
                             or any(not _integer(entry) or entry in entries for entry in row["entries"])
                             or len(set(row["entries"])) != len(row["entries"])
                             or row["entries"][0] != row["program"]
                             or type(row["tracks"]) is not list or len(row["tracks"]) != len(row["entries"])
-                            or any(type(track) is not int or not 0 <= track < 32 for track in row["tracks"])
-                            or type(row["frames"]) is not int or not 1 <= row["frames"] <= 32_000_000
+                            or any(type(track) is not int or not 0 <= track < program_limit for track in row["tracks"])
+                            or type(row["frames"]) is not int or not 1 <= row["frames"] <= frame_limit
                             or type(row["queue_start_frame"]) is not int
                             or row["queue_start_frame"] != expected_start
                             or type(row["queue_end_frame"]) is not int
                             or row["queue_end_frame"] != expected_start + row["frames"]):
                         raise ProtocolError("invalid_response", session=self.session)
+                    if mode == "album" and (
+                            row["program"] != len(programs) + 1
+                            or row["source_program"] != row["program"]
+                            or row["entries"] != [row["program"]]
+                            or row["tracks"] != [row["program"] - 1]):
+                        raise ProtocolError("invalid_response", session=self.session)
                     entries.update(row["entries"])
                     expected_start = row["queue_end_frame"]
-                    if len(entries) > 32 or expected_start > 32_000_000:
+                    if len(entries) > program_limit or expected_start > frame_limit:
                         raise ProtocolError("invalid_response", session=self.session)
                     programs.append(row)
                 if "next_offset" in page and page["next_offset"] is None:
                     if current not in {row["program"] for row in programs}:
                         raise ProtocolError("invalid_response", session=self.session)
-                    return {"queue_revision": revision, "current_program": current, "programs": programs}
+                    return {**({"mode": mode} if mode is not None else {}),
+                            "queue_revision": revision, "current_program": current, "programs": programs}
                 if (len(rows) != 4 or type(page.get("next_offset")) is not int
                         or page["next_offset"] != offset + 4):
                     raise ProtocolError("invalid_response", session=self.session)

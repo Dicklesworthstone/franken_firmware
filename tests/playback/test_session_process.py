@@ -41,7 +41,9 @@ def receiver(argv):
     directory = output.parent
     member = int(options["--peer-id"])
     (directory / f"member-{member}.pid").write_text(str(os.getpid()))
-    first_attempt = directory.name == "attempt-0001"
+    attempt_directory = next((path for path in (directory, *directory.parents)
+                              if path.name.startswith("attempt-")), directory)
+    first_attempt = attempt_directory.name == "attempt-0001"
     fault = os.environ.get("FFW_SESSION_PROCESS_FAULT", "")
     hold = first_attempt and fault != "no-hold"
     hold_blocks = 2 if fault == "divergent" and member == 701 else 1
@@ -64,9 +66,9 @@ def receiver(argv):
     key = bytes.fromhex(encoded)
     stream, epoch = int(options["--stream-id"]), int(options["--epoch"])
     if not first_attempt:
-        previous = directory.parent / "attempt-0001"
+        previous = attempt_directory.parent / "attempt-0001"
         # A fresh receiver must not coexist with its cancelled predecessor.
-        for pid_file in previous.glob("*.pid"):
+        for pid_file in previous.rglob("*.pid"):
             try:
                 os.kill(int(pid_file.read_text()), 0)
             except ProcessLookupError:

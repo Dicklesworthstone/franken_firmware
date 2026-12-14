@@ -280,8 +280,9 @@ After all segments finish, the coordinator checks the timestamps, transport
 receipts and every room's WAV against the admitted input. It publishes one
 full-length WAV per room and `audio/session.json` together. Allow space for
 the input snapshots, per-room JSONL and WAV segments and final WAVs. This
-mode targets prepared localhost receivers only. The interactive session still
-uses independent starts for queue editing and recovery. Acoustic continuity
+mode targets prepared localhost receivers only. Interactive `--album` sessions
+use this continuous coordinator; finite excerpt queues retain independent starts.
+Acoustic continuity
 and retained-driver transitions require separate evidence.
 
 ### Play a full album
@@ -366,6 +367,38 @@ two-hour run including JSONL captures, window WAVs and the final WAV.
 It checks available space for recordings before starting. Allow extra space
 for metadata and other writes. The same mix, live controls, saved groups and
 packet redundancy options apply throughout an album.
+
+### Control a continuous album interactively
+
+Use the same whole-file manifest with the existing session controller or local
+service. The owner prepares the album once and starts paused.
+
+```bash
+python3 scripts/playback/session_server.py --binary target/debug/franken-speaker \
+  --album album.json --decode --room-catalog rooms.json --group downstairs \
+  --output-dir build/album-session-001
+
+python3 scripts/playback/session_client.py --socket build/album-session-001/control.sock programs
+python3 scripts/playback/session_client.py --socket build/album-session-001/control.sock \
+  command '{"command":"play"}'
+python3 scripts/playback/session_client.py --socket build/album-session-001/control.sock \
+  command '{"command":"pause"}'
+```
+
+The [album controls](docs/PLAYBACK_SESSION.md#control-a-continuous-album) support
+play, pause, resume, song and album seeks, previous/next songs, halt and live room
+gain/mute/routing through the same client. Song listing covers all 128 entries.
+Playback continues across song and ten-second receiver boundaries. Pause, seek
+and restart deliberately retire the old receivers and begin a fresh timeline.
+An exact resume position requires a common, contiguous source prefix confirmed
+by every old receiver; otherwise choose a position explicitly before resuming.
+Applied room settings persist across those transitions. Full PCM windows are
+reused and only partial edges are copied when seeking.
+
+Album mode has a fixed admitted song list and prepared receiver selection.
+Mutable queue editing, imports, repeat and stopped-owner checkpoints remain
+features of the finite session mode. Continuous albums still use software
+captures and do not establish physical speaker output or acoustic continuity.
 
 ### Play a saved group by ID
 
@@ -646,8 +679,9 @@ remain terminal. A recovered failure keeps the eventual process exit nonzero,
 so a later successful attempt cannot hide it.
 
 This controller operates the existing localhost software playback/capture
-path. Native provider sessions, physical speaker output and continuous
-arbitrary-length playback remain separate work.
+path. Use `--album` for the bounded two-hour continuous mode described above.
+Native provider sessions, physical speaker output and unbounded playback remain
+separate work.
 
 ### Attach independent clients to a playback session
 

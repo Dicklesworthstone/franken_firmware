@@ -31,6 +31,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not math.isfinite(args.lease_seconds) or not 1 <= args.lease_seconds <= 60:
         parser.error("--lease-seconds must be between 1 and 60")
+    if args.album is not None:
+        import album_session
+        return album_session.main(args, service=True)
 
     control = owner = importer = None
     result = 1

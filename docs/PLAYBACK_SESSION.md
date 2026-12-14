@@ -72,6 +72,103 @@ Each owner checkpoint processes at most one command, and the existing bounded
 input, output and result buffers continue to protect playback progress. Media
 capacity and receiver-attempt limits still apply independently.
 
+## Control a continuous album
+
+`--album` connects the continuous receiver coordinator to the stdin controller
+and attachable service. It accepts the `ffw.program-playlist.v1` whole-file
+manifest, up to 128 songs and two hours of canonical 48 kHz stereo PCM16 audio.
+Every original is pinned and decoded before the owner becomes ready. Add
+`--decode` for FLAC, MP3, Ogg, AAC or M4A; omit it for canonical WAV files.
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --album album.json --decode --members 2 --output-dir build/album-session-001
+```
+
+Replace `session.py` with `session_server.py` for an independent controller
+connected through its private Unix socket. The shipped `session_client.py`
+uses the same leases, command sequences, replay and result reconciliation.
+All receivers in an album selection must use the `prepared` profile. A saved
+group uses `--room-catalog rooms.json --group downstairs` in place of `--members`.
+`--start-frame` optionally selects the initial absolute album position, without
+discarding earlier songs from the admitted inventory.
+
+The owner starts paused. Its `mode` is `album`, and `capabilities` lists the
+supported command names. For example:
+
+```json
+{"seq":1,"command":"programs"}
+{"seq":2,"command":"select_program","program":4}
+{"seq":3,"command":"seek_program","program":4,"frame":1440000}
+{"seq":4,"command":"play"}
+{"seq":5,"command":"mix","ramp_frames":4800,"master":{"gain_percent":70}}
+{"seq":6,"command":"pause"}
+{"seq":7,"command":"resume"}
+{"seq":8,"command":"next_program"}
+{"seq":9,"command":"halt"}
+{"seq":10,"command":"stop"}
+```
+
+Choose a frame that exists in the selected song and wait for dependent command
+completions. Frames count stereo samples at 48 kHz. `seek` addresses the current
+song, `seek_program` names a one-based song, and `seek_queue` addresses the whole
+album. `next`/`previous` and `next_program`/`previous_program` select adjacent
+songs. `halt` stops playback and returns to the current song's start while
+retaining the owner. At natural album completion the owner stays available;
+`play` or `resume` from the final endpoint restarts the album.
+
+The `programs` response uses four-song pages, includes `mode: "album"`, and
+retains original song IDs and absolute album intervals. Pass its `queue_revision`
+when requesting later pages or when a navigation command depends on that view.
+The revision changes when the current song changes, so a client cannot assemble
+pages from incompatible current positions. The shipped client collects all
+pages and preserves the finite mode's smaller admission limits.
+
+While playing, `queue_frame` and `program_frame` are unknown. Status exposes
+separate `transport.credit_frames` and `transport.verified_frames` relative to
+the current attempt's `attempt_start_frame`. Credit describes acknowledged
+transport progress; verified frames describe a contiguous prefix of completed
+and independently checked software captures. Neither is an audible position.
+An overlapping successor cannot advance these counts past an incomplete
+predecessor.
+
+Pause or a replacement command cancels both possible receiver windows and
+waits for every old receiver supervisor to retire. An unconfirmed STOP ends
+the owner without any replacement. A confirmed STOP supplies an automatic
+resume cursor only when all stopped source positions form one common,
+contiguous prefix. Otherwise the owner remains paused with an unknown cursor;
+an explicit seek chooses a new position after retirement. Playback is continuous
+between normal receiver windows; these deliberate control transitions begin
+new stream identities and a new presentation timeline.
+
+Seeks reuse the admitted canonical PCM and verify its hashes before launch.
+Only partial edge windows are copied, so a seek does not decode or copy the
+whole album again. `attempt-NNNN/audio/` holds each completed attempt's checked
+WAVs and summary, with a rebased playlist retaining original song numbers and
+the first song's original offset. Interrupted attempts retain their individual
+receiver evidence but do not publish a completed album capture.
+
+Live `mix` commands use one shared source envelope across overlapping windows.
+Only observed applied changes become the settings inherited by a later attempt;
+unapplied commands are rejected on retirement. Paused mix changes are stored
+for the next start. Static `--mix` plans are accepted; scheduled initial changes
+are rejected because interactive seeks would change their meaning.
+
+Album mode has a fixed song inventory and receiver selection. Queue edits,
+imports, repeat, group changes, automatic failure retries and
+`--checkpoint-on-stop` are unavailable in this mode. It permits up to 256
+receiver attempts and retains the existing 128 command results. A transport
+failure with confirmed retirement leaves the owner paused for explicit recovery
+and keeps the final exit status nonzero. Closing stdin, `stop` or a signal
+retires active receivers before the owner exits.
+
+The source-selection and retirement tests run with
+`PYTHONPATH=scripts/playback:tests/playback python3 -m unittest test_album_view test_album_evidence test_album`.
+The observed result for this change was 36 passing tests. The independent process
+fixtures exercise actual command pipes, localhost media transport, receiver STOP
+and exported sample comparisons; they validate the host process contract and
+software captures, not hardware rendering or acoustic continuity.
+
 ## Start before choosing media
 
 Use `--empty` to start an owner without an input file or seed queue:

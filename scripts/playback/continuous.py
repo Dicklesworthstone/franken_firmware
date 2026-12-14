@@ -137,6 +137,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                 options["program_export_checkpoint"] = control.export_checkpoint
             if progress is not None:
                 options["on_progress"] = lambda frames: progress.credit(index, frames)
+                if hasattr(progress, "started"):
+                    options["on_started"] = lambda detail: progress.started(index, detail)
             if mix is not None:
                 window = ProgramLiveWindow if isinstance(mix, ProgramControl) else program_window
                 options["program_mix"] = window(mix, origin + start, track.frames)

@@ -304,7 +304,9 @@ class SocketControl:
                 self._reply(client, request_id, "catalog", **self._catalog(offset))
         elif operation == "programs":
             offset, revision = request["offset"], request["queue_revision"]
-            if type(offset) is not int or not 0 <= offset < 32 or offset % 4:
+            # Each owner validates its own inventory limit. Album owners can
+            # expose 128 songs; finite owners still reject offsets at 32.
+            if type(offset) is not int or not 0 <= offset < 128 or offset % 4:
                 self._error(client, request_id, "invalid_program_offset")
             elif revision is not None and not _integer(revision, zero=True):
                 self._error(client, request_id, "invalid_queue_revision")
