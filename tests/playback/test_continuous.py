@@ -136,7 +136,7 @@ class ContinuousTests(unittest.TestCase):
 
         tracks = (PreparedTrack(self.source, 257, "a", "b"),) * 3
         with mock.patch.object(group, "play", side_effect=send) as play, mock.patch.object(continuous, "assemble") as join:
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "second receiver failed"):
                 continuous.schedule(self.receiver, self.directory, tracks, 1, Cancellation())
         self.assertTrue(retired.is_set())
         self.assertEqual(play.call_count, 2)

@@ -10,6 +10,7 @@ import time
 
 import group
 from album import MAX_ALBUM_SEGMENTS, admit_capture, prepare_album
+from album_restart import AlbumAttempt, read_restart
 from cancellation import Cancellation, PlaybackCancelled
 from live_mix import control_pipe
 from mix import program_window, read_program_plan
@@ -31,6 +32,10 @@ class ProgramClockError(ValueError):
         super().__init__(code)
 
 
+class _SiblingFailure(ValueError):
+    """This sender stopped because the overlapping sender already failed."""
+
+
 class _SegmentControl:
     """A worker may suspend its own checks only while stopping its receivers."""
 
@@ -43,7 +48,7 @@ class _SegmentControl:
             return
         self.signals.check()
         if self.abort.is_set():
-            raise ValueError("another program segment failed")
+            raise _SiblingFailure("another program segment failed")
 
     def suspend(self):
         self.suspended = True
@@ -64,7 +69,7 @@ def _clock_offset():
 
 
 def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None,
-             pcm_copies=1, album=False, progress=None):
+             pcm_copies=1, album=False, progress=None, attempt=None):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
@@ -88,7 +93,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         raise ValueError("group size differs from program selection")
     hashes = [None] * len(tracks)
     duplicates = [None] * len(tracks)
-    if mix is not None and (mix.members != member_ids or mix.frames != sum(t.frames for t in tracks)):
+    origin = 0 if attempt is None else attempt.origin
+    if mix is not None and (mix.members != member_ids or mix.frames != origin + sum(t.frames for t in tracks)):
         raise ValueError("mix does not cover this program")
 
     def send(index, track, anchor, start):
@@ -100,10 +106,12 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                 options["on_progress"] = lambda frames: progress.credit(index, frames)
             if mix is not None:
                 window = ProgramLiveWindow if isinstance(mix, ProgramControl) else program_window
-                options["program_mix"] = window(mix, start, track.frames)
+                options["program_mix"] = window(mix, origin + start, track.frames)
             if room_group is not None:
                 options.update(room_catalog=room_group.path, group_id=room_group.selection.id,
                                expected_catalog_sha256=room_group.digest)
+            if attempt is not None:
+                attempt.begin(index)
             result = group.play(binary, track.path, members if room_group is None else None,
                                 directory / f"segment-{index:04}",
                                 wav_start_frame=0, wav_frames=track.frames,
@@ -119,14 +127,20 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                 hashes[index] = group._member_pcm_hashes(result["transport"], track.frames)
                 if set(hashes[index]) != set(member_ids):
                     raise ValueError("incomplete program mix expectations")
-            if progress is not None and result["anchor_ns"] == anchor:
+            if result["anchor_ns"] != anchor:
+                raise ValueError("segment changed the program timeline")
+            if attempt is not None:
+                attempt.complete(index)
+            if progress is not None:
                 progress.complete(index)
             return result
-        except BaseException:
+        except BaseException as error:
             abort.set()
+            if attempt is not None:
+                attempt.failed(index, error)
             raise
 
-    pending = {}
+    pending = set()
     next_index = start = 0
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
@@ -136,17 +150,19 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                     raise ProgramClockError("program_clock_changed")
                 for future in tuple(pending):
                     if future.done():
-                        expected = pending.pop(future)
-                        result = future.result()
-                        if result["anchor_ns"] != expected:
-                            raise ValueError("segment changed the program timeline")
+                        pending.remove(future)
+                        # The primary failure may still be observing STOP.
+                        # Surface its precise error once the worker retires.
+                        if pending and isinstance(future.exception(), _SiblingFailure):
+                            continue
+                        future.result()
                 delay = 0.025
                 if next_index < len(tracks) and len(pending) < 2 and not abort.is_set():
                     anchor = first + start * 10**9 // RATE
                     remaining = anchor - offset - time.monotonic_ns()
                     if remaining <= LEAD_NS:
                         track = tracks[next_index]
-                        pending[pool.submit(send, next_index, track, anchor, start)] = anchor
+                        pending.add(pool.submit(send, next_index, track, anchor, start))
                         start += track.frames
                         next_index += 1
                         continue
@@ -168,6 +184,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         options["mix_control"] = mix.receipt()
     if pcm_copies == 2:
         options["duplicates"] = tuple(duplicates)
+    if origin:
+        options["origin_frame"] = origin
     return assemble(directory, tracks, member_ids, first, checkpoint=signals.check,
                     playlist=playlist, room_group=room_group, album=album, **options)
 
@@ -175,13 +193,20 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
 def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
                  program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None,
                  pcm_copies=1, album_path=None, start_song=None, end_song=None, song_offset_frames=None,
-                 progress_fd=None, signals):
+                 progress_fd=None, restart_path=None, signals):
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("expected one or two PCM copies")
     if sum(path is not None for path in (source, program_playlist, album_path)) != 1:
         raise ValueError("select one local program, playlist or album")
     if album_path is None and any(x is not None for x in (start_song, end_song, song_offset_frames)):
         raise ValueError("song selection requires an album")
+    selection = dict(start_song=start_song, end_song=end_song, song_offset_frames=song_offset_frames)
+    restart = None
+    if restart_path is not None:
+        if album_path is None or mix_path is not None or any(x is not None for x in selection.values()):
+            raise ValueError("--resume-from requires --album and restores its own selection and mix")
+        restart = read_restart(restart_path)
+        selection = restart["selection"]
     signals.check()
     room_group = None
     if room_catalog is not None or group_id is not None:
@@ -198,16 +223,21 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     playlist = None
+    attempt = None
     if album_path is not None:
-        tracks, playlist = prepare_album(
-            directory, album_path, profiles, decoder, signals.check,
-            start_song=start_song, end_song=end_song, song_offset_frames=song_offset_frames)
+        tracks, playlist = prepare_album(directory, album_path, profiles, decoder, signals.check, **selection)
+        attempt = AlbumAttempt(tracks, playlist, profiles, room_group, decoder is not None,
+                               selection, restart)
     elif program_playlist is not None:
         tracks, playlist = prepare_playlist(directory, program_playlist, profiles, decoder, signals.check)
     else:
         tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
     frames = sum(t.frames for t in tracks)
     mix = None if mix_path is None else read_program_plan(mix_path, members=profiles, frames=frames)
+    if attempt is not None:
+        tracks, playlist = attempt.tracks, attempt.playlist
+        if restart is not None:
+            mix = attempt.mix
     # One reader owns all commands, including records split over a rollover.
     with control_pipe(mix_control_fd, None), progress_pipe(progress_fd, mix_control_fd) as stream:
         if mix_control_fd is not None:
@@ -217,9 +247,17 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
         try:
             result = schedule(Path(binary), directory, tracks, members, signals, mix=mix,
                               playlist=playlist, room_group=room_group, pcm_copies=pcm_copies,
-                              album=album_path is not None, progress=monitor)
+                              album=album_path is not None, progress=monitor, attempt=attempt)
             success = True
             return result
+        except (PlaybackCancelled, ValueError, OSError, subprocess.SubprocessError):
+            # The pool has joined, including any overlapping STOP observations.
+            if attempt is not None:
+                try:
+                    attempt.save(directory, mix)
+                except OSError:
+                    pass  # Preserve the original failure even on a full disk.
+            raise
         finally:
             if monitor is not None:
                 monitor.finish(success)
@@ -235,6 +273,7 @@ def main(argv=None):
     parser.add_argument("--start-song", type=int, help="first album entry to play, numbered from one")
     parser.add_argument("--end-song", type=int, help="last album entry to play, inclusive")
     parser.add_argument("--song-offset-frames", type=int, help="48 kHz frames to skip in the first chosen song")
+    parser.add_argument("--resume-from", type=Path, help="restart an interrupted album from restart.json")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
     parser.add_argument("--mix-control-fd", type=int, help="read live room changes from an inherited pipe")
@@ -254,7 +293,8 @@ def main(argv=None):
                                   program_playlist=args.program_playlist, mix_control_fd=args.mix_control_fd,
                                   pcm_copies=args.pcm_copies, album_path=args.album, signals=signals,
                                   start_song=args.start_song, end_song=args.end_song,
-                                  song_offset_frames=args.song_offset_frames, progress_fd=args.progress_fd)
+                                  song_offset_frames=args.song_offset_frames, progress_fd=args.progress_fd,
+                                  restart_path=args.resume_from)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

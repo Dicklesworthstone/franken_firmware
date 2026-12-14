@@ -337,6 +337,28 @@ reports `interrupted` on failure after monitoring starts. A full or closed
 pipe can lose events, including the final event. Use the exit status and
 final summary to confirm success.
 
+To continue after Ctrl-C or a transport failure, look for `restart.json`
+in the interrupted output directory. The host writes it only after every
+started receiver has stopped or completed and at least one window remains.
+Use the same album, decode mode and group with a fresh output directory.
+
+```bash
+python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
+  --album album.json --decode --members 2 --resume-from build/concert-001/restart.json \
+  --output-dir build/concert-restarted
+```
+
+The host rechecks the manifest, selected PCM (including completed windows)
+and room selection before starting. The restart file restores the original
+song range, offset, scheduled mix and accepted live changes. Omit `--mix`
+and song selection flags. A new live control pipe can supply further edits.
+Use only your own restart files. The checksum detects accidental changes.
+
+Replay begins at the first unfinished ten-second window, so some audio can
+repeat. The new run has its own clock and publishes only the remaining audio.
+For a nonzero start, `restart_frame` gives its position in the original
+selection. Song positions and gain ramps keep their original timing.
+
 The host keeps at most two receiver groups active. It retains the source
 snapshots, up to 1.38 GB of canonical WAVs and about 5.7 GB per room for a
 two-hour run including JSONL captures, window WAVs and the final WAV.

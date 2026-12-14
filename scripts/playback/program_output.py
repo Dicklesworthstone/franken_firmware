@@ -96,7 +96,8 @@ def _mix_inputs(mix, expected, members, count):
     return json.loads(json.dumps(mix)), tuple(dict(row) for row in expected)
 
 
-def _verify_segment(folder, track, members, segment, mix, expected, room_group, live, duplicates):
+def _verify_segment(folder, track, members, segment, mix, expected, room_group, live, duplicates,
+                    origin_frame):
     limit = _CHUNK if mix is None else _MIX_RECEIPT_LIMIT
     with _artifact(folder, "session.json", limit) as reader:
         result = decode_json(reader.read(limit + 1))
@@ -114,10 +115,11 @@ def _verify_segment(folder, track, members, segment, mix, expected, room_group, 
             or room_group is not None and result["group"] != room_group.selection.metadata()):
         raise ValueError("program segment group differs from admission")
     if mix is not None:
-        window = {"schema": "ffw.program-mix-window.v1", "start_frame": segment["start_frame"],
+        start = segment["start_frame"] + origin_frame
+        window = {"schema": "ffw.program-mix-window.v1", "start_frame": start,
                   "frames": count, "plan": mix}
         if live:
-            window = window_metadata(mix, segment["start_frame"], count)
+            window = window_metadata(mix, start, count)
         # Canonical JSON distinguishes false/0 and true/1 throughout the plan.
         if (result.get("authentication") != "per-member"
                 or json.dumps(result["mix"], sort_keys=True) != json.dumps(window, sort_keys=True)):
@@ -175,7 +177,8 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
 
 
 def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
-             playlist=None, room_group=None, mix_control=None, duplicates=None, album=False):
+             playlist=None, room_group=None, mix_control=None, duplicates=None, album=False,
+             origin_frame=0):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -185,6 +188,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
     """
     limit = MAX_ALBUM_SEGMENTS if album else MAX_TRACKS
     if (type(album) is not bool or album and playlist is None
+            or type(origin_frame) is not int or origin_frame < 0 or origin_frame and not album
             or type(tracks) is not tuple or not 1 <= len(tracks) <= limit
             or type(members) is not tuple or not 1 <= len(members) <= 8
             or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
@@ -216,7 +220,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
         total += track.frames
     header = _header(total)
     byte_limit = len(header) + MAX_ALBUM_FRAMES * FRAME_BYTES if album else MAX_CANONICAL_BYTES
-    if len(header) + total * FRAME_BYTES > byte_limit:
+    if len(header) + (origin_frame + total) * FRAME_BYTES > byte_limit:
         raise ValueError("program exceeds canonical byte limit")
 
     destination, staged = directory / "audio", directory / "preparing"
@@ -242,7 +246,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
                 targets = None if expected is None else expected[segment["index"]]
                 copies = None if duplicates is None else duplicates[segment["index"]]
                 _verify_segment(folder, track, members, segment, mix, targets, room_group,
-                                mix_control is not None, copies)
+                                mix_control is not None, copies, origin_frame)
                 if source is not None:
                     # No room need carry unity stereo. Hash the original pinned
                     # canonical WAVs and verify each against its admission.
@@ -277,6 +281,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
             outputs[f"member-{member}"].update(duplicate_packets=sent, expired_duplicates=blocks - sent)
     if playlist is not None:
         result["playlist"] = playlist
+    if origin_frame:
+        result["restart_frame"] = origin_frame
     if room_group is not None:
         result.update(group=room_group.selection.metadata(), catalog_sha256=room_group.digest)
     with (staged / "session.json").open("x", encoding="utf-8") as output:
