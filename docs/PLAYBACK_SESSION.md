@@ -223,11 +223,39 @@ finite session's smaller admission limits remain unchanged. Checkpoints detect
 accidental corruption and enforce local file custody; they do not authenticate
 an untrusted producer or preserve live output authority.
 
+### Recover a continuous album automatically
+
+Add `--recover-attempts 1`, `2` or `3` to a new or restored album session to
+enable the shared [bounded retry policy](#retry-a-transient-transport-failure-automatically).
+The default remains zero. Eligible transport/process failures must occur after
+observed START, during playback, with clean retirement of every overlapping
+worker and confirmed STOP from all original rooms. The complete attempted
+suffix must have one exact common source prefix; a completed predecessor does
+not hide a hole followed by output from a successor window.
+
+Recovery stays paused for 250, 500 and 1,000 ms before successive retries.
+`recovery_scheduled`, `recovery_retry` and `recovery_cancelled` are accepted by
+the shipped client, and `status`/service snapshots expose the lifetime budget.
+The new attempt uses fresh transport credentials and an anchor and starts only
+the remaining samples. Commands already queued are processed before dispatch.
+An admitted pause, halt, seek, play/resume, changed group or stop cancels the
+timer; queries, rejected commands and identical sequence retries do not.
+Applied room controls survive. Mix changes made while paused update the next
+attempt without requiring a new retry timer.
+
+An unapplied mix command, pending playback transition, unknown cursor,
+unconfirmed STOP, source/catalog change, setup/cleanup error, or capture
+validation failure cannot authorize automatic replay. Exhausting the lifetime
+budget leaves the owner paused; a successful retry never replenishes it or
+erases failure history and the nonzero exit status. A restored owner always
+starts paused and requires a fresh explicit `--recover-attempts` opt-in.
+
 Album mode has a fixed song inventory. Queue edits,
-imports, repeat and automatic failure retries are unavailable in this mode. It permits up to 256
+imports and repeat are unavailable in this mode. It permits up to 256
 receiver attempts and retains the existing 128 command results. A transport
 failure with confirmed retirement leaves the owner paused for explicit recovery
-and keeps the final exit status nonzero. Closing stdin, `stop` or a signal
+unless the optional bounded retry policy admits another attempt. The failure
+keeps the final exit status nonzero. Closing stdin, `stop` or a signal
 retires active receivers before the owner exits.
 
 The source-selection and retirement tests run with

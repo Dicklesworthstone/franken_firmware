@@ -16,7 +16,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/playback"))
 sys.path.insert(0, str(ROOT / "tests/playback"))
-from session_client import SessionClient
+from session_client import RemoteError, SessionClient
 import test_session_process as process_fixture
 from test_session_group_process import scaled
 import test_wave_group as receiver_fixture
@@ -197,8 +197,8 @@ class AlbumServiceProcessTests(unittest.TestCase):
             self.assertEqual(state["group"], old_state["group"])
             self.assertEqual(len(restored.programs()["programs"]), 40)
             self.assertFalse((self.run / "attempt-0001").exists())
-            absent = restored.result(selected["seq"])
-            self.assertIsNone(absent)
+            with self.assertRaisesRegex(RemoteError, "result_unavailable"):
+                restored.result(selected["seq"])
             played = restored.command({"command": "resume"})
             self.assertEqual((played["event"], played["attempt"]), ("completed", 1))
             self.ended(restored)

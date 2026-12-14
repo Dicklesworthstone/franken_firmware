@@ -49,7 +49,8 @@ _REPLIES = {"hello": "hello", "state": "state", "claim": "claimed",
             "result": "result", "subscribe": "subscribed", "catalog": "catalog", "programs": "programs",
             "sources": "sources"}
 _EVENTS = {"ready", "accepted", "completed", "rejected", "started",
-           "track_completed", "queue_ended", "playback_failed", "failed", "stopped"}
+           "track_completed", "queue_ended", "playback_failed", "failed", "stopped",
+           "recovery_scheduled", "recovery_retry", "recovery_cancelled"}
 _REPEAT_MODES = ("off", "program", "queue")
 
 

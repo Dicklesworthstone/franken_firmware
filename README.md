@@ -408,6 +408,14 @@ with the same session or service entry point. The new owner verifies and copies
 the saved PCM, starts paused, and requires an explicit play or resume. Original
 media and a decoder are unnecessary. An unknown position still requires a seek.
 
+Use `--recover-attempts 1`, `2` or `3` for bounded automatic recovery from a
+transport failure. Each retry waits for all old workers and receiver STOPs,
+resumes only a proven common source prefix, and keeps applied room controls.
+Unapplied mute/volume commands, uncertain positions and configuration errors
+leave playback paused. The controller stays responsive during backoff, and a
+valid pause or playback change cancels the pending retry. Failures remain in
+history and keep the invocation's exit status nonzero after a successful retry.
+
 Album mode has a fixed admitted song list and uses prepared receivers.
 Mutable queue editing, imports and repeat remain features of the finite
 session mode. Continuous albums still use software

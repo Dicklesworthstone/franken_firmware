@@ -11,12 +11,14 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from threading import Event, Thread
 
 from album import prepare_album
 import album_checkpoint
 from album_evidence import RunEvidence
 from album_groups import AlbumGroups
+from album_recovery import retryable_failure
 from album_view import PreparedAlbum
 from cancellation import Cancellation, PlaybackCancelled
 import continuous
@@ -28,6 +30,7 @@ import session
 from session_groups import SessionGroupError, _read_catalog
 from session_mix import SessionMix, SessionMixError
 from session_queue import QueueError
+from session_recovery import RecoveryBudget, recovery_limit
 from session_sources import PreparedTrack
 
 
@@ -76,7 +79,8 @@ class AlbumSession:
     """One command owner, with independent cancellation for two media workers."""
 
     def __init__(self, binary, directory, album, members, room_group, mixer, commands, events, signals,
-                 *, start_frame=0, pcm_copies=1, groups=None, restored_state=None):
+                 *, start_frame=0, pcm_copies=1, groups=None, restored_state=None,
+                 recover_attempts=0, clock=time.monotonic):
         self.binary, self.directory, self.album = Path(binary), Path(directory), album
         mapping = album.playlist
         if mapping.get("first_song", 1) != 1 or mapping.get("first_song_offset_frames", 0) != 0:
@@ -85,6 +89,7 @@ class AlbumSession:
         self.groups, self.pending_group = groups, None
         self.commands, self.events, self.signals = commands, events, signals
         self.pcm_copies = pcm_copies
+        self.recovery = RecoveryBudget(recover_attempts, clock=clock)
         self.cursor = start_frame
         self.current_program = album.song_at(start_frame)[0]
         self.revision = 1
@@ -137,6 +142,7 @@ class AlbumSession:
                   "mix": self.mixer.metadata(), "transport": transport,
                   "failure_count": self.failure_count, "last_failure": self.last_failure,
                   "previous_exit_code": self.previous_exit_code,
+                  "recovery": self.recovery.metadata(),
                   "source_import": None, "capabilities": sorted(_FIELDS)}
         if self.room_group is not None:
             selected = self.room_group.selection
@@ -204,10 +210,12 @@ class AlbumSession:
             self._reply("completed", command, effect="group_unchanged")
         elif self.job is None:
             self._select_group(selection)
+            self.cancel_recovery("playback_command", command)
             self.state = "paused"
             self._reply("completed", command, effect="group_selected", stop_confirmed=True,
                         outcome="paused" if self.cursor is not None else "position_unknown")
         else:
+            self.cancel_recovery("playback_command", command)
             self._reply("accepted", command, target_group_id=selection.group_id)
             self.pending_group = selection
             self.transition = (command, None, True)
@@ -274,17 +282,19 @@ class AlbumSession:
             command = self.commands.read()
         except session.SessionError as error:
             self._emit("rejected", reason=error.code, seq=None)
-            return
+            return True
         if command is None:
-            return
+            # The line decoder can retire an oversized record without yielding
+            # a command. A complete following pause still owns this turn.
+            return b"\n" in getattr(self.commands, "buffer", b"")
         if command is session.EOF:
             self.input_closed = True
             self._stop_owner({"command": "eof"})
-            return
+            return True
         requested = self._result(command.get("result_seq")) if (
             type(command) is dict and type(command.get("result_seq")) is int) else None
         if not self._admit(command):
-            return
+            return True
         kind = command["command"]
         try:
             if kind == "result":
@@ -316,11 +326,13 @@ class AlbumSession:
                     raise ValueError("already_playing")
                 if self.cursor is None:
                     raise ValueError("resume_position_unknown")
+                self.cancel_recovery("playback_command", command)
                 if self.cursor == self.album.frames:
                     self.cursor = 0
                 self._reply("accepted", command)
                 self._start(command)
             elif kind == "pause":
+                self.cancel_recovery("playback_command", command)
                 if self.job is None:
                     self._reply("completed", command, stop_confirmed=True)
                 else:
@@ -329,6 +341,7 @@ class AlbumSession:
                     self.job.stop.event.set()
             else:
                 target = self._target(command)
+                self.cancel_recovery("playback_command", command)
                 self._reply("accepted", command, target_queue_frame=target)
                 if self.job is None:
                     self.cursor, self.state = target, "paused"
@@ -339,6 +352,7 @@ class AlbumSession:
                     self.job.stop.event.set()
         except (ValueError, SessionMixError, QueueError) as error:
             self._reply("rejected", command, reason=getattr(error, "code", str(error)))
+        return True
 
     def _work(self, job):
         try:
@@ -422,6 +436,14 @@ class AlbumSession:
         self._notices(job)
         retired = ({"stop_confirmed": True, "source_frame": 0, "reason": "not_started"}
                    if job.evidence is None else job.evidence.retirement())
+        # An accepted mute or attenuation still in flight must prevent replay
+        # at its old gain. Capture this before unfinished() clears that intent.
+        retry = retryable_failure(
+            job.error, retired, remaining_frames=self.album.frames - job.start,
+            announced=job.announced,
+            pending_intent=(self.transition is not None or self.start_command is not None
+                            or self.pending_group is not None),
+            pending_mix=bool(self.mixer.pending))
         self.output_stop_confirmed = retired["stop_confirmed"]
         for seq in self.mixer.unfinished():
             self._reply("rejected", {"seq": seq, "command": "mix"}, reason="mix_not_applied",
@@ -438,6 +460,7 @@ class AlbumSession:
                             stop_confirmed=self.output_stop_confirmed)
             self.start_command = None
         if not self.output_stop_confirmed:
+            self.cancel_recovery("session_failed")
             self.state, self.done, self.exit_code = "failed", True, 1
             if self.transition is not None:
                 self._reply("rejected", self.transition[0], reason="stop_unconfirmed", stop_confirmed=False)
@@ -449,6 +472,8 @@ class AlbumSession:
         if self.cursor is not None:
             self._song(self.cursor)
         if self.transition is not None:
+            if job.error is not None and not isinstance(job.error, PlaybackCancelled):
+                self._failure(job.error, job.number)
             command, target, play = self.transition
             self.transition = None
             if command["command"] in {"stop", "eof", "signal"}:
@@ -480,14 +505,57 @@ class AlbumSession:
             self._song(self.cursor)
             self._emit("queue_ended", attempt=job.number, **self.position())
         else:
-            self.failure_count = min(MAX_SEQUENCE, self.failure_count + 1)
+            self._failure(job.error, job.number)
+            if retry and self.attempt < MAX_ATTEMPTS and self.recovery.schedule(self.recovery_selection()):
+                pending = self.recovery.pending
+                self._emit("recovery_scheduled", retry=pending.retry, delay_ms=pending.delay_ms,
+                           recovery=self.recovery.metadata(), **self.position())
+
+    def _failure(self, error, attempt):
+        self.failure_count = min(MAX_SEQUENCE, self.failure_count + 1)
+        if self.exit_code not in {130, 143}:
             self.exit_code = 1
-            reason = getattr(job.error, "code", "playback_failed")
-            if type(reason) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
-                reason = "playback_failed"
-            self.last_failure = {"reason": reason, "attempt": job.number}
-            self._emit("playback_failed", reason=reason, recoverable=True, stop_confirmed=True,
-                       attempt=job.number, **self.position())
+        reason = getattr(error, "code", "playback_failed")
+        if type(reason) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
+            reason = "playback_failed"
+        self.last_failure = {"reason": reason, "attempt": attempt}
+        self._emit("playback_failed", reason=reason, recoverable=True, stop_confirmed=True,
+                   attempt=attempt, failure_count=self.failure_count, **self.position())
+
+    def recovery_selection(self):
+        """A retry belongs to the exact stopped source, cursor and room group."""
+        selected = self.room_group
+        return (self.album, self.cursor, None if selected is None else selected.selection.id,
+                None if selected is None else selected.digest, self.members)
+
+    def cancel_recovery(self, reason, command=None):
+        pending = self.recovery.cancel()
+        if pending is not None:
+            self._emit("recovery_cancelled", retry=pending.retry, reason=reason,
+                       seq=None if command is None else command.get("seq"),
+                       recovery=self.recovery.metadata(), **self.position())
+
+    def service_recovery(self):
+        pending = self.recovery.pending
+        if pending is None:
+            return
+        if (self.done or self.state != "paused" or self.job is not None or self.mix_context is not None
+                or not self.output_stop_confirmed or self.transition is not None
+                or self.pending_group is not None or self.attempt >= MAX_ATTEMPTS
+                or self.recovery_selection() != pending.selection):
+            self.cancel_recovery("selection_changed")
+            return
+        selected = self.recovery.take()
+        if selected is not None:
+            # Dispatch is not an observed START and completes no user command.
+            self._emit("recovery_retry", retry=selected.retry,
+                       recovery=self.recovery.metadata(), **self.position())
+            try:
+                self._start(None)
+            except session.SessionError as error:
+                # Setup failures retain the stopped owner for explicit action;
+                # they cannot authorize another automatic attempt.
+                self._failure(error, self.attempt)
 
     def save_stopped(self):
         """Publish settled intent after all receiver and control ownership ends."""
@@ -522,12 +590,14 @@ class AlbumSession:
             raise session.SessionError(error.code) from None
 
     def _finish(self, command):
+        self.cancel_recovery("session_stopped", command)
         self.state, self.done = "stopped", True
         if "seq" in command:
             self._reply("completed", command, stop_confirmed=True)
         self._emit("stopped", stop_confirmed=True, **self.position())
 
     def _stop_owner(self, command):
+        self.cancel_recovery("session_stopped", command)
         self.pending_group = None
         if self.job is None:
             self._finish(command)
@@ -550,8 +620,13 @@ class AlbumSession:
                 self.events.service()
                 self.service_job()
                 if not self.done:
+                    consumed = False
                     if not self.input_closed:
-                        self.poll()
+                        consumed = self.poll()
+                    if not self.done and not consumed:
+                        # Drain queued commands before a due retry. A status
+                        # request cannot let START overtake a pause behind it.
+                        self.service_recovery()
                     if self.input_closed and self.job is not None:
                         # EOF stays readable forever. Wait on the owned worker
                         # so a closed input cannot spin or flood result events.
@@ -559,6 +634,7 @@ class AlbumSession:
                     elif not self.done:
                         self.commands.wait()
         finally:
+            self.recovery.cancel()
             # The owner retains all pipes until both receiver supervisors have
             # observed STOP and retired, even if the client transport fails.
             if self.job is not None:
@@ -572,8 +648,7 @@ class AlbumSession:
 
 
 def prepare(args, signals):
-    if args.recover_attempts:
-        raise session.SessionError("album_retry_unavailable")
+    recovery_limit(args.recover_attempts)
     if args.frames is not None or args.compact_restore:
         raise session.SessionError("album_has_own_ranges")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
@@ -620,8 +695,7 @@ def restore(args, signals):
             or args.room_catalog is not None or args.group is not None or args.mix is not None
             or args.compact_restore):
         raise session.SessionError("checkpoint_has_own_configuration")
-    if args.recover_attempts:
-        raise session.SessionError("album_retry_unavailable")
+    recovery_limit(args.recover_attempts)
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         raise session.SessionError("binary_unavailable")
     directory = args.output_dir.absolute()
@@ -660,7 +734,8 @@ def main(args, *, service=False):
                         album, members, room_group, mixer, groups = prepare(args, signals)
                     owner = AlbumSession(args.binary.resolve(), args.output_dir.absolute(), album, members,
                                          room_group, mixer, None, None, signals, start_frame=args.start_frame,
-                                         groups=groups, restored_state=restored)
+                                         groups=groups, restored_state=restored,
+                                         recover_attempts=args.recover_attempts)
                     if service:
                         from session_socket import SCHEMA, SocketControl
                         path = (args.socket or args.output_dir / "control.sock").absolute()
