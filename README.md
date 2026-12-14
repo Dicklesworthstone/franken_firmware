@@ -351,7 +351,8 @@ python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
 The host rechecks the manifest, selected PCM (including completed windows)
 and room selection before starting. The restart file restores the original
 song range, offset, scheduled mix and accepted live changes. Omit `--mix`
-and song selection flags. A new live control pipe can supply further edits.
+and song selection flags. When reconnecting a control pipe, continue above
+`last_sequence` in the restart file. Retried volume changes are ignored.
 Use only your own restart files. The checksum detects accidental changes.
 
 Replay begins at the first unfinished ten-second window, so some audio can

@@ -4,7 +4,9 @@ import json
 import os
 import stat
 
+from live_mix import MAX_SEQUENCE
 from mix import decode_json, parse_program_plan
+from program_control import ProgramControl
 
 
 _SCHEMA = "ffw.album-restart.v1"
@@ -36,8 +38,8 @@ def read_restart(path):
             or type(record.get("next_window")) is not int
             or type(record.get("selection")) is not dict
             or set(record["selection"]) != {"start_song", "end_song", "song_offset_frames"}
-            or set(record) != {"schema", "selection", "source_group_sha256", "next_window",
-                               "mix", "stop_confirmed", "sha256"}):
+            or set(record) - {"last_sequence"} != {"schema", "selection", "source_group_sha256",
+                                                    "next_window", "mix", "stop_confirmed", "sha256"}):
         raise ValueError("invalid album restart record")
     checksum = record.pop("sha256")
     try:
@@ -45,6 +47,10 @@ def read_restart(path):
             raise ValueError("album restart checksum mismatch")
     except RecursionError:
         raise ValueError("invalid album restart record") from None
+    if "last_sequence" in record:
+        last = record["last_sequence"]
+        if type(last) is not int or not 0 <= last <= MAX_SEQUENCE or last and record["mix"] is None:
+            raise ValueError("invalid album command sequence")
     return record
 
 
@@ -91,6 +97,7 @@ class AlbumAttempt:
         })
         self.skip = 0
         self.mix = None
+        self.last_sequence = 0
         if restart is not None:
             self.skip = restart["next_window"]
             if (restart["source_group_sha256"] != self.identity
@@ -99,6 +106,9 @@ class AlbumAttempt:
             if restart["mix"] is not None:
                 self.mix = parse_program_plan(restart["mix"], members=self.members,
                                               frames=sum(t.frames for t in tracks))
+                # Early v1 files preserve the mix but cannot prove which
+                # commands created it. Allow replay without further inputs.
+                self.last_sequence = restart.get("last_sequence")
         self.origin = sum(t.frames for t in tracks[:self.skip])
         self.tracks = tracks[self.skip:]
         self.playlist = _suffix(playlist, self.origin)
@@ -111,10 +121,11 @@ class AlbumAttempt:
         self._states[index] = "complete"
 
     def failed(self, index, error):
-        report = getattr(error, "failure_report", None) or getattr(error, "report", None)
+        report = (getattr(error, "failure_report", None) or getattr(error, "report", None)
+                  or getattr(error, "window_retirement", None))
         if (self._states[index] == "unconfirmed" and not getattr(error, "cleanup_failed", False)
                 and _confirmed(report, self.members)):
-            self._states[index] = "stopped"
+            self._states[index] = "stopped" if report["started_members"] else None
 
     def save(self, directory, mix):
         if "unconfirmed" in self._states or not any(self._states):
@@ -127,6 +138,10 @@ class AlbumAttempt:
         record = {"schema": _SCHEMA, "selection": self.selection, "stop_confirmed": True,
                   "next_window": self.skip + index, "source_group_sha256": self.identity,
                   "mix": None if mix is None else mix.metadata()}
+        # A run without a new control pipe must carry the prior sequence too.
+        last = mix.last_sequence if isinstance(mix, ProgramControl) else self.last_sequence
+        if last is not None:
+            record["last_sequence"] = last
         data = _encode({**record, "sha256": _hash(record)}) + b"\n"
         if len(data) > _LIMIT:
             return

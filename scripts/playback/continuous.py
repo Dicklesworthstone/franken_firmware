@@ -206,6 +206,8 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
         if album_path is None or mix_path is not None or any(x is not None for x in selection.values()):
             raise ValueError("--resume-from requires --album and restores its own selection and mix")
         restart = read_restart(restart_path)
+        if mix_control_fd is not None and restart["mix"] is not None and "last_sequence" not in restart:
+            raise ValueError("missing live command sequence, resume without --mix-control-fd")
         selection = restart["selection"]
     signals.check()
     room_group = None
@@ -241,7 +243,8 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
     # One reader owns all commands, including records split over a rollover.
     with control_pipe(mix_control_fd, None), progress_pipe(progress_fd, mix_control_fd) as stream:
         if mix_control_fd is not None:
-            mix = ProgramControl(mix_control_fd, mix, profiles, frames)
+            mix = ProgramControl(mix_control_fd, mix, profiles, frames,
+                                 last_sequence=0 if attempt is None else attempt.last_sequence)
         monitor = None if stream is None else ProgramProgress(stream, tracks, playlist)
         success = False
         try:

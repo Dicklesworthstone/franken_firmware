@@ -1,4 +1,5 @@
 """Restart only after confirmed stops, at the first incomplete capture window."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ class AlbumRestartTests(unittest.TestCase):
                                         "events": [{"at_frame": 23_968, "ramp_frames": 64,
                                                     "active_rooms": [2]}]}))
 
-    def interrupt(self, confirmed=True, **settings):
+    def interrupt(self, confirmed=True, *, preflight=False, **settings):
         first_done = threading.Event()
         play = group.play
 
@@ -54,6 +55,9 @@ class AlbumRestartTests(unittest.TestCase):
                 return result
             self.assertEqual(directory.name, "segment-0001")
             self.assertTrue(first_done.wait(10), "first capture did not complete")
+            if preflight:
+                with patch.object(group, "read_wave", side_effect=ValueError("source unavailable")):
+                    return play(binary, source, members, directory, **options)
             error = ValueError("second transport interrupted")
             error.failure_report = {
                 "stop_confirmed": confirmed, "started_members": [1, 2],
@@ -144,6 +148,55 @@ class AlbumRestartTests(unittest.TestCase):
 
     def test_one_unconfirmed_room_prevents_restart_even_after_a_complete_window(self):
         self.interrupt(confirmed=False)
+
+    def test_preflight_failure_does_not_erase_previous_verified_position(self):
+        self.interrupt(preflight=True)
+        self.assertEqual(json.loads(self.restart.read_text())["next_window"], 1)
+        self.assertFalse((self.failed / "segment-0001/failure-stop.json").exists())
+
+    def test_legacy_mix_can_replay_but_cannot_silently_reset_the_command_sequence(self):
+        self.interrupt()
+        record = json.loads(self.restart.read_bytes())
+        del record["last_sequence"], record["sha256"]
+        encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+        record["sha256"] = hashlib.sha256(encoded).hexdigest()
+        self.restart.write_text(json.dumps(record))
+        control, _ = self.pipe()
+        with patch.object(group, "play") as send, self.assertRaisesRegex(ValueError, "sequence"):
+            self.resume("missing-seq", mix_control_fd=control)
+        send.assert_not_called()
+        self.resume("static")
+        self.check_audio("static", 24_000)
+
+    def test_live_delta_retry_cannot_compound_across_restart_without_pipe_and_export_failure(self):
+        self.mix.write_text(json.dumps({"schema": "ffw.playback-mix.v1"}))
+        with wave.open(str(self.songs[1]), "wb") as writer:
+            writer.setparams((2, 2, 48_000, 0, "NONE", ""))
+            writer.writeframes(self.tail * 3)
+        control, commands = self.pipe()
+        halve = b'{"seq":3,"ramp_frames":1,"master":{"gain_delta_percent":-50}}\n'
+        os.write(commands, halve)
+        self.interrupt(mix_control_fd=control)
+        self.assertEqual(json.loads(self.restart.read_text())["last_sequence"], 3)
+
+        # All receivers have exited, but the new suffix has not been verified.
+        with patch.object(group, "export_member", side_effect=OSError("export failed")):
+            with self.assertRaisesRegex(OSError, "export failed"):
+                self.resume("without-pipe")
+        self.assertFalse((self.directory / "without-pipe/audio").exists())
+        self.restart = self.directory / "without-pipe/restart.json"
+        self.assertEqual(json.loads(self.restart.read_text())["last_sequence"], 3)
+        os.write(commands, halve + b'{"seq":4,"ramp_frames":1,"master":{"gain_delta_percent":50}}\n')
+        result = self.resume("recovered", mix_control_fd=control)
+        self.assertEqual(result["mix_control"]["rejected"], {"stale_sequence": 1})
+        self.assertEqual(result["mix_control"]["applied"], [{"seq": 4, "at_frame": 24_256}])
+        original = (self.tail * 3)[13 * 4:]
+        expected = b"".join(struct.pack("<hh", left // 2, right // 2)
+                            for left, right in struct.iter_unpack("<hh", original[:257 * 4]))
+        expected += original[257 * 4:]
+        for member in (1, 2):
+            with wave.open(str(self.directory / f"recovered/audio/member-{member}.wav"), "rb") as wav:
+                self.assertEqual(wav.readframes(1000), expected)
 
     def test_cancel_after_receiver_credit_restarts_whole_album_with_original_fade(self):
         play = group.play

@@ -163,8 +163,8 @@ class _RunControl:
             json.dump(report, output, sort_keys=True)
             output.write("\n")
 
-    def record_cancellation(self, error):
-        self.suspend()
+    def terminal_report(self, error):
+        """Describe an observed STOP or a boundary outside the child context."""
         report = self.stopped
         if report is None:
             # Before admission there is no renderer output to stop. After the
@@ -192,13 +192,18 @@ class _RunControl:
                       "sender": {"state": "not_started" if self.sender is None else "completed",
                                  "stop_requested": False},
                       "stop_confirmed": not missing}
-        report = {"schema": "ffw.host-group-cancellation.v1",
-                  "signal": signal.Signals(error.signum).name, "phase": self.phase,
-                  "frames": self.frames, "anchor_ns": self.anchor_ns, **report}
+        report = dict(report)
         if (getattr(error, "cleanup_failed", False)
                 or self.directory is not None and (self.directory / "cleanup-errors.json").exists()):
             report["cleanup_failed"] = True
             report["stop_confirmed"] = False
+        return report
+
+    def record_cancellation(self, error):
+        self.suspend()
+        report = {"schema": "ffw.host-group-cancellation.v1",
+                  "signal": signal.Signals(error.signum).name, "phase": self.phase,
+                  "frames": self.frames, "anchor_ns": self.anchor_ns, **self.terminal_report(error)}
         report["resume_position"] = resume_position(report, self.started_members)
         if self.group is not None:
             report["group"] = self.group.metadata()
@@ -693,6 +698,19 @@ def play(binary: Path, source: Path | None, members: int | None, directory: Path
             session.record_cancellation(error)
         except OSError:
             error.report = None
+        raise
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # A sibling can interrupt a program window before provision or after
+        # every validated exit, while the capture is still being exported.
+        # Neither phase enters the active receivers' STOP handler. Never infer
+        # retirement from a missing report inside the child context.
+        if session.target_anchor_ns is not None and (
+                session.phase == "preparing" and not session.started_members
+                or session.phase == "exporting" and session.started_members == session.completed_members):
+            try:
+                error.window_retirement = session.terminal_report(error)
+            except OSError:
+                error.window_retirement = None
         raise
 
 

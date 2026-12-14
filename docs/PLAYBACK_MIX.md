@@ -91,6 +91,14 @@ reports applied sequence numbers, global frame positions and rejection
 counts in `mix_control`. Every segment's recorded schedule is checked
 against the corresponding portion of the final mix before publication.
 
+On album restart, the accepted changes remain scheduled at their original
+frames. The live sequence continues above `last_sequence` from the restart
+file, including across intermediate attempts without a control pipe.
+The new `mix_control.applied` lists only newly accepted commands. Repeated
+or older commands count as `stale_sequence` and cannot compound a relative
+volume change. A legacy restart file with a mix but no saved sequence can
+still play without a new live control pipe.
+
 ## Plan fields
 
 Only `schema` is required. Omitted settings use these defaults:

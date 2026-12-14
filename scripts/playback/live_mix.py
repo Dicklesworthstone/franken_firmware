@@ -41,7 +41,11 @@ def control_pipe(fd, pcm_input):
 
 
 class LiveMix:
-    def __init__(self, fd, plan, members, frames, *, on_applied=None, on_rejected=None):
+    def __init__(self, fd, plan, members, frames, *, on_applied=None, on_rejected=None,
+                 last_sequence=0):
+        if type(last_sequence) is not int or not 0 <= last_sequence <= MAX_SEQUENCE:
+            raise MixError("invalid_sequence")
+        self.last_sequence = last_sequence
         if any(observer is not None and not callable(observer)
                for observer in (on_applied, on_rejected)):
             raise MixError("invalid_observer")
@@ -147,7 +151,7 @@ class LiveMix:
             sequence = command.pop("seq", None)
             if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:
                 raise MixError("invalid_sequence")
-            if self.applied and sequence <= self.applied[-1]["seq"]:
+            if sequence <= self.last_sequence:
                 raise MixError("stale_sequence")
             if len(self.initial["events"]) + len(self.live_events) >= MAX_EVENTS:
                 raise MixError("event_limit")
@@ -162,5 +166,6 @@ class LiveMix:
             raise
         self.envelopes.apply(record)
         self.live_events.append(record)
+        self.last_sequence = sequence
         self.applied.append({"seq": sequence, "at_frame": frame})
         return {"seq": sequence, **record}

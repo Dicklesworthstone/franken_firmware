@@ -36,13 +36,13 @@ class ProgramControl:
     lagging sender uses the same immutable ramp history at its own position.
     """
 
-    def __init__(self, fd, plan, members, frames):
+    def __init__(self, fd, plan, members, frames, *, last_sequence=0):
         if plan is None:
             plan = parse_program_plan({"schema": SCHEMA}, members=members, frames=frames)
         if type(plan) is not MixPlan or plan.frames != frames or plan.members != tuple(sorted(members)):
             raise MixError("invalid_program_mix")
         self.members, self.frames = plan.members, frames
-        self._live = LiveMix(fd, plan, plan.members, frames)
+        self._live = LiveMix(fd, plan, plan.members, frames, last_sequence=last_sequence)
         self._next = 0
         self._lock = Lock()
 
@@ -53,6 +53,11 @@ class ProgramControl:
     def receipt(self):
         with self._lock:
             return self._live.receipt()
+
+    @property
+    def last_sequence(self):
+        with self._lock:
+            return self._live.last_sequence
 
     def packet(self, start, local, count):
         at = start + local
