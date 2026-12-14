@@ -84,10 +84,13 @@ class MixRenderer:
         index = bisect_right(room.starts, start_frame) - 1
         ramp = room.ramps[index]
         end = start_frame + len(pcm) // FRAME_BYTES
-        if (room.role == "stereo" and ramp.target == UNITY
-                and (ramp.initial == UNITY or start_frame >= ramp.at + ramp.duration)
+        if ((ramp.initial == ramp.target or start_frame >= ramp.at + ramp.duration)
                 and (index + 1 == len(room.starts) or room.starts[index + 1] >= end)):
-            return pcm
+            # Standby receivers still receive every authenticated packet.
+            if ramp.target == 0:
+                return bytes(len(pcm))
+            if room.role == "stereo" and ramp.target == UNITY:
+                return pcm
         output = bytearray(len(pcm))
         for offset, (left, right) in enumerate(struct.iter_unpack("<hh", pcm)):
             frame = start_frame + offset
@@ -265,6 +268,11 @@ class MixEnvelopes:
 def parse_plan(value, *, members, frames):
     """Admit and compile an immutable plan for one exact group and frame horizon."""
     return _compile(value, _admission(members, frames), frames)
+
+
+def parse_program_plan(value, *, members, frames):
+    """Compile one master timeline before cutting finite receiver windows."""
+    return _compile(value, _admission(members, frames, 32 * 10 * RATE), frames)
 
 
 def _compile(value, peers, frames):

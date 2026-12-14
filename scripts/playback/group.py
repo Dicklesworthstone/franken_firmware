@@ -29,6 +29,7 @@ from cancellation import Cancellation, PlaybackCancelled, resume_position, stop_
 from decoder import DecodedSource, DecoderError
 from live_mix import LiveMix, control_pipe
 from mix import MixPlan, read_plan
+from program_control import ProgramLiveWindow
 from pcm import BLOCK_FRAMES, MAX_FRAMES, RATE, export_capture, validate_horizon
 from rooms import read_group
 from rtp_source import read_l16, stage_rate_conversion
@@ -834,7 +835,8 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
     plan = None if mix_path is None else read_plan(mix_path, members=ids, frames=frames)
     if program_mix is not None:
         if (session.target_anchor_ns is None or plan is not None or mix_control_fd is not None
-                or type(program_mix) is not MixPlan or program_mix.members != tuple(sorted(ids))
+                or type(program_mix) not in (MixPlan, ProgramLiveWindow)
+                or program_mix.members != tuple(sorted(ids))
                 or program_mix.frames != frames):
             raise ValueError("program mix does not match the prepared receiver window")
         plan = program_mix

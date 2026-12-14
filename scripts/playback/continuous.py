@@ -10,8 +10,10 @@ import time
 
 import group
 from cancellation import Cancellation, PlaybackCancelled
+from live_mix import control_pipe
 from mix import program_window, read_program_plan
 from pcm import RATE
+from program_control import ProgramControl, ProgramLiveWindow
 from program_output import ProgramGroup, assemble
 from program_playlist import prepare_playlist
 from session_program import prepare_program
@@ -83,7 +85,10 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         control = _SegmentControl(signals, abort)
         try:
             control.check()
-            options = {} if mix is None else {"program_mix": program_window(mix, start, track.frames)}
+            options = {}
+            if mix is not None:
+                window = ProgramLiveWindow if isinstance(mix, ProgramControl) else program_window
+                options["program_mix"] = window(mix, start, track.frames)
             if room_group is not None:
                 options.update(room_catalog=room_group.path, group_id=room_group.selection.id,
                                expected_catalog_sha256=room_group.digest)
@@ -141,12 +146,14 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
             raise
     signals.check()
     options = {} if mix is None else {"mix": mix.metadata(), "expected": tuple(hashes)}
+    if isinstance(mix, ProgramControl):
+        options["mix_control"] = mix.receipt()
     return assemble(directory, tracks, member_ids, first, checkpoint=signals.check,
                     playlist=playlist, room_group=room_group, **options)
 
 
 def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
-                 program_playlist=None, room_catalog=None, group_id=None, signals):
+                 program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None, signals):
     if (source is None) == (program_playlist is None):
         raise ValueError("select a program or a whole-file playlist")
     signals.check()
@@ -169,10 +176,14 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
         tracks, playlist = prepare_playlist(directory, program_playlist, profiles, decoder, signals.check)
     else:
         tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
-    mix = None if mix_path is None else read_program_plan(
-        mix_path, members=profiles, frames=sum(t.frames for t in tracks))
-    return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
-                    playlist=playlist, room_group=room_group)
+    frames = sum(t.frames for t in tracks)
+    mix = None if mix_path is None else read_program_plan(mix_path, members=profiles, frames=frames)
+    # One reader owns all commands, including records split over a rollover.
+    with control_pipe(mix_control_fd, None):
+        if mix_control_fd is not None:
+            mix = ProgramControl(mix_control_fd, mix, profiles, frames)
+        return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
+                        playlist=playlist, room_group=room_group)
 
 
 def main(argv=None):
@@ -183,6 +194,7 @@ def main(argv=None):
     source.add_argument("--program-playlist", type=Path, help="ffw.program-playlist.v1 whole local files")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
+    parser.add_argument("--mix-control-fd", type=int, help="read live room changes from an inherited pipe")
     parser.add_argument("--members", type=int, help="number of prepared receivers (default two)")
     parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
     parser.add_argument("--group", help="prepared group ID to select from --room-catalog")
@@ -193,7 +205,8 @@ def main(argv=None):
             result = play_program(args.binary, args.program, args.output_dir, members=args.members,
                                   room_catalog=args.room_catalog, group_id=args.group,
                                   decoder="ffmpeg" if args.decode else None, mix_path=args.mix,
-                                  program_playlist=args.program_playlist, signals=signals)
+                                  program_playlist=args.program_playlist, mix_control_fd=args.mix_control_fd,
+                                  signals=signals)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

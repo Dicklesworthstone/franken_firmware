@@ -15,6 +15,7 @@ import struct
 
 from mix import SCHEMA as MIX_SCHEMA, decode_json
 from pcm import BLOCK_FRAMES, FRAME_BYTES, RATE, validate_horizon
+from program_control import window_metadata
 from rooms import Group, select_group
 from session_groups import _read_catalog
 from session_sources import MAX_CANONICAL_BYTES, MAX_TRACKS
@@ -94,7 +95,7 @@ def _mix_inputs(mix, expected, members, count):
     return json.loads(json.dumps(mix)), tuple(dict(row) for row in expected)
 
 
-def _verify_segment(folder, track, members, segment, mix, expected, room_group):
+def _verify_segment(folder, track, members, segment, mix, expected, room_group, live):
     limit = _CHUNK if mix is None else _MIX_RECEIPT_LIMIT
     with _artifact(folder, "session.json", limit) as reader:
         result = decode_json(reader.read(limit + 1))
@@ -114,6 +115,8 @@ def _verify_segment(folder, track, members, segment, mix, expected, room_group):
     if mix is not None:
         window = {"schema": "ffw.program-mix-window.v1", "start_frame": segment["start_frame"],
                   "frames": count, "plan": mix}
+        if live:
+            window = window_metadata(mix, segment["start_frame"], count)
         # Canonical JSON distinguishes false/0 and true/1 throughout the plan.
         if (result.get("authentication") != "per-member"
                 or json.dumps(result["mix"], sort_keys=True) != json.dumps(window, sort_keys=True)):
@@ -165,7 +168,7 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
 
 
 def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
-             playlist=None, room_group=None):
+             playlist=None, room_group=None, mix_control=None):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -178,6 +181,7 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
             or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
             or len(set(members)) != len(members)
             or room_group is not None and room_group.member_ids != members
+            or mix_control is not None and mix is None
             or type(first_anchor_ns) is not int or first_anchor_ns <= 0
             or checkpoint is not None and not callable(checkpoint)):
         raise ValueError("invalid program output selection")
@@ -220,7 +224,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
                 folder = os.open("audio", _READ | os.O_DIRECTORY, dir_fd=root)
                 opened.callback(os.close, folder)
                 targets = None if expected is None else expected[segment["index"]]
-                _verify_segment(folder, track, members, segment, mix, targets, room_group)
+                _verify_segment(folder, track, members, segment, mix, targets, room_group,
+                                mix_control is not None)
                 if source is not None:
                     # No room need carry unity stereo. Hash the original pinned
                     # canonical WAVs and verify each against its admission.
@@ -245,6 +250,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
               "segments": segments, "members": outputs}
     if mix is not None:
         result.update(mix=mix, authentication="per-member")
+    if mix_control is not None:
+        result["mix_control"] = mix_control
     if playlist is not None:
         result["playlist"] = playlist
     if room_group is not None:

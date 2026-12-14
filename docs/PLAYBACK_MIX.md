@@ -62,6 +62,35 @@ after conversion to canonical 48 kHz stereo PCM. Playlist changes use the entire
 contiguous program timeline. The direct native MP3/Vorbis sender does not apply a
 host mix; use `--decode-frames` to choose the managed PCM path for those files.
 
+## Live controls for whole songs
+
+Use a single pipe for the full run of `continuous.py`. This example starts a
+song in both rooms, fades to room 1 after a few seconds, then brings room 2
+back at a lower level.
+
+```bash
+{
+  sleep 5
+  echo '{"seq":1,"ramp_frames":2400,"active_rooms":[1]}'
+  sleep 8
+  echo '{"seq":2,"ramp_frames":4800,"active_rooms":[1,2],"members":{"2":{"gain_percent":50}}}'
+} | python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
+  --program song.wav --members 2 --mix-control-fd 0 --output-dir build/room-fade-001
+```
+
+The pipe accepts the same newline-delimited commands as the group player.
+Commands take effect at the next available packet when the sender prepares
+its audio. Use `--mix` to schedule exact sample positions. The 128 events
+and the increasing sequence numbers cover the entire program, including
+all songs in a playlist. EOF leaves existing settings in force.
+
+Overlapping receivers share one command reader. A late packet from the
+preceding window renders the gain at its own original sample position.
+The final `audio/session.json` records the merged schedule in `mix` and
+reports applied sequence numbers, global frame positions and rejection
+counts in `mix_control`. Every segment's recorded schedule is checked
+against the corresponding portion of the final mix before publication.
+
 ## Plan fields
 
 Only `schema` is required. Omitted settings use these defaults:

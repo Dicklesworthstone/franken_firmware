@@ -17,6 +17,7 @@ import time
 from pcm import BLOCK_FRAMES, FRAME_BYTES, MAX_FRAMES, RATE
 from live_mix import LiveMix
 from mix import MixPlan
+from program_control import ProgramLiveWindow
 
 
 MEDIA = struct.Struct(">4sBBBBQQQQQQHBBHH")
@@ -340,7 +341,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
         raise ValueError("progress observer must be callable")
     controls = _states(sock, peers)
     states = controls.values()
-    if mix is not None and (not isinstance(mix, (MixPlan, LiveMix)) or mix.frames != frames
+    if mix is not None and (not isinstance(mix, (MixPlan, LiveMix, ProgramLiveWindow)) or mix.frames != frames
                             or mix.members != tuple(sorted(peers))):
         raise ValueError("mix must match the admitted members and source horizon")
     keys = _keys(key, peers, mix)
@@ -385,7 +386,7 @@ def _publish(sock, frames, read_block, peers, *, key, stream, epoch, anchor_ns, 
                 packets[seq] = _packet(little, seq, stream, epoch, anchor_ns, key)
             else:
                 start = seq * BLOCK_FRAMES
-                snapshot = mix.before_block(start) if isinstance(mix, LiveMix) else mix
+                snapshot = mix.before_block(start) if isinstance(mix, (LiveMix, ProgramLiveWindow)) else mix
                 sealed = {}
                 for state in states:
                     samples = little if snapshot is None else snapshot.render(state.number, start, little)

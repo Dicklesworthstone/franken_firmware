@@ -100,7 +100,7 @@ class LiveMix:
             raise MixError("incomplete_command")
         return None
 
-    def before_block(self, frame):
+    def before_block(self, frame, *, count=BLOCK_FRAMES):
         """Return one common PCM transform and observe any selected live change.
 
         Observations precede packet publication and do not prove delivery or
@@ -121,7 +121,7 @@ class LiveMix:
         except MixError as error:
             self.rejected[error.code] = self.rejected.get(error.code, 0) + 1
             rejected = {"seq": getattr(error, "sequence", None), "code": error.code}
-        while self.scheduled and self.scheduled[0]["at_frame"] < frame + BLOCK_FRAMES:
+        while self.scheduled and self.scheduled[0]["at_frame"] < frame + count:
             self.envelopes.apply(self.scheduled.popleft())
             changed = True
         if changed:

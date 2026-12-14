@@ -258,6 +258,11 @@ The coordinator checks the catalog digest at every receiver start and again
 before publishing. A changed catalog stops the run. The summary includes
 the admitted group and `catalog_sha256`.
 
+To change the mix during playback, pass `--mix-control-fd` with the read
+end of a pipe. One [control stream](docs/PLAYBACK_MIX.md#live-controls-for-whole-songs)
+follows the entire program. Commands can move audio between rooms while a
+song plays, and the final summary gives their exact positions.
+
 The host prepares up to 32 ten-second segments. It starts each successor's
 receivers in advance and computes their presentation time from the original
 anchor and total preceding frames. At most two receiver groups run at once.
