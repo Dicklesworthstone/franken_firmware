@@ -262,6 +262,13 @@ def provision_receivers(children, binary, profiles, run, key, options, *, sessio
         receivers[member] = receiver
         member_key = key if isinstance(key, bytes) else key[member]
         children.command(receiver, f"KEY {member_key.hex()}\n")
+    # Let all provisioned processes initialize in parallel. Serializing each
+    # launch behind the previous READY consumes the next window's START lead.
+    # No receiver gets START until every identity and endpoint is validated.
+    for member, profile in profiles.items():
+        if session is not None:
+            session.check()
+        receiver = receivers[member]
         ready = children.event(receiver, "ready")
         if type(ready.get("peer_id")) is not int or ready["peer_id"] != member:
             raise ValueError("invalid receiver identity")
@@ -272,7 +279,6 @@ def provision_receivers(children, binary, profiles, run, key, options, *, sessio
             raise ValueError("receiver endpoints alias")
         endpoints.update((media, control))
         peers[member] = media, control
-        receivers[member] = receiver
     return peers, receivers
 
 

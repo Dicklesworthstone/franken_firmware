@@ -263,6 +263,12 @@ end of a pipe. One [control stream](docs/PLAYBACK_MIX.md#live-controls-for-whole
 follows the entire program. Commands can move audio between rooms while a
 song plays, and the final summary gives their exact positions.
 
+Add `--pcm-copies 2` to send a second copy of each packet after 10 ms when
+the delivery deadline permits. This can recover a lost original and costs
+up to twice the media traffic. Both copies contain the same mixed samples,
+sequence and timestamp. The final summary reports each room's sent and
+expired duplicates. Every room still has to supply all expected samples.
+
 The host prepares up to 32 ten-second segments. It starts each successor's
 receivers in advance and computes their presentation time from the original
 anchor and total preceding frames. At most two receiver groups run at once.

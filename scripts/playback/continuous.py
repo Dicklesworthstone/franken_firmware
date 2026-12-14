@@ -61,13 +61,15 @@ def _clock_offset():
     raise ProgramClockError("program_clock_uncertain")
 
 
-def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None):
+def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None,
+             pcm_copies=1):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
     Only the lead windows overlap. START times reference one program clock.
     """
-    if (not 1 <= len(tracks) <= MAX_TRACKS or type(members) is not int or not 1 <= members <= 8):
+    if (not 1 <= len(tracks) <= MAX_TRACKS or type(members) is not int or not 1 <= members <= 8
+            or type(pcm_copies) is not int or pcm_copies not in (1, 2)):
         raise ValueError("invalid program selection")
     signals.check()
     offset = _clock_offset()
@@ -78,6 +80,7 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
     if len(member_ids) != members:
         raise ValueError("group size differs from program selection")
     hashes = [None] * len(tracks)
+    duplicates = [None] * len(tracks)
     if mix is not None and (mix.members != member_ids or mix.frames != sum(t.frames for t in tracks)):
         raise ValueError("mix does not cover this program")
 
@@ -96,7 +99,11 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                                 directory / f"segment-{index:04}",
                                 wav_start_frame=0, wav_frames=track.frames,
                                 expected_source_sha256=track.wav_sha256,
-                                target_anchor_ns=anchor, cancellation=control, **options)
+                                target_anchor_ns=anchor, cancellation=control, pcm_copies=pcm_copies,
+                                **options)
+            if pcm_copies == 2:
+                duplicates[index] = tuple(result["transport"][member]["duplicate_packets"]
+                                          for member in member_ids)
             if mix is not None:
                 # Keep the sender's in-memory expectations independent of
                 # the receipts we will reopen for whole-program publication.
@@ -148,12 +155,17 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
     options = {} if mix is None else {"mix": mix.metadata(), "expected": tuple(hashes)}
     if isinstance(mix, ProgramControl):
         options["mix_control"] = mix.receipt()
+    if pcm_copies == 2:
+        options["duplicates"] = tuple(duplicates)
     return assemble(directory, tracks, member_ids, first, checkpoint=signals.check,
                     playlist=playlist, room_group=room_group, **options)
 
 
 def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
-                 program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None, signals):
+                 program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None,
+                 pcm_copies=1, signals):
+    if type(pcm_copies) is not int or pcm_copies not in (1, 2):
+        raise ValueError("expected one or two PCM copies")
     if (source is None) == (program_playlist is None):
         raise ValueError("select a program or a whole-file playlist")
     signals.check()
@@ -183,7 +195,7 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
         if mix_control_fd is not None:
             mix = ProgramControl(mix_control_fd, mix, profiles, frames)
         return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
-                        playlist=playlist, room_group=room_group)
+                        playlist=playlist, room_group=room_group, pcm_copies=pcm_copies)
 
 
 def main(argv=None):
@@ -198,6 +210,8 @@ def main(argv=None):
     parser.add_argument("--members", type=int, help="number of prepared receivers (default two)")
     parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
     parser.add_argument("--group", help="prepared group ID to select from --room-catalog")
+    parser.add_argument("--pcm-copies", type=int, choices=(1, 2), default=1,
+                        help="send one or two paced copies of each PCM packet")
     parser.add_argument("--decode", action="store_true", help="decode the entire program once with FFmpeg")
     args = parser.parse_args(argv)
     try:
@@ -206,7 +220,7 @@ def main(argv=None):
                                   room_catalog=args.room_catalog, group_id=args.group,
                                   decoder="ffmpeg" if args.decode else None, mix_path=args.mix,
                                   program_playlist=args.program_playlist, mix_control_fd=args.mix_control_fd,
-                                  signals=signals)
+                                  pcm_copies=args.pcm_copies, signals=signals)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

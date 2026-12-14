@@ -95,7 +95,7 @@ def _mix_inputs(mix, expected, members, count):
     return json.loads(json.dumps(mix)), tuple(dict(row) for row in expected)
 
 
-def _verify_segment(folder, track, members, segment, mix, expected, room_group, live):
+def _verify_segment(folder, track, members, segment, mix, expected, room_group, live, duplicates):
     limit = _CHUNK if mix is None else _MIX_RECEIPT_LIMIT
     with _artifact(folder, "session.json", limit) as reader:
         result = decode_json(reader.read(limit + 1))
@@ -121,7 +121,7 @@ def _verify_segment(folder, track, members, segment, mix, expected, room_group, 
         if (result.get("authentication") != "per-member"
                 or json.dumps(result["mix"], sort_keys=True) != json.dumps(window, sort_keys=True)):
             raise ValueError("program mix window changed")
-    for member in members:
+    for index, member in enumerate(members):
         name = f"member-{member}"
         credit = result["transport"][str(member)]
         output = result["members"][name]
@@ -132,6 +132,12 @@ def _verify_segment(folder, track, members, segment, mix, expected, room_group, 
                                 consumed_next=blocks, failure=None)
                 or type(credit.get("accepted_reports")) is not int or credit["accepted_reports"] < 1):
             raise ValueError("incomplete prepared program member")
+        if duplicates is not None:
+            sent = duplicates[index]
+            if (type(sent) is not int or not 0 <= sent <= blocks
+                    or not _matches(credit, sent_copies=blocks + sent, duplicate_packets=sent,
+                                    expired_duplicates=blocks - sent)):
+                raise ValueError("program copy counts differ from sender")
         if expected is not None and (
                 not _matches(credit, mixed_frames=count, expected_pcm_sha256=target)
                 or not _matches(output, expected_pcm_sha256=target)):
@@ -168,7 +174,7 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
 
 
 def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
-             playlist=None, room_group=None, mix_control=None):
+             playlist=None, room_group=None, mix_control=None, duplicates=None):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -187,6 +193,10 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
         raise ValueError("invalid program output selection")
     if mix is not None or expected is not None:
         mix, expected = _mix_inputs(mix, expected, members, len(tracks))
+    if duplicates is not None and (
+            type(duplicates) is not tuple or len(duplicates) != len(tracks)
+            or any(type(row) is not tuple or len(row) != len(members) for row in duplicates)):
+        raise ValueError("incomplete program copy counts")
     source = hashlib.sha256() if mix is not None else None
     check = checkpoint if checkpoint is not None else lambda: None
     check()
@@ -224,8 +234,9 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
                 folder = os.open("audio", _READ | os.O_DIRECTORY, dir_fd=root)
                 opened.callback(os.close, folder)
                 targets = None if expected is None else expected[segment["index"]]
+                copies = None if duplicates is None else duplicates[segment["index"]]
                 _verify_segment(folder, track, members, segment, mix, targets, room_group,
-                                mix_control is not None)
+                                mix_control is not None, copies)
                 if source is not None:
                     # No room need carry unity stereo. Hash the original pinned
                     # canonical WAVs and verify each against its admission.
@@ -252,6 +263,12 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
         result.update(mix=mix, authentication="per-member")
     if mix_control is not None:
         result["mix_control"] = mix_control
+    if duplicates is not None:
+        result["pcm_copies"] = 2
+        blocks = sum((track.frames + BLOCK_FRAMES - 1) // BLOCK_FRAMES for track in tracks)
+        for index, member in enumerate(members):
+            sent = sum(row[index] for row in duplicates)
+            outputs[f"member-{member}"].update(duplicate_packets=sent, expired_duplicates=blocks - sent)
     if playlist is not None:
         result["playlist"] = playlist
     if room_group is not None:
