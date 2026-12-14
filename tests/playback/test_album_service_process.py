@@ -99,6 +99,10 @@ class AlbumServiceProcessTests(unittest.TestCase):
             initial = controller.state()
             self.assertEqual((initial["mode"], initial["state"], initial["sequence"]),
                              ("album", "paused", 0))
+            catalog = controller.catalog()
+            self.assertEqual({room["id"] for room in catalog["rooms"]}, {19, 701})
+            self.assertEqual(catalog["groups"][0]["id"], "selected")
+            self.assertIn("group", initial["capabilities"])
             programs = controller.programs()
             self.assertEqual(programs["mode"], "album")
             self.assertEqual(len(programs["programs"]), 40)

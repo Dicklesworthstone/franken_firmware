@@ -36,15 +36,17 @@ class ProgramGroup:
     path: Path
     digest: str
     selection: Group
+    room_ids: tuple[int, ...] | None = None
 
     @classmethod
-    def read(cls, path, group_id):
+    def read(cls, path, group_id, *, room_ids=None):
         path = Path(path).absolute()
         data = _read_catalog(path)
-        selected = select_group(decode_json(data), group_id)
+        selected = select_group(decode_json(data), group_id, room_ids=room_ids)
         if any(room.profile != "prepared" for room in selected.rooms):
             raise ValueError("continuous playback requires prepared rooms")
-        return cls(path, hashlib.sha256(data).hexdigest(), selected)
+        override = None if room_ids is None else tuple(room.id for room in selected.rooms)
+        return cls(path, hashlib.sha256(data).hexdigest(), selected, room_ids=override)
 
     @property
     def member_ids(self):
@@ -294,7 +296,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
     # The last receiver was provisioned before its predecessor finished.
     # A catalog edit during that last window must also prevent publication.
     if room_group is not None:
-        if ProgramGroup.read(room_group.path, room_group.selection.id) != room_group:
+        if ProgramGroup.read(room_group.path, room_group.selection.id,
+                             room_ids=room_group.room_ids) != room_group:
             raise ValueError("program catalog changed during playback")
         check()
     if os.path.lexists(destination):

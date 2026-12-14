@@ -395,7 +395,13 @@ by every old receiver; otherwise choose a position explicitly before resuming.
 Applied room settings persist across those transitions. Full PCM windows are
 reused and only partial edges are copied when seeking.
 
-Album mode has a fixed admitted song list and prepared receiver selection.
+Catalog-backed album sessions also accept `group` commands to select another
+saved group or a custom set of prepared rooms. Every old room must confirm STOP
+before the new group starts, including rooms being removed. Exact source
+positions and each room's observed gain/mute/routing survive the handoff. An
+unknown position keeps the new group paused for an explicit seek.
+
+Album mode has a fixed admitted song list and uses prepared receivers.
 Mutable queue editing, imports, repeat and stopped-owner checkpoints remain
 features of the finite session mode. Continuous albums still use software
 captures and do not establish physical speaker output or acoustic continuity.

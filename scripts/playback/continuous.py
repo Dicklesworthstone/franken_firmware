@@ -145,6 +145,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
             if room_group is not None:
                 options.update(room_catalog=room_group.path, group_id=room_group.selection.id,
                                expected_catalog_sha256=room_group.digest)
+                if room_group.room_ids is not None:
+                    options["room_ids"] = room_group.room_ids
             if attempt is not None:
                 attempt.begin(index)
             result = group.play(binary, track.path, members if room_group is None else None,

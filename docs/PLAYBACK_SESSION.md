@@ -154,8 +154,29 @@ unapplied commands are rejected on retirement. Paused mix changes are stored
 for the next start. Static `--mix` plans are accepted; scheduled initial changes
 are rejected because interactive seeks would change their meaning.
 
-Album mode has a fixed song inventory and receiver selection. Queue edits,
-imports, repeat, group changes, automatic failure retries and
+Catalog-backed album sessions support the same saved-group command and custom
+room selection as the finite owner:
+
+```json
+{"seq":11,"command":"group","group_id":"upstairs"}
+{"seq":12,"command":"group","group_id":"downstairs","rooms":[19,900]}
+```
+
+The service's read-only `catalog` query lists the pinned presets and full room
+labels. Admission checks every distinct album window horizon and requires
+prepared profiles before disturbing current output. Selecting the same group
+and room set reports `group_unchanged` without another attempt. Other selections
+wait for every old receiver's confirmed STOP and completed cleanup, including
+removed rooms. The new group automatically starts the remaining album only
+when the old group's common source position is exact; an unknown position
+selects the new group but leaves it paused for an explicit seek. Applied master
+settings persist, and room gain, mute and routing follow their stable IDs when
+rooms leave and return. Paused group changes preserve the selected position.
+The pinned catalog is rechecked after retirement and at receiver startup; a
+changed snapshot prevents the replacement and preserves the previous selection.
+
+Album mode has a fixed song inventory. Queue edits,
+imports, repeat, automatic failure retries and
 `--checkpoint-on-stop` are unavailable in this mode. It permits up to 256
 receiver attempts and retains the existing 128 command results. A transport
 failure with confirmed retirement leaves the owner paused for explicit recovery

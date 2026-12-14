@@ -14,6 +14,7 @@ from threading import Event, Thread
 
 from album import prepare_album
 from album_evidence import RunEvidence
+from album_groups import AlbumGroups
 from album_view import PreparedAlbum
 from cancellation import Cancellation, PlaybackCancelled
 import continuous
@@ -22,7 +23,7 @@ from mix import SCHEMA as MIX_SCHEMA, parse_program_plan, read_program_plan
 from program_control import ProgramControl
 from program_output import ProgramGroup
 import session
-from session_groups import _read_catalog
+from session_groups import SessionGroupError, _read_catalog
 from session_mix import SessionMix, SessionMixError
 from session_queue import QueueError
 
@@ -39,6 +40,7 @@ _FIELDS = {
     "next": set(), "previous": set(), "next_program": {"queue_revision"},
     "previous_program": {"queue_revision"},
     "mix": {"ramp_frames", "master", "members", "active_rooms"},
+    "group": {"group_id", "rooms"},
 }
 
 
@@ -71,12 +73,13 @@ class AlbumSession:
     """One command owner, with independent cancellation for two media workers."""
 
     def __init__(self, binary, directory, album, members, room_group, mixer, commands, events, signals,
-                 *, start_frame=0, pcm_copies=1):
+                 *, start_frame=0, pcm_copies=1, groups=None):
         self.binary, self.directory, self.album = Path(binary), Path(directory), album
         mapping = album.playlist
         if mapping.get("first_song", 1) != 1 or mapping.get("first_song_offset_frames", 0) != 0:
             raise session.SessionError("complete_album_required")
         self.members, self.room_group, self.mixer = tuple(sorted(members)), room_group, mixer
+        self.groups, self.pending_group = groups, None
         self.commands, self.events, self.signals = commands, events, signals
         self.pcm_copies = pcm_copies
         self.cursor = start_frame
@@ -159,6 +162,41 @@ class AlbumSession:
         return {"mode": "album", "queue_revision": self.revision, "current_program": self.current_program,
                 "offset": offset, "next_offset": offset + 4 if offset + 4 < len(songs) else None,
                 "programs": rows}
+
+    def catalog_page(self, offset=0):
+        if self.groups is None:
+            raise SessionGroupError("group_catalog_required")
+        return self.groups.catalog_page(offset)
+
+    def _select_group(self, selection):
+        # Stage the retained mix before changing the catalog selection. Failure
+        # of either admission leaves the previous group and room targets intact.
+        if self.job is not None or self.mix_context is not None:
+            raise SessionGroupError("group_transition_still_active")
+        mixer = SessionMix.restore_state(self.mixer.export_state())
+        mixer.select_members(selection.member_ids)
+        replacement = self.groups.commit(selection)
+        self.mixer, self.room_group = mixer, replacement
+        self.members = replacement.member_ids
+
+    def _group(self, command):
+        if self.groups is None:
+            raise SessionGroupError("group_catalog_required")
+        if "rooms" in command and type(command["rooms"]) is not list:
+            raise SessionGroupError("invalid_group_rooms")
+        selection = self.groups.prepare(command.get("group_id"), command.get("rooms"))
+        if self.groups.is_current(selection):
+            self._reply("completed", command, effect="group_unchanged")
+        elif self.job is None:
+            self._select_group(selection)
+            self.state = "paused"
+            self._reply("completed", command, effect="group_selected", stop_confirmed=True,
+                        outcome="paused" if self.cursor is not None else "position_unknown")
+        else:
+            self._reply("accepted", command, target_group_id=selection.group_id)
+            self.pending_group = selection
+            self.transition = (command, None, True)
+            self.job.stop.event.set()
 
     def _admit(self, command):
         if (type(command) is not dict or type(command.get("seq")) is not int
@@ -248,6 +286,8 @@ class AlbumSession:
                 self._stop_owner(command)
             elif self.transition is not None:
                 raise ValueError("transition_pending")
+            elif kind == "group":
+                self._group(command)
             elif kind == "mix":
                 record = self.mixer.normalize(command)
                 if self.job is None:
@@ -356,7 +396,9 @@ class AlbumSession:
                 self._emit("started", attempt=job.number, queue_start_frame=job.start,
                            **{k: v for k, v in view["started"].items() if k not in {"event", "schema"}})
                 if self.start_command is not None:
-                    self._reply("completed", self.start_command, attempt=job.number)
+                    details = ({"effect": "group_selected", "stop_confirmed": True}
+                               if self.start_command["command"] == "group" else {})
+                    self._reply("completed", self.start_command, attempt=job.number, **details)
                     self.start_command = None
         self._notices(job)
         if job.thread.is_alive():
@@ -397,17 +439,27 @@ class AlbumSession:
             if command["command"] in {"stop", "eof", "signal"}:
                 self._finish(command)
             else:
+                details = {}
+                if command["command"] == "group":
+                    selection, self.pending_group = self.pending_group, None
+                    try:
+                        self._select_group(selection)
+                    except (SessionGroupError, SessionMixError) as error:
+                        self._reply("rejected", command, reason=error.code, stop_confirmed=True)
+                        return
+                    details["effect"] = "group_selected"
                 if target is not None:
                     self.cursor = target
                     self._song(target)
-                if play and self.cursor != self.album.frames:
+                if play and self.cursor is not None and self.cursor != self.album.frames:
                     try:
                         self._start(command)
                     except session.SessionError as error:
                         self._reply("rejected", command, reason=error.code, stop_confirmed=True)
                 else:
                     self._reply("completed", command, stop_confirmed=True,
-                                outcome="paused" if self.cursor is not None else "position_unknown")
+                                outcome="paused" if self.cursor is not None else "position_unknown",
+                                **details)
         elif job.error is None:
             self.cursor, self.state = self.album.frames, "ended"
             self._song(self.cursor)
@@ -427,6 +479,7 @@ class AlbumSession:
         self._emit("stopped", stop_confirmed=True, **self.position())
 
     def _stop_owner(self, command):
+        self.pending_group = None
         if self.job is None:
             self._finish(command)
         else:
@@ -503,7 +556,12 @@ def prepare(args, signals):
     plan = ({"schema": MIX_SCHEMA} if args.mix is None else
             read_program_plan(args.mix, members=members, frames=album.frames).metadata())
     mixer = SessionMix(members, plan)
-    return album, members, room_group, mixer
+    groups = None if room_group is None else AlbumGroups(room_group.path, tracks, args.group)
+    if groups is not None:
+        if groups.current != room_group:
+            raise SessionGroupError("group_catalog_changed")
+        room_group = groups.current
+    return album, members, room_group, mixer, groups
 
 
 def main(args, *, service=False):
@@ -511,14 +569,16 @@ def main(args, *, service=False):
     code = 1
     try:
         with Cancellation() as signals:
-            album, members, room_group, mixer = prepare(args, signals)
+            album, members, room_group, mixer, groups = prepare(args, signals)
             owner = AlbumSession(args.binary.resolve(), args.output_dir.absolute(), album, members,
-                                 room_group, mixer, None, None, signals, start_frame=args.start_frame)
+                                 room_group, mixer, None, None, signals, start_frame=args.start_frame,
+                                 groups=groups)
             if service:
                 from session_socket import SCHEMA, SocketControl
                 path = (args.socket or args.output_dir / "control.sock").absolute()
                 commands = events = SocketControl(path, snapshot=owner.snapshot, result=owner._result,
-                                                 programs=owner.program_page, lease_seconds=args.lease_seconds)
+                                                 programs=owner.program_page, lease_seconds=args.lease_seconds,
+                                                 catalog=None if groups is None else owner.catalog_page)
                 print(json.dumps({"schema": SCHEMA, "event": "service_ready",
                                   "session": commands.incarnation, "socket": str(path)}), flush=True)
             else:
