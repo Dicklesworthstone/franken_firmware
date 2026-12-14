@@ -41,6 +41,34 @@ def _rounded(value, divisor):
     return -magnitude if value < 0 else magnitude
 
 
+def _fixed_block(pcm, role, gain):
+    """Render a constant Q16 envelope with one unpack and one pack per packet."""
+    if gain == 0:
+        return bytes(len(pcm))
+    if role == "stereo" and gain == UNITY:
+        return pcm
+    layout = f"<{len(pcm) // 2}h"
+    samples = struct.unpack(layout, pcm)
+    if role == "mono":
+        # Round the downmix before applying gain, exactly as on a ramp.
+        channel = [_rounded(left + right, 2) for left, right in zip(samples[::2], samples[1::2])]
+    elif role == "stereo":
+        channel = samples
+    else:
+        channel = samples[::2] if role == "left" else samples[1::2]
+    if gain != UNITY:
+        # Signed right shift rounds down. Bias negative products one unit
+        # less so a tie rounds away from zero on both sides.
+        half = UNITY // 2
+        channel = [(value * gain + half - (value < 0)) >> 16 for value in channel]
+    if role == "stereo":
+        return struct.pack(layout, *channel)
+    # A routed channel needs only one multiplication for each stereo frame.
+    output = [0] * len(samples)
+    output[::2] = output[1::2] = channel
+    return struct.pack(layout, *output)
+
+
 @dataclass(frozen=True)
 class _Ramp:
     at: int
@@ -87,11 +115,7 @@ class MixRenderer:
         end = start_frame + len(pcm) // FRAME_BYTES
         if ((ramp.initial == ramp.target or start_frame >= ramp.at + ramp.duration)
                 and (index + 1 == len(room.starts) or room.starts[index + 1] >= end)):
-            # Standby receivers still receive every authenticated packet.
-            if ramp.target == 0:
-                return bytes(len(pcm))
-            if room.role == "stereo" and ramp.target == UNITY:
-                return pcm
+            return _fixed_block(pcm, room.role, ramp.target)
         output = bytearray(len(pcm))
         for offset, (left, right) in enumerate(struct.iter_unpack("<hh", pcm)):
             frame = start_frame + offset

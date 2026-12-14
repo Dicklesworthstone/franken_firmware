@@ -68,6 +68,36 @@ class MixTests(unittest.TestCase):
         self.assertEqual(samples(admitted.render(1, 0, pcm([(1, -1), (3, -3), (32767, -32768)]))),
                          [(1, -1), (2, -2), (16384, -16384)])
 
+    def test_static_routes_match_scalar_reference_for_every_signed_sample(self):
+        def nearest(numerator, denominator):
+            lower, remainder = divmod(numerator, denominator)
+            if 2 * remainder == denominator:
+                return lower if numerator < 0 else lower + 1
+            return lower + int(2 * remainder > denominator)
+
+        # Each channel visits every signed word once. The odd stride and
+        # odd offset give odd sums, testing both signs of downmix ties.
+        tail = [(-32768, -32768), (32767, 32767), (-3, -1), (-1, 1), (1, 3)]
+        roles = ("stereo", "left", "right", "mono")
+        for master, trim in ((100, 100), (100, 50), (73, 89), (1, 1)):
+            gain = nearest(master * trim * 65536, 10000)
+            rooms = {str(i): {"role": role, "gain_percent": trim}
+                     for i, role in enumerate(roles, 1)}
+            admitted = plan(frames=65536 + len(tail), peer_ids=(1, 2, 3, 4),
+                            master={"gain_percent": master}, members=rooms)
+            for start in range(0, 65537, 256):
+                pairs = tail if start == 65536 else [
+                    (n - 32768, (257 * n + 137) % 65536 - 32768) for n in range(start, start + 256)]
+                block = pcm(pairs)
+                stereo = [(nearest(left * gain, 65536), nearest(right * gain, 65536))
+                          for left, right in pairs]
+                mono = [nearest(nearest(left + right, 2) * gain, 65536) for left, right in pairs]
+                expected = (stereo, [(v, v) for v, _ in stereo], [(v, v) for _, v in stereo],
+                            [(v, v) for v in mono])
+                for member, reference in enumerate(expected, 1):
+                    self.assertEqual(admitted.render(member, start, block), pcm(reference),
+                                     (master, trim, roles[member - 1], start))
+
     def test_simultaneous_master_and_trim_ramp_one_final_gain(self):
         admitted = plan(events=[{"at_frame": 2, "ramp_frames": 4,
                                  "master": {"gain_percent": 50},
