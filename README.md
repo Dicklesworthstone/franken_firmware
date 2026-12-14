@@ -401,9 +401,16 @@ before the new group starts, including rooms being removed. Exact source
 positions and each room's observed gain/mute/routing survive the handoff. An
 unknown position keeps the new group paused for an explicit seek.
 
+Add `--checkpoint-on-stop` to retain the prepared album, stopped position,
+selected group and room settings after orderly shutdown. Wait for process exit,
+then use `--restore-album build/album-session-001 --output-dir build/album-session-002`
+with the same session or service entry point. The new owner verifies and copies
+the saved PCM, starts paused, and requires an explicit play or resume. Original
+media and a decoder are unnecessary. An unknown position still requires a seek.
+
 Album mode has a fixed admitted song list and uses prepared receivers.
-Mutable queue editing, imports, repeat and stopped-owner checkpoints remain
-features of the finite session mode. Continuous albums still use software
+Mutable queue editing, imports and repeat remain features of the finite
+session mode. Continuous albums still use software
 captures and do not establish physical speaker output or acoustic continuity.
 
 ### Play a saved group by ID

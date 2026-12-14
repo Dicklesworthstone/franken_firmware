@@ -175,9 +175,56 @@ rooms leave and return. Paused group changes preserve the selected position.
 The pinned catalog is rechecked after retirement and at receiver startup; a
 changed snapshot prevents the replacement and preserves the previous selection.
 
+### Restore a stopped continuous album
+
+Add `--checkpoint-on-stop` to an album session or service to preserve its
+prepared audio, complete song map, selected song and absolute stopped position,
+group and custom membership, and applied master/room gain, mute, routing and
+standby settings. Retained settings for rooms that left the selected group also
+survive. Publication requires confirmed STOP from every old receiver, completed
+worker retirement, successful controller cleanup, and verified source custody.
+Wait for the old process to exit: a `stopped` event alone does not establish
+that `checkpoint.json` was durably published.
+
+```bash
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --album album.json --decode --members 2 --output-dir build/saved-album \
+  --checkpoint-on-stop
+
+python3 scripts/playback/session.py --binary target/debug/franken-speaker \
+  --restore-album build/saved-album --output-dir build/restored-album \
+  --checkpoint-on-stop
+```
+
+The restore source is a previously stopped album's run directory. The same
+arguments work with `session_server.py`. The new owner verifies the complete
+manifest, every canonical WAV and PCM digest, selected catalog membership and
+retained mix, then copies only the admitted canonical windows and optional room
+catalog into a new private directory. It does not need the original files or a
+decoder. Source, decode, range, group, mix and compact-restore overrides are
+rejected; select new playback intent with ordinary commands after startup.
+
+Restoration always starts paused. A known cursor resumes at the exact saved
+sample only after an explicit play/resume command. An unknown cursor remains
+unknown, with the selected original song retained for a subsequent explicit
+seek. The new owner has fresh attempt and command counters, result history,
+service identity, receiver credentials and presentation timeline. Saved failure
+history remains visible; `previous_exit_code` records the old invocation's
+outcome while the new invocation starts with its own exit status.
+
+This is an orderly-stop checkpoint, not automatic crash recovery. Existing
+checkpoints are never replaced. Source and directory fsyncs precede exclusive
+manifest publication; interrupted preparation never reports a durable success.
+The new `ffw.album-session-checkpoint.v1` schema keeps the album's own limits:
+128 songs, 720 canonical windows, two hours, a 256 KiB manifest, and at most
+1,382,431,680 canonical WAV bytes, plus a 64 KiB room catalog. Copying uses
+bounded chunks and validation uses at most one audio window at a time. The
+finite session's smaller admission limits remain unchanged. Checkpoints detect
+accidental corruption and enforce local file custody; they do not authenticate
+an untrusted producer or preserve live output authority.
+
 Album mode has a fixed song inventory. Queue edits,
-imports, repeat, automatic failure retries and
-`--checkpoint-on-stop` are unavailable in this mode. It permits up to 256
+imports, repeat and automatic failure retries are unavailable in this mode. It permits up to 256
 receiver attempts and retains the existing 128 command results. A transport
 failure with confirmed retirement leaves the owner paused for explicit recovery
 and keeps the final exit status nonzero. Closing stdin, `stop` or a signal

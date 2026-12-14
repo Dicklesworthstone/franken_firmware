@@ -27,12 +27,12 @@ def _horizons(tracks):
 class AlbumGroups:
     """One immutable catalog, prepared-only proposals, and stopped commits."""
 
-    def __init__(self, path, tracks, group_id):
+    def __init__(self, path, tracks, group_id, *, room_ids=None):
         self._groups = SessionGroups(path, _horizons(tracks))
         self.current = None
         # Construction owns no receiver output, so its initial commit already
         # has the same stopped-output fence required of subsequent commits.
-        self.commit(self.prepare(group_id))
+        self.commit(self.prepare(group_id, room_ids))
 
     def catalog_page(self, offset=0):
         return self._groups.catalog_page(offset)

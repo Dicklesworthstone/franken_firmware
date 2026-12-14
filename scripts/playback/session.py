@@ -1827,6 +1827,8 @@ def argument_parser(*, description=__doc__):
                         help="continuous ffw.program-playlist.v1 playback with interactive controls (up to two hours)")
     source.add_argument("--restore-session", type=Path,
                         help="start paused from the verified checkpoint in a previous run directory")
+    source.add_argument("--restore-album", type=Path,
+                        help="start paused from a verified continuous-album checkpoint in a previous run directory")
     source.add_argument("--empty", action="store_true", help="start without media and import or enqueue it later")
     parser.add_argument("--compact-restore", action="store_true",
                         help="with --restore-session, keep queued original programs and start fresh source accounting")
@@ -1931,7 +1933,7 @@ def prepare_arguments(args, *, checkpoint=None):
 
 def main(argv=None):
     args = argument_parser().parse_args(argv)
-    if args.album is not None:
+    if args.album is not None or args.restore_album is not None:
         import album_session
         return album_session.main(args)
     commands = events = importer = owner = None

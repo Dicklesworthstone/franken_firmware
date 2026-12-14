@@ -7,12 +7,14 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import signal
 import subprocess
 import sys
 from threading import Event, Thread
 
 from album import prepare_album
+import album_checkpoint
 from album_evidence import RunEvidence
 from album_groups import AlbumGroups
 from album_view import PreparedAlbum
@@ -26,6 +28,7 @@ import session
 from session_groups import SessionGroupError, _read_catalog
 from session_mix import SessionMix, SessionMixError
 from session_queue import QueueError
+from session_sources import PreparedTrack
 
 
 MAX_SEQUENCE = (1 << 53) - 1
@@ -73,7 +76,7 @@ class AlbumSession:
     """One command owner, with independent cancellation for two media workers."""
 
     def __init__(self, binary, directory, album, members, room_group, mixer, commands, events, signals,
-                 *, start_frame=0, pcm_copies=1, groups=None):
+                 *, start_frame=0, pcm_copies=1, groups=None, restored_state=None):
         self.binary, self.directory, self.album = Path(binary), Path(directory), album
         mapping = album.playlist
         if mapping.get("first_song", 1) != 1 or mapping.get("first_song_offset_frames", 0) != 0:
@@ -93,6 +96,17 @@ class AlbumSession:
         self.credit = self.verified = 0
         self.output_stop_confirmed = True
         self.input_closed = False
+        self.previous_exit_code = None
+        if restored_state is not None:
+            # The checkpoint reader has validated this complete selection.
+            # Restore intent only: attempts, sequences, pending commands and
+            # live output authority all belong to this new paused owner.
+            self.cursor = restored_state["cursor"]
+            self.current_program = restored_state["current_program"]
+            history = restored_state["history"]
+            self.failure_count = history["failure_count"]
+            self.last_failure = deepcopy(history["last_failure"])
+            self.previous_exit_code = history["exit_code"]
 
     def _song(self, frame):
         song, _ = self.album.song_at(frame)
@@ -122,6 +136,7 @@ class AlbumSession:
                   "done": self.done, "exit_code": self.exit_code, "sources": self.album.song_count,
                   "mix": self.mixer.metadata(), "transport": transport,
                   "failure_count": self.failure_count, "last_failure": self.last_failure,
+                  "previous_exit_code": self.previous_exit_code,
                   "source_import": None, "capabilities": sorted(_FIELDS)}
         if self.room_group is not None:
             selected = self.room_group.selection
@@ -465,12 +480,46 @@ class AlbumSession:
             self._song(self.cursor)
             self._emit("queue_ended", attempt=job.number, **self.position())
         else:
-            self.failure_count += 1
+            self.failure_count = min(MAX_SEQUENCE, self.failure_count + 1)
             self.exit_code = 1
             reason = getattr(job.error, "code", "playback_failed")
+            if type(reason) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
+                reason = "playback_failed"
             self.last_failure = {"reason": reason, "attempt": job.number}
             self._emit("playback_failed", reason=reason, recoverable=True, stop_confirmed=True,
                        attempt=job.number, **self.position())
+
+    def save_stopped(self):
+        """Publish settled intent after all receiver and control ownership ends."""
+        if (not self.done or self.state != "stopped" or not self.output_stop_confirmed
+                or self.job is not None or self.mix_context is not None
+                or self.transition is not None or self.pending_group is not None):
+            raise session.SessionError("checkpoint_stop_unconfirmed")
+        selection = {"members": len(self.members), "profiles": ["prepared"] * len(self.members),
+                     "group_id": None, "catalog": None}
+        try:
+            if self.room_group is not None:
+                chosen = self.room_group
+                selection = {"members": None, "profiles": None, "group_id": chosen.selection.id,
+                             "catalog": {"path": str(chosen.path.relative_to(self.directory)),
+                                         "sha256": chosen.digest}}
+                if chosen.room_ids is not None:
+                    selection["room_ids"] = list(chosen.room_ids)
+            tracks = [{"path": str(track.path.relative_to(self.directory)), "start_frame": 0,
+                       "frames": track.frames, "source_sha256": track.wav_sha256,
+                       "pcm_sha256": track.pcm_sha256} for track in self.album.tracks]
+        except ValueError:
+            raise session.SessionError("invalid_artifact_path") from None
+        state = {"schema": album_checkpoint.SCHEMA, "tracks": tracks,
+                 "playlist": self.album.playlist, "selection": selection,
+                 "mix": self.mixer.export_state(), "cursor": self.cursor,
+                 "current_program": self.current_program,
+                 "history": {"failure_count": self.failure_count, "last_failure": self.last_failure,
+                             "exit_code": self.exit_code}}
+        try:
+            return album_checkpoint.save_checkpoint(self.directory, state)
+        except album_checkpoint.CheckpointError as error:
+            raise session.SessionError(error.code) from None
 
     def _finish(self, command):
         self.state, self.done = "stopped", True
@@ -523,8 +572,8 @@ class AlbumSession:
 
 
 def prepare(args, signals):
-    if args.checkpoint_on_stop or args.recover_attempts:
-        raise session.SessionError("album_checkpoint_or_retry_unavailable")
+    if args.recover_attempts:
+        raise session.SessionError("album_retry_unavailable")
     if args.frames is not None or args.compact_restore:
         raise session.SessionError("album_has_own_ranges")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
@@ -564,47 +613,97 @@ def prepare(args, signals):
     return album, members, room_group, mixer, groups
 
 
+def restore(args, signals):
+    """Admit a stopped album into fresh custody before exposing a controller."""
+    if (args.frames is not None or args.start_frame != 0 or args.decode
+            or args.decoder_binary is not None or args.members is not None or args.profiles is not None
+            or args.room_catalog is not None or args.group is not None or args.mix is not None
+            or args.compact_restore):
+        raise session.SessionError("checkpoint_has_own_configuration")
+    if args.recover_attempts:
+        raise session.SessionError("album_retry_unavailable")
+    if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
+        raise session.SessionError("binary_unavailable")
+    directory = args.output_dir.absolute()
+    try:
+        state = album_checkpoint.restore_checkpoint(args.restore_album, directory,
+                                                    checkpoint=signals.check)
+    except album_checkpoint.CheckpointError as error:
+        raise session.SessionError(error.code) from None
+    tracks = tuple(PreparedTrack(directory / row["path"], row["frames"], row["source_sha256"],
+                                 row["pcm_sha256"]) for row in state["tracks"])
+    album = PreparedAlbum(tracks, state["playlist"])
+    mixer = SessionMix.restore_state(state["mix"])
+    selection = state["selection"]
+    groups = None
+    if selection["catalog"] is not None:
+        catalog = selection["catalog"]
+        groups = AlbumGroups(directory / catalog["path"], tracks, selection["group_id"],
+                             room_ids=selection.get("room_ids"))
+        if groups.current.digest != catalog["sha256"]:
+            raise SessionGroupError("group_catalog_changed")
+    return album, mixer.members, None if groups is None else groups.current, mixer, groups, state
+
+
 def main(args, *, service=False):
     commands = events = owner = None
     code = 1
+    cleanup_succeeded = False
     try:
         with Cancellation() as signals:
-            album, members, room_group, mixer, groups = prepare(args, signals)
-            owner = AlbumSession(args.binary.resolve(), args.output_dir.absolute(), album, members,
-                                 room_group, mixer, None, None, signals, start_frame=args.start_frame,
-                                 groups=groups)
-            if service:
-                from session_socket import SCHEMA, SocketControl
-                path = (args.socket or args.output_dir / "control.sock").absolute()
-                commands = events = SocketControl(path, snapshot=owner.snapshot, result=owner._result,
-                                                 programs=owner.program_page, lease_seconds=args.lease_seconds,
-                                                 catalog=None if groups is None else owner.catalog_page)
-                print(json.dumps({"schema": SCHEMA, "event": "service_ready",
-                                  "session": commands.incarnation, "socket": str(path)}), flush=True)
-            else:
-                commands = session.Commands(sys.stdin.fileno())
-                events = session.Events(sys.stdout.fileno())
-            owner.commands, owner.events = commands, events
-            code = owner.run()
+            try:
+                try:
+                    restored = None
+                    if getattr(args, "restore_album", None) is not None:
+                        album, members, room_group, mixer, groups, restored = restore(args, signals)
+                    else:
+                        album, members, room_group, mixer, groups = prepare(args, signals)
+                    owner = AlbumSession(args.binary.resolve(), args.output_dir.absolute(), album, members,
+                                         room_group, mixer, None, None, signals, start_frame=args.start_frame,
+                                         groups=groups, restored_state=restored)
+                    if service:
+                        from session_socket import SCHEMA, SocketControl
+                        path = (args.socket or args.output_dir / "control.sock").absolute()
+                        commands = events = SocketControl(
+                            path, snapshot=owner.snapshot, result=owner._result,
+                            programs=owner.program_page, lease_seconds=args.lease_seconds,
+                            catalog=None if groups is None else owner.catalog_page)
+                        print(json.dumps({"schema": SCHEMA, "event": "service_ready",
+                                          "session": commands.incarnation, "socket": str(path)}), flush=True)
+                    else:
+                        commands = session.Commands(sys.stdin.fileno())
+                        events = session.Events(sys.stdout.fileno())
+                    owner.commands, owner.events = commands, events
+                    code = owner.run()
+                finally:
+                    # Receiver retirement happens inside run(). Repeated
+                    # signals cannot interrupt control drain or publication.
+                    signals.suspend()
+                    if service and commands is not None:
+                        commands.drain(timeout=1.0)
+                cleanup_succeeded = True
+            finally:
+                try:
+                    if service:
+                        if commands is not None:
+                            commands.close()
+                    else:
+                        try:
+                            if events is not None:
+                                events.close()
+                        finally:
+                            if commands is not None:
+                                commands.close()
+                except (OSError, ValueError):
+                    print("album session failed (control_cleanup_failed)", file=sys.stderr)
+                    cleanup_succeeded, code = False, 1
+            # The old controller can no longer accept commands. A STOP event
+            # alone is not durable success: callers must await process exit.
+            if args.checkpoint_on_stop and cleanup_succeeded and owner.state == "stopped":
+                owner.save_stopped()
     except PlaybackCancelled as error:
         code = 128 + error.signum
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"album session failed ({getattr(error, 'code', type(error).__name__)})", file=sys.stderr)
-    finally:
-        try:
-            if service and commands is not None:
-                try:
-                    commands.drain(timeout=1.0)
-                finally:
-                    commands.close()
-            else:
-                try:
-                    if events is not None:
-                        events.close()
-                finally:
-                    if commands is not None:
-                        commands.close()
-        except (OSError, ValueError):
-            print("album session failed (control_cleanup_failed)", file=sys.stderr)
-            code = 1
+        code = 1
     return code

@@ -45,12 +45,14 @@ class AlbumServiceProcessTests(unittest.TestCase):
             self.service_stderr = self.process.stderr.read().decode()
         return f"{message}; service_exit={self.process.poll()}; stderr={self.service_stderr or ''}"
 
-    def start_service(self):
+    def start_service(self, *, restore=None, checkpoint=False):
+        source = (["--album", str(self.manifest), "--room-catalog", str(self.catalog),
+                   "--group", "selected"] if restore is None else ["--restore-album", str(restore)])
         self.process = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts/playback/session_server.py"),
-             "--binary", str(self.binary), "--album", str(self.manifest),
-             "--room-catalog", str(self.catalog), "--group", "selected",
-             "--output-dir", str(self.run), "--lease-seconds", "60"],
+             "--binary", str(self.binary), *source,
+             "--output-dir", str(self.run), "--lease-seconds", "60",
+             *(["--checkpoint-on-stop"] if checkpoint else [])],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT)
         deadline, incoming = time.monotonic() + 15, bytearray()
         while b"\n" not in incoming:
@@ -158,6 +160,52 @@ class AlbumServiceProcessTests(unittest.TestCase):
             self.assertTrue(stopped["stop_confirmed"])
         self.assertEqual(self.process.wait(timeout=5), 0, self.context("service stop"))
         self.assertFalse((self.run / "attempt-0003").exists())
+
+    def test_restored_service_has_fresh_authority_and_keeps_album_cursor_and_room_intent(self):
+        self.start_service(checkpoint=True)
+        with self.controller() as controller:
+            selected = controller.seek_program(39, 11)
+            self.assertEqual(selected["program"], 39)
+            controller.command({"command": "mix", "ramp_frames": 32,
+                                "master": {"gain_percent": 50},
+                                "members": {"701": {"muted": True}}})
+            old_state = controller.state()
+            old_identity = self.incarnation
+            controller.command({"command": "stop"})
+        self.assertEqual(self.process.wait(timeout=5), 0, self.context("service checkpoint"))
+        self.assertTrue((self.run / "checkpoint.json").is_file())
+        self.retire()
+        saved, self.run = self.run, self.root / "restored-service"
+        self.service_stderr = None
+        self.source.rename(self.root / "original-moved.wav")
+        self.catalog.rename(self.root / "catalog-moved.json")
+        self.manifest.rename(self.root / "manifest-moved.json")
+        self.start_service(restore=saved, checkpoint=True)
+        self.assertNotEqual(self.incarnation, old_identity)
+        stale = SessionClient(self.socket_path, expected_session=old_identity, timeout=3)
+        try:
+            with self.assertRaisesRegex(ValueError, "session_mismatch"):
+                stale.state()
+        finally:
+            stale.close()
+        with self.controller() as restored:
+            state = restored.state()
+            self.assertEqual((state["mode"], state["state"], state["sequence"], state["attempt"]),
+                             ("album", "paused", 0, 0))
+            self.assertEqual((state["program"], state["program_frame"]), (39, 11))
+            self.assertEqual(state["mix"], old_state["mix"])
+            self.assertEqual(state["group"], old_state["group"])
+            self.assertEqual(len(restored.programs()["programs"]), 40)
+            self.assertFalse((self.run / "attempt-0001").exists())
+            absent = restored.result(selected["seq"])
+            self.assertIsNone(absent)
+            played = restored.command({"command": "resume"})
+            self.assertEqual((played["event"], played["attempt"]), ("completed", 1))
+            self.ended(restored)
+            self.capture(1, self.pcm[11 * 4:] + self.pcm)
+            restored.command({"command": "stop"})
+        self.assertEqual(self.process.wait(timeout=5), 0, self.context("restored service stop"))
+        self.assertTrue((self.run / "checkpoint.json").is_file())
 
 
 if __name__ == "__main__":

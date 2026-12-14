@@ -91,6 +91,15 @@ start `session_server.py` with `--binary`, `--restore-session OLD_RUN` and
 and cursor. Discover its new instance ID and socket from `service_ready`.
 See the [checkpoint and restore guide](PLAYBACK_SESSION.md#restore-a-stopped-owner).
 
+For continuous `--album` owners, use `--restore-album OLD_RUN` instead of
+`--restore-session`. It preserves the full prepared album, selected song and
+stopped cursor, custom room membership and retained room settings. The new
+service verifies and copies the canonical audio, starts paused, and issues a
+fresh service identity. Original media and decoder availability are unnecessary.
+An unknown stopped position still requires an explicit seek. See
+[album checkpoint restoration](PLAYBACK_SESSION.md#restore-a-stopped-continuous-album)
+for durability, bounds and the required orderly shutdown.
+
 Add `--compact-restore` to that restart command to retain only complete source
 programs needed by the saved queue and recover retired source capacity in the
 new owner. Queue entry IDs, order, cursor, room controls and repeat policy are
