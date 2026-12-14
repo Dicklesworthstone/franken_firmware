@@ -9,6 +9,7 @@ import threading
 import time
 
 import group
+from album import MAX_ALBUM_SEGMENTS, admit_capture, prepare_album
 from cancellation import Cancellation, PlaybackCancelled
 from live_mix import control_pipe
 from mix import program_window, read_program_plan
@@ -62,16 +63,21 @@ def _clock_offset():
 
 
 def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None,
-             pcm_copies=1):
+             pcm_copies=1, album=False):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
     Only the lead windows overlap. START times reference one program clock.
     """
-    if (not 1 <= len(tracks) <= MAX_TRACKS or type(members) is not int or not 1 <= members <= 8
+    limit = MAX_ALBUM_SEGMENTS if album else MAX_TRACKS
+    if (type(album) is not bool or not 1 <= len(tracks) <= limit
+            or type(members) is not int or not 1 <= members <= 8
             or type(pcm_copies) is not int or pcm_copies not in (1, 2)):
         raise ValueError("invalid program selection")
     signals.check()
+    if album:
+        admit_capture(directory, tracks, playlist, members)
+        signals.check()
     offset = _clock_offset()
     first = time.monotonic_ns() + offset + LEAD_NS
     abort = threading.Event()
@@ -158,16 +164,16 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
     if pcm_copies == 2:
         options["duplicates"] = tuple(duplicates)
     return assemble(directory, tracks, member_ids, first, checkpoint=signals.check,
-                    playlist=playlist, room_group=room_group, **options)
+                    playlist=playlist, room_group=room_group, album=album, **options)
 
 
 def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
                  program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None,
-                 pcm_copies=1, signals):
+                 pcm_copies=1, album_path=None, signals):
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("expected one or two PCM copies")
-    if (source is None) == (program_playlist is None):
-        raise ValueError("select a program or a whole-file playlist")
+    if sum(path is not None for path in (source, program_playlist, album_path)) != 1:
+        raise ValueError("select one local program, playlist or album")
     signals.check()
     room_group = None
     if room_catalog is not None or group_id is not None:
@@ -184,7 +190,9 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
     directory = Path(directory).absolute()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     playlist = None
-    if program_playlist is not None:
+    if album_path is not None:
+        tracks, playlist = prepare_album(directory, album_path, profiles, decoder, signals.check)
+    elif program_playlist is not None:
         tracks, playlist = prepare_playlist(directory, program_playlist, profiles, decoder, signals.check)
     else:
         tracks, _ = prepare_program(directory, source, profiles, decoder=decoder, checkpoint=signals.check)
@@ -195,7 +203,8 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
         if mix_control_fd is not None:
             mix = ProgramControl(mix_control_fd, mix, profiles, frames)
         return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
-                        playlist=playlist, room_group=room_group, pcm_copies=pcm_copies)
+                        playlist=playlist, room_group=room_group, pcm_copies=pcm_copies,
+                        album=album_path is not None)
 
 
 def main(argv=None):
@@ -204,6 +213,7 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--program", type=Path)
     source.add_argument("--program-playlist", type=Path, help="ffw.program-playlist.v1 whole local files")
+    source.add_argument("--album", type=Path, help="whole-file manifest with up to 128 songs and two hours")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
     parser.add_argument("--mix-control-fd", type=int, help="read live room changes from an inherited pipe")
@@ -220,7 +230,7 @@ def main(argv=None):
                                   room_catalog=args.room_catalog, group_id=args.group,
                                   decoder="ffmpeg" if args.decode else None, mix_path=args.mix,
                                   program_playlist=args.program_playlist, mix_control_fd=args.mix_control_fd,
-                                  pcm_copies=args.pcm_copies, signals=signals)
+                                  pcm_copies=args.pcm_copies, album_path=args.album, signals=signals)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

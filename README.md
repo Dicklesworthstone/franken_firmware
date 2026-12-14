@@ -269,7 +269,7 @@ up to twice the media traffic. Both copies contain the same mixed samples,
 sequence and timestamp. The final summary reports each room's sent and
 expired duplicates. Every room still has to supply all expected samples.
 
-The host prepares up to 32 ten-second segments. It starts each successor's
+The default modes prepare up to 32 ten-second segments. The host starts each successor's
 receivers in advance and computes their presentation time from the original
 anchor and total preceding frames. At most two receiver groups run at once.
 A late START, a clock step outside the two-millisecond tolerance, or failure
@@ -283,6 +283,38 @@ the input snapshots, per-room JSONL and WAV segments and final WAVs. This
 mode targets prepared localhost receivers only. The interactive session still
 uses independent starts for queue editing and recovery. Acoustic continuity
 and retained-driver transitions require separate evidence.
+
+### Play a full album
+
+For a longer recording or playlist, save this whole-file manifest as
+`album.json`. Paths resolve relative to the manifest.
+
+```json
+{
+  "schema": "ffw.program-playlist.v1",
+  "tracks": [{"path": "opening.flac"}, {"path": "concert.flac"}]
+}
+```
+
+```bash
+python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
+  --album album.json --decode --members 2 --output-dir build/concert-001
+```
+
+Omit `--decode` when every file is already 48 kHz stereo PCM16 WAV. The
+album accepts up to 128 entries, two hours of audio, a 64 KiB manifest and
+2 GiB of original files in total. Repeated tracks count each time. The host
+pins every local input and finishes all decoding within a shared ten-minute
+preparation budget before it starts any room. A partial packet at a song
+boundary continues straight into the next song. The final `playlist.programs`
+array gives each song's start frame and length.
+
+The host keeps at most two receiver groups active. It retains the source
+snapshots, up to 1.38 GB of canonical WAVs and about 5.7 GB per room for a
+two-hour run including JSONL captures, window WAVs and the final WAV.
+It checks available space for recordings before starting. Allow extra space
+for metadata and other writes. The same mix, live controls, saved groups and
+packet redundancy options apply throughout an album.
 
 ### Play a saved group by ID
 

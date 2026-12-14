@@ -13,6 +13,7 @@ from pathlib import Path
 import stat
 import struct
 
+from album import MAX_ALBUM_FRAMES, MAX_ALBUM_SEGMENTS
 from mix import SCHEMA as MIX_SCHEMA, decode_json
 from pcm import BLOCK_FRAMES, FRAME_BYTES, RATE, validate_horizon
 from program_control import window_metadata
@@ -174,7 +175,7 @@ def _append(folder, name, track, writer, digest, check, *, expected=None):
 
 
 def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mix=None, expected=None,
-             playlist=None, room_group=None, mix_control=None, duplicates=None):
+             playlist=None, room_group=None, mix_control=None, duplicates=None, album=False):
     """Publish once in the coordinator's private run directory, after all checks.
 
     Keep partial files under preparing/ for diagnosis on cancellation or error.
@@ -182,7 +183,9 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
     For a mix, pass its normalized plan and one member-to-digest mapping per
     segment from the actual sender, never from the exported capture files.
     """
-    if (type(tracks) is not tuple or not 1 <= len(tracks) <= MAX_TRACKS
+    limit = MAX_ALBUM_SEGMENTS if album else MAX_TRACKS
+    if (type(album) is not bool or album and playlist is None
+            or type(tracks) is not tuple or not 1 <= len(tracks) <= limit
             or type(members) is not tuple or not 1 <= len(members) <= 8
             or any(type(member) is not int or not 1 <= member <= 0xffffff for member in members)
             or len(set(members)) != len(members)
@@ -202,6 +205,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
     check()
     total, segments = 0, []
     for index, track in enumerate(tracks):
+        if album:
+            check()
         anchor = first_anchor_ns + total * 10**9 // RATE
         validate_horizon(track.frames, anchor)
         if type(track.start_frame) is not int or track.start_frame != 0:
@@ -210,7 +215,8 @@ def assemble(directory, tracks, members, first_anchor_ns, *, checkpoint=None, mi
                          "anchor_ns": anchor, "pcm_sha256": track.pcm_sha256})
         total += track.frames
     header = _header(total)
-    if len(header) + total * FRAME_BYTES > MAX_CANONICAL_BYTES:
+    byte_limit = len(header) + MAX_ALBUM_FRAMES * FRAME_BYTES if album else MAX_CANONICAL_BYTES
+    if len(header) + total * FRAME_BYTES > byte_limit:
         raise ValueError("program exceeds canonical byte limit")
 
     destination, staged = directory / "audio", directory / "preparing"

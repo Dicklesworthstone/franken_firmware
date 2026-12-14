@@ -26,6 +26,10 @@ MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 MAX_READ_BYTES = 64 * 1024
 MAX_RUNTIME_SECONDS = 60.0
+# Only the opt-in, pinned whole-song importer can use the album envelope.
+MAX_ALBUM_FRAMES = 2 * 60 * 60 * RATE
+MAX_ALBUM_SOURCE_BYTES = 2 * 1024**3
+MAX_ALBUM_SECONDS = 600.0
 _STDERR_READS_PER_SERVICE = 4
 _STDERR_CHUNK_BYTES = 4096
 
@@ -126,9 +130,17 @@ class DecodedSource:
 
     def __init__(self, source: Path, *, frames: int | None, start_frame: int = 0,
                  executable: Path | str = "ffmpeg", checkpoint=None, program_limit=None,
-                 expected_sha256: str | None = None):
+                 expected_sha256: str | None = None, album_song=False):
+        if type(album_song) is not bool or album_song and (
+                frames is not None or not callable(checkpoint)
+                or type(expected_sha256) is not str or len(expected_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in expected_sha256)):
+            raise DecoderError("invalid_album_song")
+        frame_limit = MAX_ALBUM_FRAMES if album_song else MAX_PROGRAM_FRAMES
+        source_limit = MAX_ALBUM_SOURCE_BYTES if album_song else MAX_SOURCE_BYTES
+        self._runtime_limit = MAX_ALBUM_SECONDS if album_song else MAX_RUNTIME_SECONDS
         if frames is None:
-            if (type(program_limit) is not int or not 1 <= program_limit <= MAX_PROGRAM_FRAMES
+            if (type(program_limit) is not int or not 1 <= program_limit <= frame_limit
                     or type(start_frame) is not int or start_frame != 0):
                 raise DecoderError("invalid_frame_range")
             self.output_limit_bytes = program_limit * FRAME_BYTES
@@ -161,7 +173,7 @@ class DecodedSource:
             # at byte zero, not at a buffered reader's underlying file offset.
             self._source = os.fdopen(os.open(source, flags), "rb", buffering=0)
             info = os.fstat(self._source.fileno())
-            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= source_limit:
                 self._fail("invalid_local_source")
             self._source_stamp = _stamp(info)
             if expected_sha256 is not None:
@@ -259,7 +271,7 @@ class DecodedSource:
         if self._checkpoint is not None:
             self._checkpoint()
         self._check_open()
-        if time.monotonic() - self._started >= MAX_RUNTIME_SECONDS:
+        if time.monotonic() - self._started >= self._runtime_limit:
             self._fail("runtime_timeout")
         if not self._stderr_eof:
             for _ in range(_STDERR_READS_PER_SERVICE):
@@ -295,7 +307,7 @@ class DecodedSource:
                 self._fail("invalid_program_output")
         elif self.pipe.bytes_read != self.frames * FRAME_BYTES:
             self._fail("output_short")
-        deadline = min(self._started + MAX_RUNTIME_SECONDS, time.monotonic() + timeout)
+        deadline = min(self._started + self._runtime_limit, time.monotonic() + timeout)
         while True:
             self.service()
             if not self.pipe.eof:

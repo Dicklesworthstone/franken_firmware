@@ -16,6 +16,7 @@ from pathlib import Path
 import stat
 import struct
 
+from decoder import MAX_ALBUM_FRAMES
 from pcm import BLOCK_FRAMES, FRAME_BYTES, MAX_FRAMES, RATE
 
 
@@ -272,7 +273,7 @@ def parse_plan(value, *, members, frames):
 
 def parse_program_plan(value, *, members, frames):
     """Compile one master timeline before cutting finite receiver windows."""
-    return _compile(value, _admission(members, frames, 32 * 10 * RATE), frames)
+    return _compile(value, _admission(members, frames, MAX_ALBUM_FRAMES), frames)
 
 
 def _compile(value, peers, frames):
@@ -334,8 +335,8 @@ def read_plan(path, *, members, frames):
 
 
 def read_program_plan(path, *, members, frames):
-    """Admit one bounded schedule covering up to 32 ten-second captures."""
-    return _read_plan(path, _admission(members, frames, 32 * 10 * RATE), frames)
+    """Admit a continuous schedule, including the full album horizon."""
+    return _read_plan(path, _admission(members, frames, MAX_ALBUM_FRAMES), frames)
 
 
 def _read_plan(path, peers, frames):

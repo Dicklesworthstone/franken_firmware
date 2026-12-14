@@ -20,6 +20,7 @@ from pcm import MAX_FRAMES
 
 
 PROGRAM_SCHEMA = "ffw.program-playlist.v1"
+MAX_ALBUM_SONGS = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +53,8 @@ def _constant(_value):
     raise ValueError("nonfinite number")
 
 
-def read_manifest(path, *, checkpoint=None, allow_programs=False) -> playlist.PlaylistSpec | ProgramPlaylistSpec:
+def read_manifest(path, *, checkpoint=None, allow_programs=False,
+                  max_programs=playlist.MAX_TRACKS) -> playlist.PlaylistSpec | ProgramPlaylistSpec:
     """Read stable manifest bytes without opening any referenced media file.
 
     Ordinary I/O errors retain their type for the startup caller. Runtime
@@ -60,7 +62,8 @@ def read_manifest(path, *, checkpoint=None, allow_programs=False) -> playlist.Pl
     The optional checkpoint belongs to the caller's complete job deadline.
     Startup remains excerpt-only unless a caller explicitly admits programs.
     """
-    if type(allow_programs) is not bool:
+    if (type(allow_programs) is not bool or type(max_programs) is not int
+            or not 1 <= max_programs <= MAX_ALBUM_SONGS):
         raise SessionPlaylistError("invalid_playlist_mode")
     if checkpoint is not None and not callable(checkpoint):
         raise SessionPlaylistError("invalid_checkpoint")
@@ -91,7 +94,8 @@ def read_manifest(path, *, checkpoint=None, allow_programs=False) -> playlist.Pl
             or type(value["schema"]) is not str
             or value["schema"] not in ({playlist.SCHEMA, PROGRAM_SCHEMA} if allow_programs else {playlist.SCHEMA})
             or type(value["tracks"]) is not list
-            or not 1 <= len(value["tracks"]) <= playlist.MAX_TRACKS):
+            or not 1 <= len(value["tracks"]) <= (
+                max_programs if value["schema"] == PROGRAM_SCHEMA else playlist.MAX_TRACKS)):
         raise SessionPlaylistError("invalid_queue")
     programs = value["schema"] == PROGRAM_SCHEMA
     tracks = []
