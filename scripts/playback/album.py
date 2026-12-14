@@ -29,7 +29,8 @@ def admit_capture(directory, windows, mapping, members):
     """Check exact coverage and space for the retained recordings before START."""
     total = sum(track.frames for track in windows)
     if (not 1 <= len(windows) <= MAX_ALBUM_SEGMENTS or not 1 <= total <= MAX_ALBUM_FRAMES
-            or any(w.frames != SEGMENT_FRAMES for w in windows[:-1])
+            or any(w.frames != SEGMENT_FRAMES for w in windows[1:-1])
+            or not 1 <= windows[0].frames <= SEGMENT_FRAMES
             or not 1 <= windows[-1].frames <= SEGMENT_FRAMES
             or type(mapping) is not dict or type(mapping.get("programs")) is not list
             or not 1 <= len(mapping["programs"]) <= MAX_SONGS):
