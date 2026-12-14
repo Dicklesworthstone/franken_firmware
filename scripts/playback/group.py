@@ -430,11 +430,12 @@ def finish_receivers(children, receivers, frames, profiles, *, session=None):
             session.completed_members.add(member)
 
 
-def export_member(directory, staged, member, profile, frames, anchor, source_pcm_sha256=None):
+def export_member(directory, staged, member, profile, frames, anchor, source_pcm_sha256=None, *,
+                  checkpoint=None):
     name = f"member-{member}"
     capture, wav = directory / f"{name}.jsonl", staged / f"{name}.wav"
     if profile == "prepared":
-        output = export_capture(capture, wav, frames=frames, anchor_ns=anchor)
+        output = export_capture(capture, wav, frames=frames, anchor_ns=anchor, checkpoint=checkpoint)
         if source_pcm_sha256 is not None and output["pcm_sha256"] != source_pcm_sha256:
             raise ValueError("receiver samples differ from the source PCM")
     else:
@@ -720,8 +721,11 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
          playlist_path=None, mix_path=None, mix_control_fd=None, room_catalog=None, group_id=None,
          expected_source_sha256=None, expected_catalog_sha256=None, room_ids=None,
          rtp_path=None, rtp_rate=None, rtp_payload_type=None, program_mix=None,
-         on_mix_applied=None, on_mix_rejected=None) -> dict:
+         on_mix_applied=None, on_mix_rejected=None, program_export_checkpoint=None) -> dict:
     group = None
+    if program_export_checkpoint is not None and (
+            session.target_anchor_ns is None or not callable(program_export_checkpoint)):
+        raise ValueError("capture checkpoint requires a program window")
     if expected_catalog_sha256 is not None and room_catalog is None:
         raise ValueError("an admitted catalog digest requires a room catalog")
     if room_catalog is not None or group_id is not None or room_ids is not None:
@@ -910,8 +914,9 @@ def _play(binary: Path, source: Path | None, members: int | None, directory: Pat
         raise ValueError("missing complete per-member PCM expectations")
     for member, profile in by_member.items():
         session.check()
+        digest = details.get("source_pcm_sha256") if expected is None else expected[member]
         outputs[f"member-{member}"] = export_member(directory, staged, member, profile, frames, anchor,
-                                                    details.get("source_pcm_sha256") if expected is None else expected[member])
+                                                    digest, checkpoint=program_export_checkpoint)
         if expected is not None:
             outputs[f"member-{member}"]["expected_pcm_sha256"] = expected[member]
     prepared_hashes = {row["pcm_sha256"] for row in outputs.values() if row["profile"] == "prepared"}

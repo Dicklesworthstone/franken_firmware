@@ -16,6 +16,7 @@ FRAME_BYTES = 4
 MAX_FRAMES = 1_000_000
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 MAX_LINE_BYTES = 4096
+EXPORT_BATCH_BLOCKS = 16
 FIELDS = {"start_frame", "presentation_ns", "frames", "pcm_be16_hex"}
 
 
@@ -79,15 +80,20 @@ def _file_stamp(info):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def export_capture(capture_path, wav_path, *, frames: int, anchor_ns: int) -> dict:
+def export_capture(capture_path, wav_path, *, frames: int, anchor_ns: int, checkpoint=None) -> dict:
     """Validate every record and publish an exclusive, complete WAV in an owned directory.
 
     pcm_sha256 covers the interleaved little-endian PCM data; capture_sha256
     covers the JSONL bytes. An existing destination, including a symlink, is
     never replaced. A directory sync failure after publication leaves a complete
     WAV and raises OSError.
+
+    A continuous coordinator can share CPU with the next active sender.
+    Call its checkpoint between batches, before publishing any output.
     """
     validate_horizon(frames, anchor_ns)
+    if checkpoint is not None and not callable(checkpoint):
+        raise ValueError("invalid capture checkpoint")
     destination = Path(wav_path)
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     capture_hash = hashlib.sha256()
@@ -103,6 +109,8 @@ def export_capture(capture_path, wav_path, *, frames: int, anchor_ns: int) -> di
                                      b"fmt ", 16, 1, 2, RATE, RATE * FRAME_BYTES, FRAME_BYTES, 16,
                                      b"data", data_bytes))
             for start in range(0, frames, BLOCK_FRAMES):
+                if checkpoint is not None and blocks and blocks % EXPORT_BATCH_BLOCKS == 0:
+                    checkpoint()
                 count = min(BLOCK_FRAMES, frames - start)
                 line = capture.readline(MAX_LINE_BYTES + 1)
                 little = _block(line, start, count, _time_at(start, anchor_ns))

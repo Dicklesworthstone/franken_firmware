@@ -54,6 +54,14 @@ class _SegmentControl:
         self.suspended = True
         self.abort.set()
 
+    def export_checkpoint(self):
+        # A retired group can parse 15,000 JSON records while the sender
+        # for eight rooms competes for the interpreter on every socket call.
+        # Yield only from the old capture's validation thread. At 16 blocks
+        # per batch this budgets 117 one-ms pauses per full room window.
+        self.check()
+        time.sleep(0.001)
+
 
 def _clock_offset():
     # A thread switch between these reads widens the uncertainty interval
@@ -102,6 +110,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         try:
             control.check()
             options = {}
+            if index + 1 < len(tracks):
+                options["program_export_checkpoint"] = control.export_checkpoint
             if progress is not None:
                 options["on_progress"] = lambda frames: progress.credit(index, frames)
             if mix is not None:

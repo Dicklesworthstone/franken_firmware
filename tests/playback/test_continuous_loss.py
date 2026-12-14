@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts/playback"))
 sys.path.insert(0, str(ROOT / "tests/playback"))
 import continuous
 from cancellation import Cancellation
+from pcm import EXPORT_BATCH_BLOCKS
 import test_wave_group as fixtures
 
 
@@ -98,6 +99,37 @@ class ContinuousLossTests(unittest.TestCase):
                     continuous.play_program(self.receiver, self.source, self.directory / f"bad-{index}",
                                             pcm_copies=copies, signals=Cancellation())
             send.assert_not_called()
+
+    def test_eight_rooms_keep_receiving_during_the_previous_groups_export(self):
+        # The whole first capture is verified while all eight rooms still
+        # need timely originals and second copies for the next second.
+        frames = 480_000 + 48_001
+        pcm = struct.pack("<hh", 123, -456) * frames
+        with wave.open(str(self.source), "wb") as writer:
+            writer.setparams((2, 2, 48000, 0, "NONE", ""))
+            writer.writeframes(pcm)
+        mix = self.directory / "eight.json"
+        mix.write_text(json.dumps({"schema": "ffw.playback-mix.v1", "active_rooms": [1, 3, 5, 7]}))
+        output = self.directory / "eight"
+        checkpoint = continuous._SegmentControl.export_checkpoint
+        batches = []
+
+        def observe(control):
+            batches.append(control)
+            checkpoint(control)
+
+        with patch.object(continuous._SegmentControl, "export_checkpoint", observe):
+            result = continuous.play_program(self.lossy_receiver(), self.source, output,
+                                             members=8, mix_path=mix, signals=Cancellation(), pcm_copies=2)
+        self.assertEqual(len(set(batches)), 1, "only the overlapping predecessor should yield")
+        self.assertEqual(len(batches), 8 * (1874 // EXPORT_BATCH_BLOCKS))
+        for member in range(1, 9):
+            row = result["members"][f"member-{member}"]
+            self.assertEqual(row["expired_duplicates"], 0)
+            self.assertEqual(row["duplicate_packets"], 1875 + 188)
+            expected = pcm if member % 2 else bytes(len(pcm))
+            with wave.open(str(output / "audio" / row["file"]), "rb") as audio:
+                self.assertEqual(audio.readframes(frames + 1), expected)
 
     def test_provision_starts_every_room_before_waiting_on_ready(self):
         commands = []

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +44,24 @@ class CaptureTests(unittest.TestCase):
 
     def export(self, frames):
         return pcm.export_capture(self.source, self.target, frames=frames, anchor_ns=ANCHOR)
+
+    def test_interrupted_batch_never_publishes_or_bypasses_later_validation(self):
+        frames = pcm.EXPORT_BATCH_BLOCKS * 256 * 2 + 1
+        rows = capture_rows(frames)
+        self.source.write_bytes(encode(rows))
+        stop = Mock(side_effect=InterruptedError("stopped during export"))
+        with self.assertRaises(InterruptedError):
+            pcm.export_capture(self.source, self.target, frames=frames, anchor_ns=ANCHOR, checkpoint=stop)
+        stop.assert_called_once_with()
+        self.assertFalse(self.target.exists())
+        rows[-1]["presentation_ns"] += 1
+        self.source.write_bytes(encode(rows))
+        checkpoint = Mock()
+        with self.assertRaisesRegex(ValueError, "presentation_ns"):
+            pcm.export_capture(self.source, self.target, frames=frames, anchor_ns=ANCHOR,
+                               checkpoint=checkpoint)
+        self.assertEqual(checkpoint.call_count, 2)
+        self.assertFalse(self.target.exists())
 
     def test_rust_serializer_layout_and_complete_stereo_wav(self):
         frames = 600
