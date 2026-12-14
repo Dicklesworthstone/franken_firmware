@@ -327,10 +327,9 @@ class AlbumSession:
                 if self.cursor is None:
                     raise ValueError("resume_position_unknown")
                 self.cancel_recovery("playback_command", command)
-                if self.cursor == self.album.frames:
-                    self.cursor = 0
+                start = 0 if self.cursor == self.album.frames else self.cursor
                 self._reply("accepted", command)
-                self._start(command)
+                self._start(command, start_frame=start)
             elif kind == "pause":
                 self.cancel_recovery("playback_command", command)
                 if self.job is None:
@@ -371,16 +370,17 @@ class AlbumSession:
         except BaseException as error:
             job.error = error
 
-    def _start(self, command):
+    def _start(self, command, *, start_frame=None):
         if self.attempt >= MAX_ATTEMPTS:
             raise session.SessionError("attempt_limit")
+        start = self.cursor if start_frame is None else start_frame
         self.attempt += 1
-        context = self.mixer.attempt(self.directory, self.attempt, self.album.frames - self.cursor)
+        context = self.mixer.attempt(self.directory, self.attempt, self.album.frames - start)
         entered = False
         try:
             config = context.__enter__()
             entered = True
-            job = _Job(self.attempt, self.cursor, self.directory / f"attempt-{self.attempt:04}",
+            job = _Job(self.attempt, start, self.directory / f"attempt-{self.attempt:04}",
                        config["mix_control_fd"], self.mixer.metadata())
             job.thread = Thread(target=self._work, args=(job,), name="album-playback")
             job.thread.start()
@@ -390,7 +390,10 @@ class AlbumSession:
             raise session.SessionError("album_start_unavailable") from None
         # Publish ownership only after the worker has started. Failed setup
         # burns an attempt number but cannot leave a phantom active receiver.
+        # An end-of-album rewind is committed with that ownership, so rejected
+        # setup preserves a coherent stopped song/cursor for checkpointing.
         self.mix_context, self.job = context, job
+        self.cursor = start
         self._song(self.cursor)
         self.state = "starting"
         self.credit = self.verified = 0

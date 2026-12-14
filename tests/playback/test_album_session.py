@@ -329,6 +329,29 @@ class AlbumSessionTests(unittest.TestCase):
         self.assertIsNone(owner.mixer.reader)
         self.assertIsNone(owner.mixer.writer)
 
+    def test_replay_from_album_end_starts_the_whole_source_with_coherent_receipts(self):
+        playback = self.playback(*(Run(0) for _ in range(4)))
+        for state in ("paused", "ended"):
+            for kind in ("play", "resume"):
+                with self.subTest(state=state, kind=kind):
+                    owner = self.owner()
+                    self.issue(owner, 1, "seek_queue", frame=self.album.frames)
+                    owner.state = state
+                    self.playing(owner, 2, kind)
+                    accepted = next(row for row in owner.events.rows
+                                    if row.get("seq") == 2 and row["event"] == "accepted")
+                    # Admission describes the old, coherent EOF position. The
+                    # rewind takes effect only when the new worker is owned.
+                    self.assertEqual((accepted["state"], accepted["program"],
+                                      accepted["queue_frame"], accepted["program_frame"]),
+                                     (state, 3, 2400, 900))
+                    started = next(row for row in owner.events.rows if row["event"] == "started")
+                    self.assertEqual(started["queue_start_frame"], 0)
+                    self.assertEqual(owner.job.start, 0)
+                    self.assertEqual(playback.calls[-1]["pcm"], self.pcm)
+                    self.assertFalse(playback.calls[-1]["previous_alive"])
+                    self.stop(owner, 3)
+
     def test_setup_and_thread_start_failures_leave_reusable_paused_owner(self):
         playback = self.playback(Run(0), Run(0))
         for failure in ("setup", "thread"):
