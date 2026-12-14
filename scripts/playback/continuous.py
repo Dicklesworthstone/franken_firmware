@@ -17,6 +17,7 @@ from pcm import RATE
 from program_control import ProgramControl, ProgramLiveWindow
 from program_output import ProgramGroup, assemble
 from program_playlist import prepare_playlist
+from program_progress import ProgramProgress, progress_pipe
 from session_program import prepare_program
 from session_sources import MAX_TRACKS
 
@@ -63,7 +64,7 @@ def _clock_offset():
 
 
 def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=None, room_group=None,
-             pcm_copies=1, album=False):
+             pcm_copies=1, album=False, progress=None):
     """Pre-roll one successor while its predecessor finishes.
 
     Each receiver has its own finite identity, key, capture and STOP path.
@@ -95,6 +96,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
         try:
             control.check()
             options = {}
+            if progress is not None:
+                options["on_progress"] = lambda frames: progress.credit(index, frames)
             if mix is not None:
                 window = ProgramLiveWindow if isinstance(mix, ProgramControl) else program_window
                 options["program_mix"] = window(mix, start, track.frames)
@@ -116,6 +119,8 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
                 hashes[index] = group._member_pcm_hashes(result["transport"], track.frames)
                 if set(hashes[index]) != set(member_ids):
                     raise ValueError("incomplete program mix expectations")
+            if progress is not None and result["anchor_ns"] == anchor:
+                progress.complete(index)
             return result
         except BaseException:
             abort.set()
@@ -170,7 +175,7 @@ def schedule(binary, directory, tracks, members, signals, *, mix=None, playlist=
 def play_program(binary, source, directory, *, members=None, decoder=None, mix_path=None,
                  program_playlist=None, room_catalog=None, group_id=None, mix_control_fd=None,
                  pcm_copies=1, album_path=None, start_song=None, end_song=None, song_offset_frames=None,
-                 signals):
+                 progress_fd=None, signals):
     if type(pcm_copies) is not int or pcm_copies not in (1, 2):
         raise ValueError("expected one or two PCM copies")
     if sum(path is not None for path in (source, program_playlist, album_path)) != 1:
@@ -204,12 +209,20 @@ def play_program(binary, source, directory, *, members=None, decoder=None, mix_p
     frames = sum(t.frames for t in tracks)
     mix = None if mix_path is None else read_program_plan(mix_path, members=profiles, frames=frames)
     # One reader owns all commands, including records split over a rollover.
-    with control_pipe(mix_control_fd, None):
+    with control_pipe(mix_control_fd, None), progress_pipe(progress_fd, mix_control_fd) as stream:
         if mix_control_fd is not None:
             mix = ProgramControl(mix_control_fd, mix, profiles, frames)
-        return schedule(Path(binary), directory, tracks, members, signals, mix=mix,
-                        playlist=playlist, room_group=room_group, pcm_copies=pcm_copies,
-                        album=album_path is not None)
+        monitor = None if stream is None else ProgramProgress(stream, tracks, playlist)
+        success = False
+        try:
+            result = schedule(Path(binary), directory, tracks, members, signals, mix=mix,
+                              playlist=playlist, room_group=room_group, pcm_copies=pcm_copies,
+                              album=album_path is not None, progress=monitor)
+            success = True
+            return result
+        finally:
+            if monitor is not None:
+                monitor.finish(success)
 
 
 def main(argv=None):
@@ -225,6 +238,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--mix", type=Path, help="one gain, routing and active-room plan for the whole program")
     parser.add_argument("--mix-control-fd", type=int, help="read live room changes from an inherited pipe")
+    parser.add_argument("--progress-fd", type=int, help="write song position and capture progress to a pipe")
     parser.add_argument("--members", type=int, help="number of prepared receivers (default two)")
     parser.add_argument("--room-catalog", type=Path, help="local catalog of stable rooms and groups")
     parser.add_argument("--group", help="prepared group ID to select from --room-catalog")
@@ -240,7 +254,7 @@ def main(argv=None):
                                   program_playlist=args.program_playlist, mix_control_fd=args.mix_control_fd,
                                   pcm_copies=args.pcm_copies, album_path=args.album, signals=signals,
                                   start_song=args.start_song, end_song=args.end_song,
-                                  song_offset_frames=args.song_offset_frames)
+                                  song_offset_frames=args.song_offset_frames, progress_fd=args.progress_fd)
     except PlaybackCancelled as error:
         return 128 + error.signum
     except (OSError, ValueError, subprocess.SubprocessError) as error:

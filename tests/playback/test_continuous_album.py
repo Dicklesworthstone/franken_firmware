@@ -84,11 +84,24 @@ class AlbumPlaybackTests(unittest.TestCase):
         songs = ["absent.wav", self.source.name, second.name, "also-absent.wav"]
         self.manifest.write_text(json.dumps({"schema": "ffw.program-playlist.v1",
                                              "tracks": [{"path": name} for name in songs]}))
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
         proc = subprocess.run([sys.executable, str(ROOT / "scripts/playback/continuous.py"),
                                "--binary", str(self.receiver), "--album", str(self.manifest),
                                "--start-song", "2", "--end-song", "3", "--song-offset-frames", "516",
-                               "--output-dir", str(self.out)], capture_output=True, timeout=20)
+                               "--progress-fd", str(write_fd), "--output-dir", str(self.out)],
+                              pass_fds=(write_fd,), capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.get_blocking(write_fd))
+        os.set_blocking(read_fd, False)
+        events = [json.loads(line) for line in os.read(read_fd, 65536).splitlines()]
+        self.assertEqual((events[0]["song"], events[0]["frame_in_song"]), (2, 516))
+        self.assertEqual(events[-1]["event"], "complete")
+        self.assertEqual((events[-1]["song"], events[-1]["frame_in_song"]), (3, 257))
+        self.assertEqual(events[-1]["transport_credit_frames"], 258)
+        self.assertEqual(events[-1]["verified_frames"], 258)
+        self.assertNotIn(str(self.directory), str(events))
         result = json.loads(proc.stdout)
         self.assertEqual(result["playlist"], {
             "manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
@@ -145,6 +158,22 @@ class AlbumPlaybackTests(unittest.TestCase):
                                         signals=Cancellation())
             send.assert_not_called()
         self.assertFalse((self.out / "audio").exists())
+
+    def test_final_publication_failure_reports_interruption_even_with_full_credit(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        with patch.object(continuous, "assemble", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            continuous.play_program(self.receiver, self.source, self.out, members=1,
+                                    progress_fd=write_fd, signals=Cancellation())
+        os.set_blocking(read_fd, False)
+        events = [json.loads(line) for line in os.read(read_fd, 65536).splitlines()]
+        self.assertEqual(events[-1]["verified_frames"], 3)
+        self.assertEqual(events[-1]["transport_credit_frames"], 3)
+        self.assertEqual(events[-1]["event"], "interrupted")
+        self.assertFalse(any(row["event"] == "complete" for row in events))
+        self.assertFalse((self.out / "audio").exists())
+        self.assertTrue(os.get_blocking(write_fd))
 
 
 if __name__ == "__main__":

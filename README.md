@@ -317,6 +317,26 @@ song and must leave at least one sample. Frame zero for the mix and output
 is the first selected sample. The summary retains the original song numbers,
 offset and manifest digest.
 
+For live progress, pass the write end of a separate pipe as `--progress-fd`.
+For example, this Bash command sends progress to standard error while the
+final summary stays on standard output.
+
+```bash
+python3 scripts/playback/continuous.py --binary target/debug/franken-speaker \
+  --album album.json --decode --output-dir build/concert-002 \
+  --progress-fd 3 3> >(cat >&2)
+```
+
+Progress records use newline-delimited JSON. `song` and `frame_in_song`
+locate the next frame after the minimum transport credit across all rooms.
+Credit can precede playout or skip missing packets. `verified_frames` counts
+the contiguous prefix of completed, checked receiver windows. An overlapping
+successor cannot advance either count past a missing predecessor.
+The host emits `complete` only after it publishes the entire output. It
+reports `interrupted` on failure after monitoring starts. A full or closed
+pipe can lose events, including the final event. Use the exit status and
+final summary to confirm success.
+
 The host keeps at most two receiver groups active. It retains the source
 snapshots, up to 1.38 GB of canonical WAVs and about 5.7 GB per room for a
 two-hour run including JSONL captures, window WAVs and the final WAV.
